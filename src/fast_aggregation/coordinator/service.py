@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import logging
 import platform
 import sys
 import threading
@@ -30,6 +31,8 @@ from fast_aggregation.runtime.commands import llama_server_argv, preview_command
 from fast_aggregation.runtime.downloads import ensure_runtime, executable
 from fast_aggregation.runtime.processes import ManagedProcess
 from fast_aggregation.runtime.releases import engine_backend
+
+log = logging.getLogger("fast_aggregation")
 
 ProcessFactory = Callable[[list[str], Path | None, Path], ManagedProcess]
 HealthCheck = Callable[[], bool]
@@ -795,7 +798,12 @@ class CoordinatorService:
         files.sort()
         for parts in group_local_gguf(files):
             primary = parts[0]
-            row = self.describe_model(str(primary), ctx=ctx, allow_cpu=allow_cpu, reserve_mb=reserve_mb)
+            try:
+                row = self.describe_model(str(primary), ctx=ctx, allow_cpu=allow_cpu, reserve_mb=reserve_mb)
+            except (MemoryError, OSError, ValueError) as exc:
+                log.error("Файл модели не разобран: %s: %s", primary, exc)
+                rows.append(_unreadable_model(primary, exc))
+                continue
             total = sum(path.stat().st_size for path in parts)
             row["parts"] = [path.name for path in parts]
             row["size_mib"] = round(total / (1024 * 1024), 1)
@@ -819,7 +827,11 @@ class CoordinatorService:
 
     def describe_model(self, path: str, *, ctx: int, allow_cpu: bool, reserve_mb: int) -> dict:
         file = Path(path)
-        need = estimate_need(str(file), ctx_size=ctx, parallel=1) if file.is_file() else None
+        try:
+            need = estimate_need(str(file), ctx_size=ctx, parallel=1) if file.is_file() else None
+        except (MemoryError, OSError, ValueError) as exc:
+            log.error("Файл модели не разобран: %s: %s", file, exc)
+            return _unreadable_model(file, exc)
         try:
             plan = self.preview_plan(
                 allow_cpu=allow_cpu,
@@ -1312,6 +1324,27 @@ def _role_public(spec: dict | None) -> dict:
         "quant": spec.get("quant"),
         "dim": spec.get("dim"),
         "detail": spec.get("detail") or "",
+    }
+
+
+def _unreadable_model(path: Path, exc: BaseException) -> dict:
+    size = None
+    try:
+        if path.is_file():
+            size = round(path.stat().st_size / (1024 * 1024), 1)
+    except OSError:
+        size = None
+    return {
+        "path": str(path),
+        "name": path.name,
+        "size_mib": size,
+        "need_mib": None,
+        "weight_mib": None,
+        "kv_mib": None,
+        "note": f"Заголовок не прочитан: {exc}",
+        "fits": False,
+        "error": str(exc),
+        "plan": None,
     }
 
 

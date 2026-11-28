@@ -14,9 +14,20 @@ from fast_aggregation.models import PlacementPlan
 
 _GGUF_MAGIC = b"GGUF"
 _U32 = struct.Struct("<I")
+_I32 = struct.Struct("<i")
 _U64 = struct.Struct("<Q")
+_I64 = struct.Struct("<q")
 _F32 = struct.Struct("<f")
 _F64 = struct.Struct("<d")
+_MAX_STRING = 16 * 1024 * 1024
+_MAX_ARRAY = 16_777_216
+_MAX_KV = 1_000_000
+# Размер фиксированного значения в байтах. BOOL — один байт, не четыре.
+_FIXED_SIZE = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+
+class GGUFParseError(ValueError):
+    """Заголовок GGUF повреждён. Это не повод читать файл целиком."""
 
 
 @dataclass(frozen=True)
@@ -41,10 +52,18 @@ def estimate_need(path: str | None, *, ctx_size: int | None, parallel: int) -> M
         n_embd = int(meta["embedding_length"])
         n_head = int(meta["head_count"])
         n_kv = int(meta.get("head_count_kv") or n_head)
-        head_dim = n_embd / n_head if n_head else 0
-        # K и V в f16, умножить на число параллельных слотов.
+        key_dim = meta.get("key_length")
+        value_dim = meta.get("value_length")
+        if key_dim or value_dim:
+            # Qwen3 и другие: head_dim не равен n_embd / n_head.
+            key_dim = int(key_dim or value_dim)
+            value_dim = int(value_dim or key_dim)
+            per_token = (key_dim + value_dim) * 2
+        else:
+            head_dim = n_embd / n_head if n_head else 0
+            per_token = head_dim * 2 * 2
         slots = max(1, parallel)
-        kv_mb = n_layers * ctx * n_kv * head_dim * 2 * 2 * slots / (1024 * 1024)
+        kv_mb = n_layers * ctx * n_kv * per_token * slots / (1024 * 1024)
     elif ctx > 0:
         kv_mb = weight_mb * 0.15
         note = "В заголовке нет числа слоёв, KV оценён как 15% весов"
@@ -67,26 +86,30 @@ def assert_fits(plan: PlacementPlan, need: ModelNeed | None) -> str | None:
 
 
 def read_gguf_metadata(path: Path) -> dict[str, int | str]:
-    data = path.read_bytes()
-    if len(data) < 24 or data[:4] != _GGUF_MAGIC:
-        return {}
-    position = 4
-    _version, position = _unpack(_U32, data, position)
-    _tensors, position = _unpack(_U64, data, position)
-    kv_count, position = _unpack(_U64, data, position)
-    found: dict[str, int | str] = {}
-    for _ in range(kv_count):
-        if position >= len(data):
-            break
-        key, position = _read_string(data, position)
-        if position + 4 > len(data):
-            break
-        vtype, position = _unpack(_U32, data, position)
-        value, position = _read_value(data, position, vtype)
-        short = _interesting(key)
-        if short and isinstance(value, (int, str)):
-            found[short] = value
-    return found
+    """Читает только пары ключ-значение. Тело тензоров не трогает."""
+
+    with path.open("rb") as handle:
+        magic = handle.read(4)
+        if len(magic) < 4 or magic != _GGUF_MAGIC:
+            return {}
+        prefix = handle.read(4 + 8 + 8)
+        # Короткий файл «GGUF» в тестах и заглушках — не повреждённый заголовок.
+        if len(prefix) < 20:
+            return {}
+        _version = _U32.unpack(prefix[:4])[0]
+        _tensors = _U64.unpack(prefix[4:12])[0]
+        kv_count = _U64.unpack(prefix[12:20])[0]
+        if kv_count > _MAX_KV:
+            raise GGUFParseError(f"в заголовке GGUF {kv_count} ключей, это похоже на повреждение")
+        found: dict[str, int | str] = {}
+        for _ in range(kv_count):
+            key = _read_string(handle)
+            vtype = _read_struct(handle, _U32)
+            value = _read_value(handle, vtype)
+            short = _interesting(key)
+            if short and isinstance(value, (int, str)):
+                found[short] = value
+        return found
 
 
 def _interesting(key: str) -> str | None:
@@ -98,40 +121,74 @@ def _interesting(key: str) -> str | None:
         return "head_count_kv"
     if key.endswith(".attention.head_count"):
         return "head_count"
+    if key.endswith(".attention.key_length"):
+        return "key_length"
+    if key.endswith(".attention.value_length"):
+        return "value_length"
     return None
 
 
-def _unpack(fmt: struct.Struct, data: bytes, position: int) -> tuple[int, int]:
-    value = fmt.unpack_from(data, position)[0]
-    return int(value), position + fmt.size
+def _read_exact(handle, size: int) -> bytes:
+    if size < 0:
+        raise GGUFParseError("отрицательная длина в заголовке GGUF")
+    blob = handle.read(size)
+    if len(blob) != size:
+        raise GGUFParseError("заголовок GGUF оборван")
+    return blob
 
 
-def _read_string(data: bytes, position: int) -> tuple[str, int]:
-    length, position = _unpack(_U64, data, position)
-    end = position + length
-    return data[position:end].decode("utf-8", "replace"), end
+def _read_struct(handle, fmt: struct.Struct) -> int:
+    return int(fmt.unpack(_read_exact(handle, fmt.size))[0])
 
 
-def _read_value(data: bytes, position: int, vtype: int) -> tuple[object, int]:
+def _read_string(handle) -> str:
+    length = _read_struct(handle, _U64)
+    if length > _MAX_STRING:
+        raise GGUFParseError(f"строка GGUF длиннее 16 МиБ ({length} байт), заголовок повреждён")
+    return _read_exact(handle, length).decode("utf-8", "replace")
+
+
+def _skip(handle, size: int) -> None:
+    if size < 0:
+        raise GGUFParseError("отрицательный размер значения GGUF")
+    if size == 0:
+        return
+    handle.seek(size, 1)
+
+
+def _read_value(handle, vtype: int) -> object:
     if vtype == 8:
-        return _read_string(data, position)
-    if vtype == 9:
-        elem_type, position = _unpack(_U32, data, position)
-        count, position = _unpack(_U64, data, position)
-        for _ in range(count):
-            _value, position = _read_value(data, position, elem_type)
-        return None, position
-    if vtype in {4, 5, 7}:
-        value, position = _unpack(_U32, data, position)
-        return value, position
-    if vtype in {10, 11}:
-        return _unpack(_U64, data, position)
-    if vtype in {0, 1}:
-        return data[position], position + 1
-    if vtype in {2, 3}:
-        return int.from_bytes(data[position : position + 2], "little"), position + 2
+        return _read_string(handle)
+    if vtype == 7:
+        return _read_exact(handle, 1)[0] != 0
+    if vtype == 4:
+        return _read_struct(handle, _U32)
+    if vtype == 5:
+        return _read_struct(handle, _I32)
+    if vtype == 10:
+        return _read_struct(handle, _U64)
+    if vtype == 11:
+        return _read_struct(handle, _I64)
+    if vtype in {0, 2}:
+        width = _FIXED_SIZE[vtype]
+        return int.from_bytes(_read_exact(handle, width), "little", signed=False)
+    if vtype in {1, 3}:
+        width = _FIXED_SIZE[vtype]
+        return int.from_bytes(_read_exact(handle, width), "little", signed=True)
     if vtype == 6:
-        return _F32.unpack_from(data, position)[0], position + 4
+        return _F32.unpack(_read_exact(handle, 4))[0]
     if vtype == 12:
-        return _F64.unpack_from(data, position)[0], position + 8
-    raise ValueError(f"неизвестный тип GGUF {vtype}")
+        return _F64.unpack(_read_exact(handle, 8))[0]
+    if vtype == 9:
+        elem_type = _read_struct(handle, _U32)
+        count = _read_struct(handle, _U64)
+        if count > _MAX_ARRAY:
+            raise GGUFParseError(f"массив GGUF из {count} элементов слишком большой, заголовок повреждён")
+        width = _FIXED_SIZE.get(elem_type)
+        if width is not None:
+            _skip(handle, width * count)
+            return None
+        for _ in range(count):
+            _read_value(handle, elem_type)
+        return None
+    raise GGUFParseError(f"неизвестный тип GGUF {vtype}")
