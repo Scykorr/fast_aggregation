@@ -1,3 +1,5 @@
+from fast_aggregation.node.service import endpoint_from_log
+
 import struct
 from pathlib import Path
 
@@ -105,3 +107,8 @@ def test_large_fixed_array_is_skipped(tmp_path: Path):
     raw[16:24] = struct.pack("<Q", 2)
     path.write_bytes(raw)
     assert read_gguf_metadata(path)["block_count"] == 7
+
+
+def test_rpc_log_endpoint_is_reported():
+    lines = ["hello", "Starting RPC server v1.0.0 endpoint : 192.168.56.1:50160"]
+    assert endpoint_from_log(lines) == "192.168.56.1:50160"

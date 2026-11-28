@@ -109,13 +109,37 @@ def test_rpc_start_reports_bind_failure_even_if_port_is_open(tmp_path: Path):
     assert service.describe()["rpc"]["running"] is False
 
 
+def test_rpc_probe_uses_the_bind_host_and_quotes_the_log(tmp_path: Path):
+    resources = machine(os_name="Windows", gpus=[gpu()])
+    service = _node(tmp_path, resources)
+    service.settings.bind_host = "192.168.2.102"
+    seen: list[tuple[int, str]] = []
+
+    def probe(port: int, host: str) -> bool:
+        seen.append((port, host))
+        return False
+
+    class LogProc(_Proc):
+        def tail(self, limit: int = 80) -> list[str]:
+            del limit
+            return ["Starting RPC server endpoint : 192.168.56.1:50160"]
+
+    service._port_ready = probe
+    service._process_factory = lambda argv, cwd, log_path: LogProc(argv, cwd, log_path)  # type: ignore[method-assign]
+    with pytest.raises(Exception) as caught:
+        service.start_rpc("b12359", "cpu")
+    assert seen and seen[0][1] == "192.168.2.102"
+    assert "192.168.56.1:50160" in str(caught.value)
+    assert "192.168.2.102" in str(caught.value)
+
+
 def test_rpc_argv_binds_lan(tmp_path: Path):
     resources = machine(os_name="Windows", gpus=[gpu()])
     service = _node(tmp_path, resources)
     service.start_rpc("b12359", "cuda")
     process = service._process
     assert process is not None
-    assert process.args[1:5] == ["--host", "0.0.0.0", "--port", "50052"]
+    assert process.args[1:5] == ["--host", "127.0.0.1", "--port", "50052"]
     service.stop_rpc()
 
 

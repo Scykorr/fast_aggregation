@@ -64,6 +64,7 @@ class Adapter:
     name: str
     ip: str
     vpn: bool = False
+    virtual: bool = False
 
 
 @dataclass(frozen=True)
@@ -222,15 +223,25 @@ def pick_lan_adapter(adapters: list[Adapter], explicit: str = "") -> Adapter | N
                 return adapter
         if is_private_ipv4(wanted) or wanted.count(".") == 3:
             return Adapter(name=wanted, ip=wanted, vpn=False)
-    private = [item for item in adapters if is_private_ipv4(item.ip) and not item.vpn]
-    if private:
-        return private[0]
-    any_lan = [item for item in adapters if is_private_ipv4(item.ip)]
-    return any_lan[0] if any_lan else None
+    from fast_aggregation.netinfo import gateway_interface, is_apipa
+
+    usable = [
+        item
+        for item in adapters
+        if is_private_ipv4(item.ip) and not item.vpn and not item.virtual and not is_apipa(item.ip)
+    ]
+    if not usable:
+        return None
+    gateway = gateway_interface()
+    if gateway:
+        matched = next((item for item in usable if item.name == gateway), None)
+        if matched is not None:
+            return matched
+    return usable[0]
 
 
 def lan_adapters() -> list[Adapter]:
-    from fast_aggregation.netinfo import _skip_interface
+    from fast_aggregation.netinfo import _skip_interface, is_apipa, is_unwanted_adapter
 
     found: list[Adapter] = []
     for name, addresses in psutil.net_if_addrs().items():
@@ -240,9 +251,10 @@ def lan_adapters() -> list[Adapter]:
             if address.family != socket.AF_INET:
                 continue
             ip = address.address or ""
-            if not ip or ip.startswith("127."):
+            if not ip or ip.startswith("127.") or is_apipa(ip):
                 continue
-            found.append(Adapter(name=name, ip=ip, vpn=is_vpn_name(name)))
+            virtual = is_unwanted_adapter(name)
+            found.append(Adapter(name=name, ip=ip, vpn=is_vpn_name(name) or virtual, virtual=virtual))
     return found
 
 

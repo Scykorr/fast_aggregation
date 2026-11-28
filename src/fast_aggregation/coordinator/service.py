@@ -73,6 +73,7 @@ class CoordinatorService:
         self.fingerprint = fingerprint
         self.phase = "idle"
         self.error: str | None = None
+        self.deploy = {"stage": "idle", "label": "", "detail": "", "percent": None, "nodes": []}
         self.plan: PlacementPlan | None = None
         self.engine: ManagedProcess | None = None
         self._started_remote: list[tuple[str, int, str]] = []
@@ -503,21 +504,38 @@ class CoordinatorService:
     def pairing_card(self) -> dict | None:
         if not self.pairing_code:
             return None
-        from fast_aggregation.netinfo import local_ipv4_addresses
+        from fast_aggregation.netinfo import interface_addresses, select_lan_addresses
         from fast_aggregation.security.token import join_uri
 
-        hosts = [ip for ip in local_ipv4_addresses() if not ip.startswith("127.")]
-        if not hosts and self.public_host and not str(self.public_host).startswith("127."):
-            hosts = [self.public_host]
+        rows = select_lan_addresses(interface_addresses(), primary_ip=str(self.public_host or ""))
+        if not rows and self.public_host and not str(self.public_host).startswith("127."):
+            rows = [{"ip": self.public_host, "name": "", "primary": True}]
         links = []
-        for host in hosts:
-            uri = join_uri(host, self.public_port, self.pairing_code, self.fingerprint)
-            links.append({"host": host, "uri": uri, "command": f'fastagg join --url "{uri}"'})
+        primary_uri = ""
+        for row in rows:
+            uri = join_uri(row["ip"], self.public_port, self.pairing_code, self.fingerprint)
+            if row.get("primary") and not primary_uri:
+                primary_uri = uri
+            links.append(
+                {
+                    "host": row["ip"],
+                    "name": row.get("name") or "",
+                    "primary": bool(row.get("primary")),
+                    "uri": uri,
+                    "command": f'fastagg join --url "{uri}"',
+                }
+            )
+        qr_svg = ""
+        if primary_uri:
+            import segno
+
+            qr_svg = segno.make(primary_uri, error="m").svg_inline(scale=4)
         return {
             "code": self.pairing_code,
             "fingerprint": self.fingerprint,
             "port": self.public_port,
             "links": links,
+            "qr_svg": qr_svg,
         }
 
     def rotate_pairing_code(self) -> dict:
@@ -576,6 +594,7 @@ class CoordinatorService:
             self.phase = "starting"
             self.error = None
             self._started_remote = []
+            self._set_deploy("check", "Проверка сборки", 0)
             try:
                 self._validate_model(model_path, hf_repo)
                 if self.node is not None:
@@ -599,7 +618,9 @@ class CoordinatorService:
                     "allow_cpu": allow_cpu,
                     "reserve_mb": reserve_mb,
                 }
+                self._set_deploy("rpc", "Запуск RPC на узлах", 0, nodes=[])
                 self._start_workers(plan)
+                self._set_deploy("unpack", "Распаковка сборки", 0)
                 binary = self._ensure_engine_binary()
                 argv = llama_server_argv(
                     binary,
@@ -616,6 +637,7 @@ class CoordinatorService:
                 process = self._process_factory(argv, binary.parent, log_path)
                 process.start()
                 self.engine = process
+                self._set_deploy("load", "Загрузка модели", 0)
                 if not self._wait_until_healthy():
                     tail = "\n".join(process.tail(40))
                     code = process.exit_code()
@@ -625,11 +647,14 @@ class CoordinatorService:
                         + tail
                     )
                 self.phase = "running"
+                self._set_deploy("ready", "Готово", 100)
                 self.schedule_bench()
                 return self.state()
             except Exception as exc:
                 self.error = str(exc)
                 self.phase = "error"
+                stage = str(self.deploy.get("label") or "запуск")
+                self._set_deploy("error", stage, self.deploy.get("percent"), detail=str(exc))
                 self._stop_processes()
                 if isinstance(exc, FastAggError):
                     raise
@@ -664,6 +689,7 @@ class CoordinatorService:
         return {
             "phase": self.phase,
             "error": self.error,
+            "deploy": dict(self.deploy),
             "participate": self.node is not None,
             "release": self.release,
             "engine_port": self.engine_port,
@@ -903,14 +929,36 @@ class CoordinatorService:
     def _pairing_view(self) -> dict | None:
         return self.pairing_card()
 
+    def _set_deploy(self, stage: str, label: str, percent, detail: str = "", nodes: list | None = None) -> None:
+        current = dict(getattr(self, "deploy", {}) or {})
+        current.update(
+            {
+                "stage": stage,
+                "label": label,
+                "detail": detail,
+                "percent": percent,
+                "nodes": list(current.get("nodes") or []) if nodes is None else nodes,
+            }
+        )
+        self.deploy = current
+
+    def deploy_view(self) -> dict:
+        return {"phase": self.phase, "error": self.error, "deploy": dict(self.deploy)}
+
     def _start_workers(self, plan: PlacementPlan) -> None:
         launched: set[str] = set()
+        nodes = []
+        total = len({device.node_id for device in plan.devices}) or 1
         for device in plan.devices:
             if device.node_id in launched:
                 continue
             launched.add(device.node_id)
+            nodes.append({"node_id": device.node_id, "name": device.node_name, "status": "starting"})
+            self._set_deploy("rpc", "Запуск RPC на узлах", int(100 * (len(nodes) - 1) / total), nodes=nodes)
             if self.node is not None and device.node_id == self.node.settings.node_id:
                 self.node.start_rpc(self.release, device.backend)
+                nodes[-1]["status"] = "up"
+                self._set_deploy("rpc", "Запуск RPC на узлах", int(100 * len(nodes) / total), nodes=nodes)
                 self.publish_local()
                 continue
             tracked = self.registry.get(device.node_id)
@@ -921,6 +969,8 @@ class CoordinatorService:
                 tracked.http_port,
                 {"release": self.release, "backend": device.backend, "cache": True},
             )
+            nodes[-1]["status"] = "up"
+            self._set_deploy("rpc", "Запуск RPC на узлах", int(100 * len(nodes) / total), nodes=nodes)
             self._started_remote.append((tracked.host, tracked.http_port, device.node_id))
             self.registry.upsert_details(
                 device.node_id,
@@ -952,7 +1002,9 @@ class CoordinatorService:
         if self._health_check is not None:
             return self._health_check()
         deadline = time.monotonic() + 180
+        started = time.monotonic()
         url = f"http://127.0.0.1:{self.engine_port}/health"
+        self._set_deploy("ready", "Проверка готовности", 0)
         while time.monotonic() < deadline:
             if self.engine is not None and not self.engine.running() and self.engine.exit_code() not in (None, 0):
                 return False
@@ -962,6 +1014,19 @@ class CoordinatorService:
                     return True
             except httpx.HTTPError:
                 pass
+            percent = None
+            if self.engine is not None:
+                for line in reversed(self.engine.tail(30)):
+                    digits = "".join(ch for ch in line if ch.isdigit())
+                    if "%" in line and digits:
+                        try:
+                            percent = max(0, min(100, int(digits[:3])))
+                        except ValueError:
+                            percent = None
+                        break
+            if percent is None:
+                percent = min(95, int((time.monotonic() - started) / 90 * 100))
+            self._set_deploy("load", "Загрузка модели", percent)
             time.sleep(0.4)
         return False
 

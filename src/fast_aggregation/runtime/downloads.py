@@ -32,6 +32,20 @@ def default_downloader(url: str, dest: Path) -> None:
         raise RuntimeError_(f"Не удалось скачать {url}: {exc}") from exc
 
 
+_ARCHIVE_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".zip", ".tar")
+
+
+def runtime_folder_name(asset_name: str) -> str:
+    """Каталог распаковки без суффикса архива, чтобы не совпасть с самим zip."""
+
+    name = Path(asset_name).name
+    lowered = name.lower()
+    for suffix in _ARCHIVE_SUFFIXES:
+        if lowered.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
 def archive_path(cache_root: Path, asset: ReleaseAsset) -> Path:
     return cache_root / asset.tag / f"{asset.name}.archive"
 
@@ -84,6 +98,7 @@ def ensure_runtime(
     downloader: Downloader | None = None,
     allow_download: bool = False,
     mirror: str | None = None,
+    on_extract: Callable[[int, int], None] | None = None,
 ) -> Path:
     """Возвращает каталог с распакованной сборкой.
 
@@ -93,9 +108,16 @@ def ensure_runtime(
     """
 
     asset = resolve_asset(tag, system, arch, backend, cuda_build=cuda_build)
-    folder = cache_root / asset.tag / asset.name
+    folder = cache_root / asset.tag / runtime_folder_name(asset.name)
+    legacy = cache_root / asset.tag / asset.name
     if _has_binary(folder, system, role):
         return folder
+    if legacy != folder and legacy.is_dir() and _has_binary(legacy, system, role):
+        return legacy
+    if folder.exists() and not folder.is_dir():
+        raise RuntimeError_(
+            f"На месте каталога сборки лежит файл {folder}. Уберите его и повторите."
+        )
     folder.mkdir(parents=True, exist_ok=True)
     archive = archive_path(cache_root, asset)
     staged = find_staged_archive(cache_root, asset.name)
@@ -109,12 +131,16 @@ def ensure_runtime(
             fetch = downloader or default_downloader
             fetch(asset.url, archive)
         else:
+            cuda_hint = ""
+            if backend.strip().lower() == "cuda":
+                from fast_aggregation.runtime.cuda_select import cudart_archive_name
+
+                cuda_hint = f" Для CUDA в ту же папку нужен ещё {cudart_archive_name(cuda_build or '12.4')}."
             raise RuntimeError_(
-                f"Нет локальной сборки {asset.name}. Положите архив в {archive.parent} "
-                "или получите его у координатора по локальной сети. "
-                "Загрузка из интернета выключена."
+                f"Нет локальной сборки {asset.name}. Положите архив в {cache_root / asset.tag}.{cuda_hint} "
+                "Либо получите его у координатора по локальной сети. Загрузка из интернета выключена."
             )
-    extract_archive(archive, folder)
+    extract_archive(archive, folder, on_progress=on_extract)
     _mark_executables(folder, system)
     if _os(system) == "windows" and backend.strip().lower() == "cuda":
         _overlay_cudart(folder, cache_root, asset.tag, cuda_build or "12.4")
@@ -170,17 +196,22 @@ def executable(folder: Path, system: str, role: str) -> Path:
     return matches[0]
 
 
-def extract_archive(archive: Path, dest: Path) -> None:
+def extract_archive(archive: Path, dest: Path, on_progress: Callable[[int, int], None] | None = None) -> None:
+    if dest.exists() and not dest.is_dir():
+        raise RuntimeError_(f"Нельзя распаковать в {dest}: там уже лежит файл.")
     dest.mkdir(parents=True, exist_ok=True)
     if zipfile.is_zipfile(archive):
-        _extract_zip(archive, dest)
+        _extract_zip(archive, dest, on_progress)
         return
     _extract_tar(archive, dest)
 
 
-def _extract_zip(archive: Path, dest: Path) -> None:
+def _extract_zip(archive: Path, dest: Path, on_progress: Callable[[int, int], None] | None = None) -> None:
     with zipfile.ZipFile(archive) as bundle:
-        for info in bundle.infolist():
+        infos = bundle.infolist()
+        total = sum(max(0, info.file_size) for info in infos) or 1
+        done = 0
+        for info in infos:
             name = info.filename.replace("\\", "/")
             if not name or name.endswith("/"):
                 if name:
@@ -190,6 +221,9 @@ def _extract_zip(archive: Path, dest: Path) -> None:
             target.parent.mkdir(parents=True, exist_ok=True)
             with bundle.open(info, "r") as source, target.open("wb") as handle:
                 shutil.copyfileobj(source, handle)
+            done += max(0, info.file_size)
+            if on_progress is not None:
+                on_progress(done, total)
 
 
 def _extract_tar(archive: Path, dest: Path) -> None:

@@ -575,7 +575,7 @@ def _run_coordinator(
         args,
         http_port=plan.dashboard_port,
         rpc_port=plan.rpc_port,
-        bind_host=plan.rpc_host,
+        bind_host="127.0.0.1",
         advertise=advertise,
     )
     bundle = data / "trusted-bundle.pem"

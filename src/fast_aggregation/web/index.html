@@ -72,7 +72,7 @@
       <h1>fastagg <span id="header-version" class="muted"></span></h1>
       <div class="muted">Локальный кластер. Интерфейс не ходит в интернет.</div>
     </div>
-    <div>Состояние: <span id="phase" class="phase">…</span><div id="pair" class="muted"></div></div>
+    <div>Состояние: <span id="phase" class="phase">…</span><div id="pair" class="muted"></div><div id="deploy-box" hidden></div></div>
   </header>
   <nav>
     <button type="button" data-tab="overview" class="active">Обзор</button>
@@ -255,6 +255,18 @@
       const warn = $("#version-warn");
       warn.hidden = mismatches.length === 0;
       warn.textContent = mismatches.map((node) => (node.name || node.node_id) + ": " + (node.version_detail || "другая версия")).join(" · ");
+      const deployBox = $("#deploy-box");
+      const deploy = state.deploy;
+      if (deployBox) {
+        if (deploy && deploy.stage && deploy.stage !== "idle") {
+          deployBox.hidden = false;
+          const pct = deploy.percent == null ? 0 : deploy.percent;
+          const nodes = (deploy.nodes || []).map((item) => esc(item.name || item.node_id) + " " + esc(item.status || "")).join(", ");
+          deployBox.innerHTML = "<div>" + esc(deploy.label || "") + (deploy.detail ? " — " + esc(deploy.detail) : "") + "</div>"
+            + "<div class='bar'><span style='width:" + pct + "%'></span></div>"
+            + (nodes ? "<div class='muted'>" + nodes + "</div>" : "");
+        }
+      }
       const phase = $("#phase");
       phase.textContent = state.phase + (state.error ? " — " + state.error : "");
       phase.className = "phase " + (state.phase || "");
@@ -365,21 +377,28 @@
         refresh();
       };
     }
-    function pairHtml(pair) {
-      const links = pair.links || [];
-      const first = links[0];
-      const rows = links.map((item) => `<div>
-        <div class="muted">${esc(item.host)}</div>
+    function linkBlock(item) {
+      const mark = item.primary ? "основной" : "";
+      return `<div>
+        <div class="muted">${esc(item.host)} ${mark}</div>
         <input readonly value="${esc(item.uri)}" />
         <button type="button" class="ghost" data-copy="${esc(item.uri)}">Копировать ссылку</button>
         <input readonly value="${esc(item.command)}" />
         <button type="button" class="ghost" data-copy="${esc(item.command)}">Копировать команду</button>
-      </div>`).join("") || "<p class='warn'>Нет адреса локальной сети, только петля. Подключите адаптер LAN.</p>";
-      const qr = first ? `<img alt="QR" src="/api/pair/qr.svg?host=${encodeURIComponent(first.host)}" width="180" height="180" />` : "";
+      </div>`;
+    }
+    function pairHtml(pair) {
+      const links = pair.links || [];
+      const main = links.find((item) => item.primary) || links[0];
+      const others = links.filter((item) => item !== main);
+      const rows = main ? linkBlock(main) : "<p class='warn'>Нет адреса локальной сети. Подключите адаптер LAN.</p>";
+      const extra = others.length ? `<details><summary>другие адреса</summary>${others.map(linkBlock).join("")}</details>` : "";
+      const qr = pair.qr_svg ? `<div class="qr">${pair.qr_svg}</div>` : "";
       return `<p>Код: <b>${esc(pair.code)}</b></p>
         <p class="muted">Отпечаток: ${esc(pair.fingerprint || "")}</p>
         ${qr}
         ${rows}
+        ${extra}
         <button type="button" id="new-code" class="ghost">Новый код</button>`;
     }
 
@@ -641,13 +660,32 @@
       const path = event.target.dataset && event.target.dataset.start;
       if (!path) return;
       event.target.disabled = true;
+      const box = $("#deploy-box");
+      if (box) { box.hidden = false; box.textContent = "Запуск…"; }
       const response = await fetch("/api/cluster/start", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({model_path: path, ctx_size: Number($("#ctx").value) || 4096, allow_cpu: $("#allow-cpu").checked, parallel: 1, reserve_mb: 512})
       });
+      const watch = setInterval(async () => {
+        try {
+          const status = await fetch("/api/cluster/status");
+          const body = await status.json();
+          state.deploy = body.deploy;
+          state.phase = body.phase;
+          state.error = body.error;
+          const phase = $("#phase");
+          if (phase) phase.textContent = (body.phase || "") + (body.error ? " — " + body.error : "");
+          const deploy = body.deploy || {};
+          if (box) {
+            const pct = deploy.percent == null ? 0 : deploy.percent;
+            box.innerHTML = "<div>" + esc(deploy.label || body.phase || "") + (deploy.detail ? " — " + esc(deploy.detail) : "") + "</div><div class='bar'><span style='width:" + pct + "%'></span></div>";
+          }
+        } catch (error) { /* опрос ещё идёт */ }
+      }, 700);
       const data = await response.json();
-      if (!response.ok) $("#file-msg").textContent = data.detail || "Развернуть модель не удалось";
+      clearInterval(watch);
+      if (!response.ok) $("#file-msg").textContent = (data.detail || "Развернуть модель не удалось");
       else $("#file-msg").textContent = "";
       event.target.disabled = false;
       refresh();

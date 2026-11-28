@@ -90,11 +90,13 @@ def test_pairing_card_uses_lan_addresses_not_loopback(tmp_path: Path, monkeypatc
     service.public_host = "10.32.237.25"
     service.public_port = 47080
     monkeypatch.setattr(
-        "fast_aggregation.netinfo.local_ipv4_addresses",
-        lambda: ["127.0.0.1", "10.32.237.25", "192.168.0.8"],
+        "fast_aggregation.netinfo.interface_addresses",
+        lambda: [("127.0.0.1", "lo"), ("169.254.1.1", "Ethernet"), ("192.168.56.1", "VirtualBox Host-Only"), ("10.32.237.25", "Ethernet"), ("192.168.0.8", "Ethernet 2")],
     )
     card = service.pairing_card()
     assert [item["host"] for item in card["links"]] == ["10.32.237.25", "192.168.0.8"]
+    assert card["links"][0]["primary"] is True
+    assert "<svg" in card["qr_svg"]
     assert card["links"][0]["uri"].startswith("fastagg://10.32.237.25:47080?code=Q9TD93RU&fp=aa:bb")
     assert card["links"][0]["command"].startswith('fastagg join --url "fastagg://')
     rotated = service.rotate_pairing_code()

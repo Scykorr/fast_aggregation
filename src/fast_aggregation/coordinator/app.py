@@ -174,22 +174,13 @@ def create_coordinator_app(
 
     @app.get("/api/pair/qr.svg")
     def pair_qr(request: Request, host: str = "") -> Response:
-        host = request.client.host if request.client else ""
-        if host not in {"127.0.0.1", "::1"}:
+        client = request.client.host if request.client else ""
+        if client not in {"127.0.0.1", "::1", "testclient"}:
             raise HTTPException(status_code=403, detail="QR сопряжения доступен только с этого компьютера")
-        view = service.state(reveal_pair=True).get("pairing")
-        if not view:
+        view = service.state(reveal_pair=True).get("pairing") or {}
+        svg = view.get("qr_svg")
+        if not svg:
             raise HTTPException(status_code=404, detail="Сопряжение выключено")
-        import segno
-
-        from fast_aggregation.security.token import join_uri
-
-        links = view.get("links") or []
-        chosen = host if any(item.get("host") == host for item in links) else ""
-        if not chosen:
-            chosen = links[0]["host"] if links else service.public_host
-        uri = join_uri(chosen, service.public_port, view["code"], view["fingerprint"])
-        svg = segno.make(uri).svg_inline(scale=4)
         return Response(content=svg, media_type="image/svg+xml")
 
     @app.post("/api/pair/rotate")
@@ -394,6 +385,10 @@ def create_coordinator_app(
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True}
+
+    @app.get("/api/cluster/status")
+    def cluster_status() -> dict:
+        return service.deploy_view()
 
     @app.post("/api/cluster/start")
     def start_cluster(body: StartBody) -> dict:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import platform
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -57,7 +58,7 @@ class NodeService:
         self._prober = prober
         self._runtime_fetcher = runtime_fetcher
         self._process_factory = process_factory or _default_process
-        self._port_ready = port_ready or (lambda port: wait_for_port(port, timeout=25))
+        self._port_ready = port_ready
         self._lock = threading.Lock()
         self._process: ManagedProcess | None = None
         self._deep_probe = prober is None
@@ -128,14 +129,22 @@ class NodeService:
             binary = executable(folder, self.resources.os_name, "rpc")
             self._stop_locked()
             log_path = self.settings.data_dir / "logs" / "rpc-server.log"
-            host = self.settings.bind_host or "0.0.0.0"
+            host = self.settings.bind_host or "127.0.0.1"
+            if host == "0.0.0.0":
+                host = "127.0.0.1"
             argv = rpc_server_argv(binary, host=host, port=self.settings.rpc_port, cache=cache)
             process = self._process_factory(argv, binary.parent, log_path)
             process.start()
             self._process = process
-            if not self._port_ready(self.settings.rpc_port):
-                tail = "\n".join(process.tail(30))
-                self.rpc_error = "ggml-rpc-server не открыл порт. " + tail
+            if not self._probe_port(self.settings.rpc_port, host):
+                tail_lines = process.tail(30)
+                tail = "\n".join(tail_lines)
+                logged = endpoint_from_log(tail_lines)
+                seen = logged or f"{host}:{self.settings.rpc_port}"
+                self.rpc_error = (
+                    f"ggml-rpc-server не открыл {host}:{self.settings.rpc_port}. "
+                    f"В журнале endpoint: {seen}. " + tail
+                )
                 code = process.exit_code()
                 self._stop_locked()
                 suffix = f" Код выхода: {code}." if code not in (None, 0) else ""
@@ -159,13 +168,16 @@ class NodeService:
     def start_aux(self, role: str, model_path: str, port: int, extra_args: list[str]) -> dict:
         folder = self._fetch_runtime(self.settings.release or "b12359", self.settings.preferred_backend or "cpu")
         binary = executable(folder, self.resources.os_name, "server")
-        argv = [str(binary), "--host", "0.0.0.0", "--port", str(port), "--model", model_path, *extra_args]
+        host = self.settings.bind_host or "127.0.0.1"
+        if host == "0.0.0.0":
+            host = "127.0.0.1"
+        argv = [str(binary), "--host", host, "--port", str(port), "--model", model_path, *extra_args]
         log_path = self.settings.data_dir / "logs" / f"aux-{role}.log"
         process = self._process_factory(argv, binary.parent, log_path)
         process.start()
-        if not self._port_ready(port):
+        if not self._probe_port(port, host):
             process.stop()
-            raise RuntimeError_(f"llama-server роли {role} не открыл порт {port}")
+            raise RuntimeError_(f"llama-server роли {role} не открыл {host}:{port}")
         self._aux[role] = {"process": process, "port": port, "model": model_path, "running": True}
         return {"role": role, "port": port, "running": True, "model": model_path}
 
@@ -180,6 +192,14 @@ class NodeService:
             role: {"port": item["port"], "model": item["model"], "running": bool(item.get("process") and item["process"].running())}
             for role, item in self._aux.items()
         }
+
+    def _probe_port(self, port: int, host: str) -> bool:
+        if self._port_ready is None:
+            return wait_for_port(port, timeout=25, host=host)
+        try:
+            return bool(self._port_ready(port, host))
+        except TypeError:
+            return bool(self._port_ready(port))
 
     def stop_rpc(self) -> dict:
         with self._lock:
@@ -233,6 +253,17 @@ def _default_process(argv: list[str], cwd: Path | None, log_path: Path) -> Manag
 
 def default_node_name() -> str:
     return platform.node() or "node"
+
+
+_ENDPOINT = re.compile(r"endpoint\s*:\s*(\*|[\d.]+):(\d+)", re.IGNORECASE)
+
+
+def endpoint_from_log(lines: list[str]) -> str:
+    for line in reversed(lines):
+        match = _ENDPOINT.search(line)
+        if match:
+            return f"{match.group(1)}:{match.group(2)}"
+    return ""
 
 
 def _rpc_failed(lines: list[str]) -> bool:
