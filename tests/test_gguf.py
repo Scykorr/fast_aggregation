@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from fast_aggregation.cluster.fit import GGUFParseError, estimate_need, read_gguf_metadata
+from fast_aggregation.cluster.fit import GGUFParseError, estimate_need, kv_bytes_per_token, read_gguf_metadata
 
 
 def _string(text: str) -> bytes:
@@ -107,6 +107,21 @@ def test_large_fixed_array_is_skipped(tmp_path: Path):
     raw[16:24] = struct.pack("<Q", 2)
     path.write_bytes(raw)
     assert read_gguf_metadata(path)["block_count"] == 7
+
+
+def test_kv_q8_is_about_half_of_f16():
+    meta = {"block_count": 64, "head_count": 40, "head_count_kv": 8, "key_length": 128, "value_length": 128, "embedding_length": 5120}
+    full = kv_bytes_per_token(meta, "f16")
+    compact = kv_bytes_per_token(meta, "q8_0")
+    assert full == 64 * 8 * (128 + 128) * 2
+    assert compact * 2 == full
+
+
+def test_prompt_cache_is_added_when_missing():
+    from fast_aggregation.coordinator.app import _with_prompt_cache
+
+    raw = _with_prompt_cache(b'{"messages":[{"role":"user","content":"hi"}]}')
+    assert b'"cache_prompt": true' in raw or b'"cache_prompt":true' in raw
 
 
 def test_rpc_log_endpoint_is_reported():

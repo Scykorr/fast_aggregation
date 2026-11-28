@@ -38,7 +38,7 @@ class ModelNeed:
     note: str
 
 
-def estimate_need(path: str | None, *, ctx_size: int | None, parallel: int) -> ModelNeed | None:
+def estimate_need(path: str | None, *, ctx_size: int | None, parallel: int, cache: str = "f16") -> ModelNeed | None:
     if not path:
         return None
     file = Path(path)
@@ -54,14 +54,15 @@ def estimate_need(path: str | None, *, ctx_size: int | None, parallel: int) -> M
         n_kv = int(meta.get("head_count_kv") or n_head)
         key_dim = meta.get("key_length")
         value_dim = meta.get("value_length")
+        width = {"f16": 2.0, "q8_0": 1.0, "q4_0": 0.5}.get(cache, 2.0)
         if key_dim or value_dim:
             # Qwen3 и другие: head_dim не равен n_embd / n_head.
             key_dim = int(key_dim or value_dim)
             value_dim = int(value_dim or key_dim)
-            per_token = (key_dim + value_dim) * 2
+            per_token = (key_dim + value_dim) * width
         else:
             head_dim = n_embd / n_head if n_head else 0
-            per_token = head_dim * 2 * 2
+            per_token = head_dim * width * 2
         slots = max(1, parallel)
         kv_mb = n_layers * ctx * n_kv * per_token * slots / (1024 * 1024)
     elif ctx > 0:
@@ -70,6 +71,24 @@ def estimate_need(path: str | None, *, ctx_size: int | None, parallel: int) -> M
     else:
         note = "Контекст не задан, в оценку входит только размер файла"
     return ModelNeed(weight_mb=weight_mb, kv_mb=kv_mb, total_mb=weight_mb + kv_mb, note=note)
+
+
+def kv_bytes_per_token(meta: dict, cache: str = "f16") -> int:
+    """Байты KV на один токен. q8_0 примерно вдвое меньше f16, q4_0 — вчетверо."""
+
+    layers = int(meta.get("block_count") or 0)
+    heads = int(meta.get("head_count") or 0)
+    kv_heads = int(meta.get("head_count_kv") or heads or 0)
+    key_dim = int(meta.get("key_length") or 0)
+    value_dim = int(meta.get("value_length") or 0)
+    if not key_dim and heads and meta.get("embedding_length"):
+        key_dim = int(int(meta["embedding_length"]) / heads) if heads else 0
+    if not value_dim:
+        value_dim = key_dim
+    width = {"f16": 2.0, "q8_0": 1.0, "q4_0": 0.5}.get(cache, 2.0)
+    if not layers or not kv_heads or not key_dim:
+        return 0
+    return int(layers * kv_heads * (key_dim + value_dim) * width)
 
 
 def assert_fits(plan: PlacementPlan, need: ModelNeed | None) -> str | None:

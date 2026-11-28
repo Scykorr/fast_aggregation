@@ -56,3 +56,16 @@ def test_llama_server_puts_rpc_before_device_and_rewrites_local_host():
     rendered = preview_command(argv)
     assert "llama-server.exe" in rendered
     assert "--rpc 127.0.0.1:50052,192.168.1.20:50052" in rendered
+    assert "--cache-reuse" in argv
+    cached = llama_server_argv(
+        Path("llama-server"),
+        plan,
+        model_path="m.gguf",
+        hf_repo=None,
+        port=18080,
+        cache_type="q8_0",
+        slot_save_path="D:/fastagg/slots",
+    )
+    assert cached[cached.index("--cache-type-k") + 1] == "q8_0"
+    assert "--flash-attn" in cached
+    assert cached[cached.index("--slot-save-path") + 1] == "D:/fastagg/slots"

@@ -40,6 +40,9 @@ def llama_server_argv(
     gpu_layers: str = "all",
     local_node_id: str | None = None,
     local_rpc_host: str = "127.0.0.1",
+    cache_type: str = "f16",
+    cache_reuse: int = 256,
+    slot_save_path: str | None = None,
 ) -> list[str]:
     if not model_path and not hf_repo:
         raise ValueError("Нужен путь к GGUF или репозиторий Hugging Face")
@@ -80,6 +83,13 @@ def llama_server_argv(
             ",".join(str(value) for value in plan.tensor_split),
         ]
     )
+    kind = (cache_type or "f16").strip().lower()
+    if kind in {"q8_0", "q4_0"}:
+        argv.extend(["--cache-type-k", kind, "--cache-type-v", kind, "--flash-attn", "on"])
+    if cache_reuse and cache_reuse > 0:
+        argv.extend(["--cache-reuse", str(int(cache_reuse))])
+    if slot_save_path:
+        argv.extend(["--slot-save-path", slot_save_path])
     return argv
 
 

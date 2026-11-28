@@ -32,6 +32,9 @@ class StartBody(BaseModel):
     parallel: int = 1
     allow_cpu: bool = False
     reserve_mb: int = DEFAULT_VRAM_RESERVE_MB
+    cache_type: str = "f16"
+    placement: str = "auto"
+    slot_save_path: str = ""
 
 
 class PairBody(BaseModel):
@@ -400,7 +403,19 @@ def create_coordinator_app(
                 parallel=body.parallel,
                 allow_cpu=body.allow_cpu,
                 reserve_mb=body.reserve_mb,
+                cache_type=body.cache_type or "f16",
+                placement=body.placement or "auto",
+                slot_save_path=body.slot_save_path or None,
             )
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/cluster/switch")
+    def switch_model(body: StartBody) -> dict:
+        if not body.model_path:
+            raise HTTPException(status_code=400, detail="Нужен путь к GGUF")
+        try:
+            return service.switch_model(body.model_path)
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -448,6 +463,8 @@ def create_coordinator_app(
             service.note_chat(True)
         url = f"http://127.0.0.1:{service.engine_port}/v1/{path}"
         body = await request.body()
+        if path in {"chat/completions", "completions"} and body:
+            body = _with_prompt_cache(body)
         headers = {
             key: value
             for key, value in request.headers.items()
@@ -521,6 +538,19 @@ def _remember_node_cert(service: CoordinatorService, node_id: str, pem: str) -> 
     if pem.strip() not in existing:
         with Path(bundle).open("a", encoding="utf-8") as handle:
             handle.write("\n" + pem.strip() + "\n")
+
+
+def _with_prompt_cache(body: bytes) -> bytes:
+    import json
+
+    try:
+        payload = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return body
+    if not isinstance(payload, dict):
+        return body
+    payload.setdefault("cache_prompt", True)
+    return json.dumps(payload).encode("utf-8")
 
 
 def _blank(value: str | None) -> str | None:

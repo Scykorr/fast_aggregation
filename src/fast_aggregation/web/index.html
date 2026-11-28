@@ -70,6 +70,7 @@
   <header>
     <div>
       <h1>fastagg <span id="header-version" class="muted"></span></h1>
+      <div id="active-model" class="muted"></div>
       <div class="muted">Локальный кластер. Интерфейс не ходит в интернет.</div>
     </div>
     <div>Состояние: <span id="phase" class="phase">…</span><div id="pair" class="muted"></div><div id="deploy-box" hidden></div></div>
@@ -127,7 +128,24 @@
       <section>
         <h2>Что поместится</h2>
         <form id="ctx-form">
-          <label>Контекст для оценки<input id="ctx" type="number" min="256" step="256" value="4096" /></label>
+          <label>Контекст
+            <select id="ctx-preset">
+              <option value="4096">4k</option>
+              <option value="8192">8k</option>
+              <option value="16384">16k</option>
+              <option value="32768">32k</option>
+              <option value="custom">свой</option>
+            </select>
+          </label>
+          <label>Свой контекст<input id="ctx" type="number" min="256" step="256" value="4096" /></label>
+          <label>Сжатие KV-кэша
+            <select id="kv-cache">
+              <option value="f16">выкл</option>
+              <option value="q8_0">q8_0</option>
+              <option value="q4_0">q4_0, эксперимент</option>
+            </select>
+          </label>
+          <p id="kv-hint" class="muted"></p>
           <label>CPU-узлы<input id="allow-cpu" type="checkbox" /></label>
           <button type="submit" class="ghost">Пересчитать</button>
         </form>
@@ -237,6 +255,11 @@
 
     function render() {
       const shown = state.fastagg_version || state.version || "";
+      const active = $("#active-model");
+      if (active) {
+        const model = state.active_model;
+        active.textContent = model && model.name ? ("Модель: " + model.name + (model.ctx ? ", контекст " + model.ctx : "") + (model.cache_type && model.cache_type !== "f16" ? ", KV " + model.cache_type : "")) : "";
+      }
       const ports = state.ports || {};
       const net = $("#net-box");
       if (net) {
@@ -352,7 +375,7 @@
           <td>${mb(item.size_mib)}</td>
           <td>${mb(item.need_mib)}</td>
           <td class="${item.fits ? "ok" : "bad"}">${item.fits ? "влезет" : esc(item.error || "не влезет")}</td>
-          <td><button class="ghost" data-start="${esc(item.path)}">Развернуть</button></td>
+          <td>${item.path && state.active_model && state.active_model.path === item.path ? "запущена" : ""}<button class="ghost" data-start="${esc(item.path)}">${item.path && state.active_model && state.active_model.running && state.active_model.path !== item.path ? "Переключиться на эту" : "Развернуть"}</button></td>
         </tr>`).join("") + "</tbody></table>";
     }
 
@@ -608,6 +631,15 @@
       refresh();
     });
     $("#ctx-form").addEventListener("submit", (event) => { event.preventDefault(); refresh(); });
+    const preset = $("#ctx-preset");
+    if (preset) preset.addEventListener("change", () => {
+      if (preset.value !== "custom") $("#ctx").value = preset.value;
+      const cache = $("#kv-cache");
+      const factor = !cache || cache.value === "f16" ? "полный f16" : (cache.value === "q8_0" ? "примерно вдвое меньше" : "примерно вчетверо меньше, эксперимент");
+      const hint = $("#kv-hint");
+      if (hint) hint.textContent = "Контекст " + $("#ctx").value + ". KV-кэш: " + factor + " относительно f16. Таблица ниже считает выбранный контекст.";
+      refresh();
+    });
     const dirForm = $("#models-dir-form");
     if (dirForm) dirForm.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -662,10 +694,11 @@
       event.target.disabled = true;
       const box = $("#deploy-box");
       if (box) { box.hidden = false; box.textContent = "Запуск…"; }
-      const response = await fetch("/api/cluster/start", {
+      const switching = state.active_model && state.active_model.running && state.active_model.path && state.active_model.path !== path;
+      const response = await fetch(switching ? "/api/cluster/switch" : "/api/cluster/start", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({model_path: path, ctx_size: Number($("#ctx").value) || 4096, allow_cpu: $("#allow-cpu").checked, parallel: 1, reserve_mb: 512})
+        body: JSON.stringify({model_path: path, ctx_size: Number($("#ctx").value) || 4096, allow_cpu: $("#allow-cpu").checked, parallel: 1, reserve_mb: 512, cache_type: ($("#kv-cache") && $("#kv-cache").value) || "f16", placement: ($("#placement") && $("#placement").value) || "auto"})
       });
       const watch = setInterval(async () => {
         try {

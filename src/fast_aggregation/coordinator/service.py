@@ -585,6 +585,10 @@ class CoordinatorService:
         parallel: int,
         allow_cpu: bool,
         reserve_mb: int,
+        cache_type: str = "f16",
+        cache_reuse: int = 256,
+        slot_save_path: str | None = None,
+        placement: str = "auto",
     ) -> dict:
         with self._lock:
             if self.phase in {"starting", "stopping"}:
@@ -617,6 +621,10 @@ class CoordinatorService:
                     "parallel": parallel,
                     "allow_cpu": allow_cpu,
                     "reserve_mb": reserve_mb,
+                    "cache_type": cache_type or "f16",
+                    "cache_reuse": cache_reuse or 256,
+                    "slot_save_path": slot_save_path or "",
+                    "placement": placement or "auto",
                 }
                 self._set_deploy("rpc", "Запуск RPC на узлах", 0, nodes=[])
                 self._start_workers(plan)
@@ -632,6 +640,9 @@ class CoordinatorService:
                     parallel=parallel,
                     local_node_id=self.node.settings.node_id if self.node else None,
                     local_rpc_host=self._local_rpc_host(),
+                    cache_type=str(self._launch.get("cache_type") or "f16"),
+                    cache_reuse=int(self._launch.get("cache_reuse") or 256),
+                    slot_save_path=self._launch.get("slot_save_path") or None,
                 )
                 log_path = self.data_dir / "logs" / "llama-server.log"
                 process = self._process_factory(argv, binary.parent, log_path)
@@ -659,6 +670,41 @@ class CoordinatorService:
                 if isinstance(exc, FastAggError):
                     raise
                 raise RuntimeError_(str(exc)) from exc
+
+    def active_model(self) -> dict | None:
+        launch = self._launch or {}
+        path = str(launch.get("model_path") or "")
+        if not path and not launch.get("hf_repo"):
+            return None
+        name = Path(path).name if path else str(launch.get("hf_repo"))
+        return {
+            "name": name,
+            "path": path,
+            "ctx": launch.get("ctx_size"),
+            "cache_type": launch.get("cache_type") or "f16",
+            "placement": launch.get("placement") or "auto",
+            "running": self.phase == "running",
+        }
+
+    def switch_model(self, model_path: str) -> dict:
+        previous = (self.active_model() or {}).get("name") or "текущей"
+        launch = dict(self._launch or {})
+        if self.phase == "running":
+            self.stop_cluster(keep_launch=True)
+        target = Path(model_path).name
+        self._set_deploy("switch", f"Переключение с {previous} на {target}", 0)
+        return self.start_cluster(
+            model_path=model_path,
+            hf_repo=None,
+            ctx_size=launch.get("ctx_size"),
+            parallel=int(launch.get("parallel") or 1),
+            allow_cpu=bool(launch.get("allow_cpu")),
+            reserve_mb=int(launch.get("reserve_mb") or 512),
+            cache_type=str(launch.get("cache_type") or "f16"),
+            cache_reuse=int(launch.get("cache_reuse") or 256),
+            slot_save_path=launch.get("slot_save_path") or None,
+            placement=str(launch.get("placement") or "auto"),
+        )
 
     def stop_cluster(self, *, keep_launch: bool = False) -> dict:
         with self._lock:
@@ -690,6 +736,7 @@ class CoordinatorService:
             "phase": self.phase,
             "error": self.error,
             "deploy": dict(self.deploy),
+            "active_model": self.active_model(),
             "participate": self.node is not None,
             "release": self.release,
             "engine_port": self.engine_port,
