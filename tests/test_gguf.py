@@ -124,6 +124,21 @@ def test_prompt_cache_is_added_when_missing():
     assert b'"cache_prompt": true' in raw or b'"cache_prompt":true' in raw
 
 
+def test_pairing_qr_svg_is_black_on_a_white_square():
+    import re
+
+    from fast_aggregation.coordinator.service import pairing_qr_svg
+
+    svg = pairing_qr_svg("fastagg://192.168.2.102:47080?code=Q9TD93RU&fp=aa")
+    assert 'fill="#fff"' in svg
+    assert 'stroke="#000"' in svg or 'fill="#000"' in svg
+    assert 'fill="none"' not in svg
+    width = int(re.search(r'width="(\d+)"', svg).group(1))
+    assert 220 <= width <= 260
+    # Белый прямоугольник покрывает код и тихую зону: рисунок модулей начинается с M4.
+    assert "M4 " in svg
+
+
 def test_rpc_log_endpoint_is_reported():
     lines = ["hello", "Starting RPC server v1.0.0 endpoint : 192.168.56.1:50160"]
     assert endpoint_from_log(lines) == "192.168.56.1:50160"

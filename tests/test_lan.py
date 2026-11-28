@@ -97,6 +97,9 @@ def test_pairing_card_uses_lan_addresses_not_loopback(tmp_path: Path, monkeypatc
     assert [item["host"] for item in card["links"]] == ["10.32.237.25", "192.168.0.8"]
     assert card["links"][0]["primary"] is True
     assert "<svg" in card["qr_svg"]
+    assert 'fill="#fff"' in card["qr_svg"]
+    assert 'stroke="#000"' in card["qr_svg"] or 'fill="#000"' in card["qr_svg"]
+    assert "M0 0h" in card["qr_svg"] and "M4 " in card["qr_svg"]
     assert card["links"][0]["uri"].startswith("fastagg://10.32.237.25:47080?code=Q9TD93RU&fp=aa:bb")
     assert card["links"][0]["command"].startswith('fastagg join --url "fastagg://')
     rotated = service.rotate_pairing_code()

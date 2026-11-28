@@ -525,11 +525,7 @@ class CoordinatorService:
                     "command": f'fastagg join --url "{uri}"',
                 }
             )
-        qr_svg = ""
-        if primary_uri:
-            import segno
-
-            qr_svg = segno.make(primary_uri, error="m").svg_inline(scale=4)
+        qr_svg = pairing_qr_svg(primary_uri) if primary_uri else ""
         return {
             "code": self.pairing_code,
             "fingerprint": self.fingerprint,
@@ -1447,6 +1443,23 @@ class CoordinatorService:
             return
         if self.plan is not None:
             self.plan.warnings.append("Слои перераспределены: " + message)
+
+
+def pairing_qr_svg(uri: str) -> str:
+    """Чёрные модули на белом квадрате с тихой зоной в 4 модуля."""
+
+    import segno
+
+    code = segno.make(uri, error="m")
+    modules = code.symbol_size(scale=1, border=0)[0]
+    span = modules + 8
+    scale = 4
+    for candidate in range(8, 1, -1):
+        size = span * candidate
+        if 220 <= size <= 260:
+            scale = candidate
+            break
+    return code.svg_inline(scale=scale, border=4, dark="#000", light="#fff")
 
 
 def _role_public(spec: dict | None) -> dict:
