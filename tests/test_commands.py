@@ -6,6 +6,21 @@ from fast_aggregation.runtime.commands import llama_server_argv, preview_command
 from tests.helpers import gpu, machine
 
 
+def test_single_node_mode_keeps_the_largest_gpu():
+    from fast_aggregation.cluster.planner import narrow_to_one
+
+    nodes = [
+        ClusterNode("a", "a", "10.0.0.2", 1, 2, True, machine(gpus=[gpu(name="small", free=6000, total=6000)]), "cuda"),
+        ClusterNode("b", "b", "10.0.0.3", 1, 2, True, machine(gpus=[gpu(name="big", free=16000, total=16000)]), "cuda"),
+    ]
+    plan = plan_placement(nodes, reserve_mb=0)
+    single = narrow_to_one(plan, 8000)
+    assert single is not None
+    assert len(single.devices) == 1
+    assert single.devices[0].memory_mb >= 8000
+    assert narrow_to_one(plan, 10**9) is None
+
+
 def test_rpc_server_binds_all_interfaces():
     argv = rpc_server_argv(Path("ggml-rpc-server.exe"), port=50052, cache=True)
     assert argv[:5] == ["ggml-rpc-server.exe", "--host", "0.0.0.0", "--port", "50052"]

@@ -27,6 +27,22 @@ _ANDROID_ORDER = ("opencl", "cpu")
 _OTHER_ORDER = ("cuda", "rocm", "vulkan", "sycl", "metal", "opencl", "cpu")
 
 
+def narrow_to_one(plan: PlacementPlan, need_mb: float | None) -> PlacementPlan | None:
+    """Оставляет самый вместительный узел, если модель на него помещается."""
+
+    if not plan.devices:
+        return None
+    best = max(plan.devices, key=lambda item: item.memory_mb)
+    if need_mb is not None and best.memory_mb < need_mb:
+        return None
+    best.share = 1.0
+    best.weight = best.memory_mb
+    return PlacementPlan(
+        devices=[best],
+        warnings=list(plan.warnings) + ["Модель помещается на одном узле, слои не режутся."],
+    )
+
+
 def choose_backend(resources: MachineResources, preference: str, system: str | None = None) -> str:
     available = resources.backend_names()
     wanted = (preference or "auto").strip().lower()

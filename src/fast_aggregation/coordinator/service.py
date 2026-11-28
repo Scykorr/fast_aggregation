@@ -23,7 +23,7 @@ from fast_aggregation.constants import COORDINATOR_PORT, DEFAULT_LLAMA_RELEASE, 
 from fast_aggregation.version import full_version, product_version
 from fast_aggregation.coordinator.client import HttpNodeClient, NodeClient
 from fast_aggregation.discovery.scan import hosts_in_cidr, scan_tcp
-from fast_aggregation.errors import FastAggError, RuntimeError_
+from fast_aggregation.errors import FastAggError, PlacementError, RuntimeError_
 from fast_aggregation.models import NodeLimits, PlacementPlan, limits_from_dict, resources_from_dict
 from fast_aggregation.node.service import NodeService
 from fast_aggregation.resources.probe import normalize_arch
@@ -610,10 +610,29 @@ class CoordinatorService:
                     reserve_mb=reserve_mb,
                     need_mb=need.total_mb if need else None,
                 )
+                mode = (placement or "auto").strip().lower()
+                if mode not in {"auto", "single", "split", "replica"}:
+                    mode = "auto"
+                if mode != "split":
+                    from fast_aggregation.cluster.planner import narrow_to_one
+
+                    single = narrow_to_one(plan, need.total_mb if need else None)
+                    if single is not None:
+                        plan = single
+                        if mode == "replica":
+                            plan.warnings.append(
+                                "Копия пока одна: полные копии на других ПК требуют, чтобы GGUF лежал на каждом узле."
+                            )
+                    elif mode in {"single", "replica"}:
+                        raise PlacementError(
+                            "Модель не помещается на один узел. Выберите режим «Разделить между узлами»."
+                        )
                 note = assert_fits(plan, need)
                 if note:
                     plan.warnings.append(note)
                 self.plan = plan
+                if len({device.node_id for device in plan.devices}) == 1 and mode != "split":
+                    self._assign_side_roles(plan.devices[0].node_id)
                 self._launch = {
                     "model_path": model_path,
                     "hf_repo": hf_repo,
@@ -975,6 +994,15 @@ class CoordinatorService:
 
     def _pairing_view(self) -> dict | None:
         return self.pairing_card()
+
+    def _assign_side_roles(self, keep: str) -> None:
+        for role in ("embedding", "rerank"):
+            try:
+                spec = self.assign_role(role)
+            except FastAggError:
+                continue
+            if spec.get("node_id") == keep:
+                continue
 
     def _set_deploy(self, stage: str, label: str, percent, detail: str = "", nodes: list | None = None) -> None:
         current = dict(getattr(self, "deploy", {}) or {})

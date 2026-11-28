@@ -110,6 +110,7 @@ def test_start_launches_workers_then_engine_with_rpc_first(tmp_path: Path):
         parallel=1,
         allow_cpu=False,
         reserve_mb=0,
+        placement="split",
     )
     assert state["phase"] == "running"
     assert [call[1] for call in calls] == ["192.168.1.10", "192.168.1.20"]

@@ -145,6 +145,14 @@
               <option value="q4_0">q4_0, эксперимент</option>
             </select>
           </label>
+          <label>Размещение
+            <select id="placement">
+              <option value="auto">Если влезает на одну машину — держать там</option>
+              <option value="split">Разделить между узлами</option>
+              <option value="replica">Копия на каждом узле</option>
+            </select>
+          </label>
+          <p class="muted">Одна машина быстрее для одного диалога. Разрез нужен, когда модель не влезает в одну карту. Копии дают больше одновременных запросов; пока поднимается одна копия, если файл модели есть только на координаторе.</p>
           <p id="kv-hint" class="muted"></p>
           <label>CPU-узлы<input id="allow-cpu" type="checkbox" /></label>
           <button type="submit" class="ghost">Пересчитать</button>
