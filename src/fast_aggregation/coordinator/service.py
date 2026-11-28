@@ -28,8 +28,8 @@ from fast_aggregation.models import NodeLimits, PlacementPlan, limits_from_dict,
 from fast_aggregation.node.service import NodeService
 from fast_aggregation.resources.probe import normalize_arch
 from fast_aggregation.runtime.commands import llama_server_argv, preview_command
-from fast_aggregation.runtime.downloads import ensure_runtime, executable
-from fast_aggregation.runtime.processes import ManagedProcess
+from fast_aggregation.runtime.downloads import ensure_runtime, executable, missing_runtime_message, required_runtime_names
+from fast_aggregation.runtime.processes import ManagedProcess, reap_orphaned_servers
 from fast_aggregation.runtime.releases import engine_backend
 
 log = logging.getLogger("fast_aggregation")
@@ -77,6 +77,8 @@ class CoordinatorService:
         self.plan: PlacementPlan | None = None
         self.engine: ManagedProcess | None = None
         self._started_remote: list[tuple[str, int, str]] = []
+        self._started_aux: list[tuple[str, int, str]] = []
+        self._reap_orphans()
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -91,6 +93,12 @@ class CoordinatorService:
         self.trusted_bundle: Path | None = None
         self.models_dir: Path | None = None
         self.allow_download = False
+
+    def _reap_orphans(self) -> None:
+        try:
+            reap_orphaned_servers(self.data_dir / "runtimes")
+        except Exception:
+            log.exception("Проверка осиротевших процессов llama.cpp не выполнена")
 
     def start_background(self) -> None:
         self.publish_local()
@@ -661,8 +669,8 @@ class CoordinatorService:
                 )
                 log_path = self.data_dir / "logs" / "llama-server.log"
                 process = self._process_factory(argv, binary.parent, log_path)
-                process.start()
                 self.engine = process
+                process.start()
                 self._set_deploy("load", "Загрузка модели", 0)
                 if not self._wait_until_healthy():
                     tail = "\n".join(process.tail(40))
@@ -681,12 +689,16 @@ class CoordinatorService:
                 self.phase = "error"
                 stage = str(self.deploy.get("label") or "запуск")
                 self._set_deploy("error", stage, self.deploy.get("percent"), detail=str(exc))
-                self._stop_processes()
+                log.info("Запуск не удался, останавливаю процессы этого развёртывания")
+                self._stop_processes(force=True)
+                self._reap_orphans()
                 if isinstance(exc, FastAggError):
                     raise
                 raise RuntimeError_(str(exc)) from exc
 
     def active_model(self) -> dict | None:
+        if self.phase != "running":
+            return None
         launch = self._launch or {}
         path = str(launch.get("model_path") or "")
         if not path and not launch.get("hf_repo"):
@@ -698,8 +710,18 @@ class CoordinatorService:
             "ctx": launch.get("ctx_size"),
             "cache_type": launch.get("cache_type") or "f16",
             "placement": launch.get("placement") or "auto",
-            "running": self.phase == "running",
+            "running": True,
         }
+
+    def failed_model(self) -> dict | None:
+        if self.phase != "error":
+            return None
+        launch = self._launch or {}
+        path = str(launch.get("model_path") or "")
+        repo = str(launch.get("hf_repo") or "")
+        if not path and not repo:
+            return None
+        return {"name": Path(path).name if path else repo, "path": path}
 
     def switch_model(self, model_path: str) -> dict:
         previous = (self.active_model() or {}).get("name") or "текущей"
@@ -752,6 +774,7 @@ class CoordinatorService:
             "error": self.error,
             "deploy": dict(self.deploy),
             "active_model": self.active_model(),
+            "failed_model": self.failed_model(),
             "participate": self.node is not None,
             "release": self.release,
             "engine_port": self.engine_port,
@@ -1014,7 +1037,13 @@ class CoordinatorService:
         self.deploy = current
 
     def deploy_view(self) -> dict:
-        return {"phase": self.phase, "error": self.error, "deploy": dict(self.deploy)}
+        return {
+            "phase": self.phase,
+            "error": self.error,
+            "deploy": dict(self.deploy),
+            "active_model": self.active_model(),
+            "failed_model": self.failed_model(),
+        }
 
     def _start_workers(self, plan: PlacementPlan) -> None:
         launched: set[str] = set()
@@ -1035,6 +1064,7 @@ class CoordinatorService:
             tracked = self.registry.get(device.node_id)
             if tracked is None or not tracked.host or not tracked.http_port:
                 raise FastAggError(f"Узел {device.node_name} не имеет HTTP-адреса")
+            self._started_remote.append((tracked.host, tracked.http_port, device.node_id))
             self.client.start_rpc(
                 tracked.host,
                 tracked.http_port,
@@ -1042,7 +1072,6 @@ class CoordinatorService:
             )
             nodes[-1]["status"] = "up"
             self._set_deploy("rpc", "Запуск RPC на узлах", int(100 * len(nodes) / total), nodes=nodes)
-            self._started_remote.append((tracked.host, tracked.http_port, device.node_id))
             self.registry.upsert_details(
                 device.node_id,
                 rpc_running=True,
@@ -1055,19 +1084,51 @@ class CoordinatorService:
         system = self.node.resources.os_name if self.node else platform.system()
         arch = self.node.resources.arch if self.node else normalize_arch(platform.machine())
         backend = engine_backend(system)
+        cache = self.data_dir / "runtimes"
         if self._runtime_fetcher is not None:
             folder = self._runtime_fetcher(self.release, system, arch, backend)
         else:
-            folder = ensure_runtime(
-                self.release,
-                system,
-                arch,
-                backend,
-                self.data_dir / "runtimes",
-                role="server",
-                allow_download=self.allow_download,
-            )
+            try:
+                folder = ensure_runtime(
+                    self.release,
+                    system,
+                    arch,
+                    backend,
+                    cache,
+                    role="server",
+                    allow_download=self.allow_download,
+                )
+            except RuntimeError_ as exc:
+                if "Для этой машины нужны архивы" not in str(exc):
+                    raise
+                raise RuntimeError_(missing_runtime_message(cache, self.release, self._machine_runtime_rows())) from exc
         return executable(folder, system, "server")
+
+    def _machine_runtime_rows(self) -> list[tuple[str, str]]:
+        system = self.node.resources.os_name if self.node is not None else platform.system()
+        arch = self.node.resources.arch if self.node is not None else normalize_arch(platform.machine())
+        rpc_backend = None
+        cuda_build = None
+        if self.node is not None:
+            rpc_backend = self.node.rpc_backend or self.node.settings.preferred_backend
+            cuda_build = self.node.cuda_build_used or self.node.settings.cuda_build
+            if (rpc_backend or "").strip().lower() in {"", "auto"}:
+                from fast_aggregation.cluster.planner import choose_backend
+
+                try:
+                    rpc_backend = choose_backend(self.node.resources, rpc_backend or "auto", system)
+                except FastAggError:
+                    rpc_backend = None
+            if (rpc_backend or "").strip().lower() == "cuda" and not cuda_build:
+                cuda_build = self.node._resolve_cuda_build("cuda")
+        return required_runtime_names(
+            self.release,
+            system,
+            arch,
+            include_server=True,
+            rpc_backend=rpc_backend,
+            cuda_build=cuda_build,
+        )
 
     def _wait_until_healthy(self) -> bool:
         if self._health_check is not None:
@@ -1101,12 +1162,20 @@ class CoordinatorService:
             time.sleep(0.4)
         return False
 
-    def _stop_processes(self) -> None:
+    def _stop_processes(self, *, force: bool = False) -> None:
         if self.engine is not None:
-            self.engine.stop()
+            _halt(self.engine, force=force)
             self.engine = None
         if self.node is not None:
-            self.node.stop_rpc()
+            try:
+                self.node.stop_rpc(force=force)
+            except Exception:
+                log.exception("Не удалось остановить локальный RPC")
+            for role in list(getattr(self.node, "_aux", {}) or {}):
+                try:
+                    self.node.stop_aux(role, force=force)
+                except Exception:
+                    log.exception("Не удалось остановить локальную роль %s", role)
             self.publish_local()
         for host, port, node_id in reversed(self._started_remote):
             try:
@@ -1115,6 +1184,15 @@ class CoordinatorService:
             except FastAggError as exc:
                 self.registry.mark_error(node_id, str(exc))
         self._started_remote = []
+        for host, port, role in reversed(self._started_aux):
+            method = getattr(self.client, "stop_aux", None)
+            if method is None or not role:
+                continue
+            try:
+                method(host, port, {"role": role})
+            except FastAggError as exc:
+                log.warning("Не удалось остановить роль %s на %s:%s: %s", role, host, port, exc)
+        self._started_aux = []
 
     def note_chat(self, active: bool) -> None:
         current = getattr(self, "_chat_active", 0)
@@ -1328,6 +1406,8 @@ class CoordinatorService:
             "port": int(spec.get("port") or 0),
             "extra_args": list(spec.get("argv") or []),
         }
+        role = str(spec.get("role") or "")
+        self._started_aux.append((host, http_port, role))
         starter = getattr(self, "aux_starter", None)
         if starter is not None:
             starter(host, http_port, payload)
@@ -1460,6 +1540,13 @@ def pairing_qr_svg(uri: str) -> str:
             scale = candidate
             break
     return code.svg_inline(scale=scale, border=4, dark="#000", light="#fff")
+
+
+def _halt(process, *, force: bool) -> None:
+    if force and hasattr(process, "kill"):
+        process.kill()
+        return
+    process.stop()
 
 
 def _role_public(spec: dict | None) -> dict:

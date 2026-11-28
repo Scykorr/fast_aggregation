@@ -267,8 +267,8 @@
       const shown = state.fastagg_version || state.version || "";
       const active = $("#active-model");
       if (active) {
-        const model = state.active_model;
-        active.textContent = model && model.name ? ("Модель: " + model.name + (model.ctx ? ", контекст " + model.ctx : "") + (model.cache_type && model.cache_type !== "f16" ? ", KV " + model.cache_type : "")) : "";
+        const model = state.phase === "running" ? state.active_model : null;
+        active.textContent = model && model.name && model.running ? ("Модель: " + model.name + (model.ctx ? ", контекст " + model.ctx : "") + (model.cache_type && model.cache_type !== "f16" ? ", KV " + model.cache_type : "")) : "";
       }
       const ports = state.ports || {};
       const net = $("#net-box");
@@ -374,6 +374,13 @@
       $("#node-table").innerHTML = rows ? `<table><thead><tr><th>Узел</th><th>CPU / ОЗУ</th><th>GPU</th><th>Состояние</th><th>Сеть</th><th></th><th></th></tr></thead><tbody>${rows}</tbody></table>` : "<p class='muted'>Узлов нет.</p>";
     }
 
+    function modelMark(item) {
+      if (!item.path) return "";
+      if (state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path === item.path) return "запущена";
+      if (state.phase === "error" && state.failed_model && state.failed_model.path === item.path) return "ошибка запуска";
+      return "";
+    }
+
     function renderFiles() {
       if (!models.length) {
         $("#files").textContent = "В папке моделей нет GGUF или папка не задана.";
@@ -385,7 +392,7 @@
           <td>${mb(item.size_mib)}</td>
           <td>${mb(item.need_mib)}</td>
           <td class="${item.fits ? "ok" : "bad"}">${item.fits ? "влезет" : esc(item.error || "не влезет")}</td>
-          <td>${item.path && state.active_model && state.active_model.path === item.path ? "запущена" : ""}<button class="ghost" data-start="${esc(item.path)}">${item.path && state.active_model && state.active_model.running && state.active_model.path !== item.path ? "Переключиться на эту" : "Развернуть"}</button></td>
+          <td>${modelMark(item)}<button class="ghost" data-start="${esc(item.path)}">${item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path !== item.path ? "Переключиться на эту" : "Развернуть"}</button></td>
         </tr>`).join("") + "</tbody></table>";
     }
 
@@ -717,6 +724,10 @@
           state.deploy = body.deploy;
           state.phase = body.phase;
           state.error = body.error;
+          if ("active_model" in body) state.active_model = body.active_model;
+          if ("failed_model" in body) state.failed_model = body.failed_model;
+          const headerModel = $("#active-model");
+          if (headerModel) headerModel.textContent = state.phase === "running" && state.active_model && state.active_model.name ? ("Модель: " + state.active_model.name) : "";
           const phase = $("#phase");
           if (phase) phase.textContent = (body.phase || "") + (body.error ? " — " + body.error : "");
           const deploy = body.deploy || {};

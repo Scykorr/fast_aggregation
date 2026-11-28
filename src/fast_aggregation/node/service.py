@@ -42,6 +42,7 @@ class NodeSettings:
     runtime_mirror: str | None = None
     allow_download: bool = False
     bind_host: str = ""
+    include_server_runtime: bool = False
 
 
 class NodeService:
@@ -181,10 +182,10 @@ class NodeService:
         self._aux[role] = {"process": process, "port": port, "model": model_path, "running": True}
         return {"role": role, "port": port, "running": True, "model": model_path}
 
-    def stop_aux(self, role: str) -> dict:
+    def stop_aux(self, role: str, *, force: bool = False) -> dict:
         item = self._aux.pop(role, None)
         if item and item.get("process") is not None:
-            item["process"].stop()
+            _halt(item["process"], force=force)
         return {"role": role, "running": False}
 
     def aux_status(self) -> dict:
@@ -201,15 +202,15 @@ class NodeService:
         except TypeError:
             return bool(self._port_ready(port))
 
-    def stop_rpc(self) -> dict:
+    def stop_rpc(self, force: bool = False) -> dict:
         with self._lock:
-            self._stop_locked()
+            self._stop_locked(force=force)
             self.rpc_backend = None
             return {"running": False, "backend": None, "error": self.rpc_error}
 
-    def _stop_locked(self) -> None:
+    def _stop_locked(self, *, force: bool = False) -> None:
         if self._process is not None:
-            self._process.stop()
+            _halt(self._process, force=force)
             self._process = None
 
     def _resolve_cuda_build(self, backend: str) -> str | None:
@@ -229,18 +230,33 @@ class NodeService:
     def _fetch_runtime(self, release: str, backend: str, cuda_build: str | None = None) -> Path:
         if self._runtime_fetcher is not None:
             return self._runtime_fetcher(release, backend)
+        cache = self.settings.data_dir / "runtimes"
         try:
             return ensure_runtime(
                 release,
                 self.resources.os_name,
                 self.resources.arch,
                 backend,
-                self.settings.data_dir / "runtimes",
+                cache,
                 role="rpc",
                 cuda_build=cuda_build,
                 allow_download=self.settings.allow_download,
                 mirror=self.settings.runtime_mirror,
             )
+        except RuntimeError_ as exc:
+            if "Для этой машины нужны архивы" not in str(exc):
+                raise
+            from fast_aggregation.runtime.downloads import missing_runtime_message, required_runtime_names
+
+            rows = required_runtime_names(
+                release,
+                self.resources.os_name,
+                self.resources.arch,
+                include_server=self.settings.include_server_runtime,
+                rpc_backend=backend,
+                cuda_build=cuda_build,
+            )
+            raise RuntimeError_(missing_runtime_message(cache, release, rows)) from exc
         except FastAggError:
             raise
         except OSError as exc:
@@ -249,6 +265,13 @@ class NodeService:
 
 def _default_process(argv: list[str], cwd: Path | None, log_path: Path) -> ManagedProcess:
     return ManagedProcess(argv, cwd=cwd, log_path=log_path)
+
+
+def _halt(process, *, force: bool) -> None:
+    if force and hasattr(process, "kill"):
+        process.kill()
+        return
+    process.stop()
 
 
 def default_node_name() -> str:

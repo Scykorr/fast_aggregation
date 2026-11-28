@@ -131,14 +131,19 @@ def ensure_runtime(
             fetch = downloader or default_downloader
             fetch(asset.url, archive)
         else:
-            cuda_hint = ""
-            if backend.strip().lower() == "cuda":
-                from fast_aggregation.runtime.cuda_select import cudart_archive_name
-
-                cuda_hint = f" Для CUDA в ту же папку нужен ещё {cudart_archive_name(cuda_build or '12.4')}."
             raise RuntimeError_(
-                f"Нет локальной сборки {asset.name}. Положите архив в {cache_root / asset.tag}.{cuda_hint} "
-                "Либо получите его у координатора по локальной сети. Загрузка из интернета выключена."
+                missing_runtime_message(
+                    cache_root,
+                    asset.tag,
+                    required_runtime_names(
+                        tag,
+                        system,
+                        arch,
+                        include_server=role == "server" or backend.strip().lower() == "cpu",
+                        rpc_backend=None if role == "server" else backend,
+                        cuda_build=cuda_build,
+                    ),
+                )
             )
     extract_archive(archive, folder, on_progress=on_extract)
     _mark_executables(folder, system)
@@ -149,6 +154,102 @@ def ensure_runtime(
             f"В архиве {asset.name} нет бинарника для роли «{role}». Каталог: {folder}"
         )
     return folder
+
+
+def required_runtime_names(
+    tag: str,
+    system: str,
+    arch: str,
+    *,
+    include_server: bool,
+    rpc_backend: str | None = None,
+    cuda_build: str | None = None,
+) -> list[tuple[str, str]]:
+    """Имена архивов, которые нужны этой машине, и зачем каждый."""
+
+    from fast_aggregation.runtime.cuda_select import cudart_archive_name
+    from fast_aggregation.runtime.releases import engine_backend, resolve_asset
+
+    rows: list[tuple[str, str]] = []
+    seen: dict[str, int] = {}
+
+    def add(name: str, purpose: str) -> None:
+        if name in seen:
+            index = seen[name]
+            previous, old = rows[index]
+            if purpose not in old:
+                rows[index] = (previous, f"{old}; {purpose}")
+            return
+        seen[name] = len(rows)
+        rows.append((name, purpose))
+
+    if include_server:
+        server = resolve_asset(tag, system, arch, engine_backend(system))
+        add(server.name, "llama-server координатора")
+    backend = (rpc_backend or "").strip().lower()
+    if backend and backend not in {"auto", "none"}:
+        asset = resolve_asset(tag, system, arch, backend, cuda_build=cuda_build)
+        add(asset.name, "RPC узла")
+        if system.strip().lower() == "windows" and backend == "cuda":
+            build = cuda_build or "12.4"
+            add(cudart_archive_name(build), "DLL CUDA для ggml-rpc-server")
+    return rows
+
+
+def missing_runtime_message(cache_root: Path, tag: str, rows: list[tuple[str, str]]) -> str:
+    folder = cache_root / tag
+    lines = [f"Для этой машины нужны архивы llama.cpp в {folder}:"]
+    for name, purpose in rows:
+        present = find_staged_archive(cache_root, name) is not None
+        mark = "уже есть" if present else "нет файла"
+        lines.append(f"- {name} — {purpose} ({mark})")
+    lines.append(
+        "Загрузка из интернета выключена. Скачать именно эти файлы: "
+        "fastagg runtimes fetch или scripts/fetch-runtimes.ps1."
+    )
+    return "\n".join(lines)
+
+
+def archive_download_url(tag: str, name: str) -> str:
+    from fast_aggregation.constants import LLAMA_RELEASE_REPO
+
+    return f"https://github.com/{LLAMA_RELEASE_REPO}/releases/download/{tag}/{name}"
+
+
+def fetch_required_runtimes(
+    cache_root: Path,
+    tag: str,
+    system: str,
+    arch: str,
+    *,
+    include_server: bool,
+    rpc_backend: str | None,
+    cuda_build: str | None,
+    downloader: Downloader | None = None,
+) -> list[Path]:
+    """Скачивает только архивы из required_runtime_names. Вызывается явной командой."""
+
+    rows = required_runtime_names(
+        tag,
+        system,
+        arch,
+        include_server=include_server,
+        rpc_backend=rpc_backend,
+        cuda_build=cuda_build,
+    )
+    fetch = downloader or default_downloader
+    folder = cache_root / tag
+    folder.mkdir(parents=True, exist_ok=True)
+    saved: list[Path] = []
+    for name, _purpose in rows:
+        existing = find_staged_archive(cache_root, name)
+        if existing is not None and existing.stat().st_size > 0:
+            saved.append(existing)
+            continue
+        dest = folder / name
+        fetch(archive_download_url(tag, name), dest)
+        saved.append(dest)
+    return saved
 
 
 def install_cudart_dlls(target_dir: Path, archive: Path) -> int:

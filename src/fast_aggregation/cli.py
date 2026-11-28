@@ -146,6 +146,17 @@ def _dispatch(argv: list[str] | None = None) -> int:
     imported.add_argument("--tag", default=DEFAULT_LLAMA_RELEASE)
     imported.add_argument("--data-dir", default="")
 
+    runtimes = sub.add_parser("runtimes", help="Архивы llama.cpp в каталоге данных")
+    runtimes_sub = runtimes.add_subparsers(dest="runtimes_command", required=True)
+    fetch = runtimes_sub.add_parser(
+        "fetch",
+        help="Скачать архивы llama.cpp для этой машины. Интернет используется только этой командой",
+    )
+    fetch.add_argument("--release", default=DEFAULT_LLAMA_RELEASE)
+    fetch.add_argument("--data-dir", default="")
+    fetch.add_argument("--backend", default="auto", help="auto или cuda. auto берёт CUDA, если на машине есть NVIDIA")
+    fetch.add_argument("--cuda-build", default="auto", help="auto, 12.4 или 13.5")
+
     scan_net = sub.add_parser("scan-net", help="Обойти подсеть по TCP в поисках узлов")
     scan_net.add_argument("cidr")
     scan_net.add_argument("--port", type=int, default=NODE_HTTP_PORT)
@@ -180,6 +191,8 @@ def _dispatch(argv: list[str] | None = None) -> int:
         return _scan_net(args)
     if args.command == "runtime-import":
         return _runtime_import(args)
+    if args.command == "runtimes":
+        return _runtimes(args)
     if args.command == "pull":
         return _pull(args)
     if args.command == "bench":
@@ -577,6 +590,7 @@ def _run_coordinator(
         rpc_port=plan.rpc_port,
         bind_host="127.0.0.1",
         advertise=advertise,
+        include_server_runtime=True,
     )
     bundle = data / "trusted-bundle.pem"
     if ssl_kwargs and not bundle.is_file():
@@ -1135,6 +1149,65 @@ def _pull(args: argparse.Namespace) -> int:
         puller.close()
 
 
+def _runtimes(args: argparse.Namespace) -> int:
+    if args.runtimes_command != "fetch":
+        print("Неизвестная команда runtimes", file=sys.stderr)
+        return 2
+    from fast_aggregation.resources.probe import normalize_arch, probe_machine
+    from fast_aggregation.runtime.downloads import fetch_required_runtimes
+
+    system = platform.system()
+    arch = normalize_arch(platform.machine())
+    backend = (args.backend or "auto").strip().lower()
+    cuda_build = (args.cuda_build or "auto").strip()
+    rpc_backend, chosen_build = _runtime_fetch_target(system, backend, cuda_build, probe_machine)
+    try:
+        saved = fetch_required_runtimes(
+            _data_dir(args) / "runtimes",
+            args.release,
+            system,
+            arch,
+            include_server=True,
+            rpc_backend=rpc_backend,
+            cuda_build=chosen_build,
+        )
+    except FastAggError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    for path in saved:
+        print(path)
+    return 0
+
+
+def _runtime_fetch_target(system: str, backend: str, cuda_build: str, probe) -> tuple[str | None, str | None]:
+    """Какой RPC-архив качать вместе с CPU-сборкой llama-server."""
+
+    wanted = backend.strip().lower()
+    build = cuda_build.strip()
+    if wanted == "cpu":
+        return None, None
+    if wanted not in {"", "auto", "cuda"} and wanted != "cuda":
+        return wanted, None if build in {"", "auto"} else build
+    explicit_cuda = wanted == "cuda" or build in {"12.4", "13.5"}
+    nvidia = explicit_cuda
+    driver = None
+    if wanted in {"", "auto"} and build in {"", "auto"}:
+        resources = probe()
+        nvidia = any(gpu.vendor == "nvidia" for gpu in resources.gpus)
+        driver = next((gpu.driver for gpu in resources.gpus if gpu.vendor == "nvidia" and gpu.driver), None)
+    if not nvidia and wanted in {"", "auto"}:
+        return None, None
+    chosen = None if build in {"", "auto"} else build
+    if system.strip().lower() == "windows" and chosen is None:
+        from fast_aggregation.runtime.cuda_select import select_windows_cuda_build
+
+        if driver is None and wanted in {"", "auto", "cuda"} and build in {"", "auto"}:
+            resources = probe()
+            driver = next((gpu.driver for gpu in resources.gpus if gpu.vendor == "nvidia" and gpu.driver), None)
+        chosen = select_windows_cuda_build("auto", driver).build
+    return "cuda", chosen
+
+
 def _runtime_import(args: argparse.Namespace) -> int:
     source = Path(args.path)
     cache = _data_dir(args) / "runtimes"
@@ -1190,6 +1263,7 @@ def _build_node(
     rpc_port: int | None = None,
     bind_host: str = "",
     advertise: str = "",
+    include_server_runtime: bool = False,
 ) -> NodeService:
     data = _data_dir(args)
     settings = NodeSettings(
@@ -1204,6 +1278,7 @@ def _build_node(
         vram_override_mb=args.vram_mb or None,
         cuda_build=args.cuda_build or None,
         release=args.release,
+        include_server_runtime=include_server_runtime,
     )
     return NodeService(settings)
 
