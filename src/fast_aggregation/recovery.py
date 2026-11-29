@@ -80,6 +80,15 @@ def vram_hint(foreign: list[dict]) -> str:
     )
 
 
+def credit_gpu_free(resources, credit_mb: int) -> None:
+    """Свободная VRAM запущенной модели считается доступной при перезапуске."""
+
+    if resources is None or credit_mb <= 0 or not getattr(resources, "gpus", None):
+        return
+    gpu = min(resources.gpus, key=lambda item: item.vram_free_mb if item.vram_free_mb is not None else 0)
+    gpu.vram_free_mb = int(gpu.vram_free_mb or 0) + int(credit_mb)
+
+
 def releasable_weight_mb(same_model: bool, weight_mb: float) -> float:
     """Пока та же модель уже занимает GPU, её веса можно вычесть из потребности."""
 

@@ -224,6 +224,30 @@ def create_node_app(
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/v1/models/status")
+    def model_status(body: dict, request: Request) -> dict:
+        guard(request)
+        return service.model_status(str(body.get("name") or ""), int(body.get("size") or 0), str(body.get("sha256") or ""))
+
+    @app.post("/v1/models/upload")
+    async def model_upload(request: Request) -> dict:
+        guard(request)
+        name = request.headers.get("x-file-name") or "model.gguf"
+        sha = request.headers.get("x-sha256") or ""
+        payload = await request.body()
+        try:
+            return service.save_model_bytes(name, payload, sha)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/replica/start")
+    def replica_start(body: dict, request: Request) -> dict:
+        guard(request)
+        try:
+            return service.start_replica(str(body.get("model_path") or ""), int(body.get("port") or 0))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/v1/aux/start")
     def aux_start(body: AuxStartBody, request: Request) -> dict:
         guard(request)

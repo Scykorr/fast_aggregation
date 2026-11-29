@@ -182,6 +182,46 @@ class NodeService:
         self._aux[role] = {"process": process, "port": port, "model": model_path, "running": True}
         return {"role": role, "port": port, "running": True, "model": model_path}
 
+    def model_file(self, name: str) -> Path:
+        safe = Path(name).name
+        return self.settings.data_dir / "models" / safe
+
+    def model_status(self, name: str, size: int, sha256: str) -> dict:
+        from fast_aggregation.cluster.replicas import file_sha256, should_copy
+
+        path = self.model_file(name)
+        remote_size = path.stat().st_size if path.is_file() else None
+        remote_hash = file_sha256(path) if path.is_file() else None
+        present = path.is_file() and not should_copy(size, sha256, remote_size, remote_hash)
+        return {"present": present, "path": str(path), "size": remote_size, "sha256": remote_hash}
+
+    def save_model_bytes(self, name: str, payload: bytes, sha256: str) -> dict:
+        import hashlib
+
+        path = self.model_file(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(payload).hexdigest()
+        if digest.lower() != sha256.lower():
+            raise RuntimeError_(f"Контрольная сумма {name} не сошлась")
+        temporary = path.with_suffix(path.suffix + ".partial")
+        temporary.write_bytes(payload)
+        temporary.replace(path)
+        return {"present": True, "path": str(path), "size": len(payload), "sha256": digest}
+
+    def start_replica(self, model_path: str, port: int) -> dict:
+        folder = self._fetch_runtime(self.settings.release or "b12359", self.settings.preferred_backend or "cpu")
+        binary = executable(folder, self.resources.os_name, "server")
+        host = self.settings.bind_host or "0.0.0.0"
+        argv = [str(binary), "--host", host if host != "127.0.0.1" else "127.0.0.1", "--port", str(port), "--model", model_path]
+        log_path = self.settings.data_dir / "logs" / "replica.log"
+        previous = self._aux.pop("replica", None)
+        if previous and previous.get("process") is not None:
+            previous["process"].stop()
+        process = self._process_factory(argv, binary.parent, log_path)
+        process.start()
+        self._aux["replica"] = {"process": process, "port": port, "model": model_path, "running": True}
+        return {"port": port, "running": True, "model": model_path, "path": model_path}
+
     def stop_aux(self, role: str, *, force: bool = False) -> dict:
         item = self._aux.pop(role, None)
         if item and item.get("process") is not None:

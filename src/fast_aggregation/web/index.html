@@ -53,6 +53,8 @@
     .dot.on { background: var(--ok); }
     .chat-layout { display: grid; grid-template-columns: 220px 1fr; gap: 12px; min-height: 420px; }
     .chats button { display: block; width: 100%; text-align: left; margin-bottom: 6px; }
+    .chat-row { display: flex; gap: 4px; align-items: center; }
+    .chat-row button[data-rename], .chat-row button[data-delete] { width: auto; }
     .messages { display: flex; flex-direction: column; gap: 8px; max-height: 480px; overflow: auto; }
     .bubble { border-radius: 10px; padding: 8px 10px; white-space: pre-wrap; }
     .bubble.user { background: #243024; }
@@ -95,6 +97,10 @@
         <h2>Ёмкость кластера</h2>
         <div id="cards" class="cards"></div>
         <div id="notes" class="muted"></div>
+      </section>
+      <section>
+        <h2>Реплики</h2>
+        <div id="replicas" class="muted">Режим одной копии на узел не выбран.</div>
       </section>
       <section>
         <h2>Где лежат слои</h2>
@@ -349,6 +355,7 @@
       renderNodes();
       renderFiles();
       renderRecovery();
+      renderReplicas();
       renderChats();
     }
 
@@ -379,6 +386,19 @@
         </tr>`;
       }).join("");
       $("#node-table").innerHTML = rows ? `<table><thead><tr><th>Узел</th><th>CPU / ОЗУ</th><th>GPU</th><th>Состояние</th><th>Сеть</th><th></th><th></th></tr></thead><tbody>${rows}</tbody></table>` : "<p class='muted'>Узлов нет.</p>";
+    }
+
+    function renderReplicas() {
+      const box = $("#replicas");
+      if (!box) return;
+      const rows = state.replicas || [];
+      if (!rows.length) {
+        box.textContent = "Режим одной копии на узел не выбран.";
+        return;
+      }
+      box.innerHTML = "<table><thead><tr><th>Узел</th><th>Состояние</th><th>Запросы</th><th>Копия</th></tr></thead><tbody>"
+        + rows.map((item) => `<tr><td>${esc(item.name || item.node_id)}</td><td class="${item.state === "available" ? "ok" : "bad"}">${esc(item.state)}${item.error ? " — " + esc(item.error) : ""}</td><td>${item.inflight || 0}</td><td>${item.copied ? "есть" : "копируется"}</td></tr>`).join("")
+        + "</tbody></table>";
     }
 
     function renderRecovery() {
@@ -507,7 +527,7 @@
         saveChats();
       }
       $("#chat-list").innerHTML = chats.map((chat) =>
-        `<button type="button" class="ghost" data-chat="${esc(chat.id)}">${esc(chat.title)}</button>`
+        `<div class="chat-row"><button type="button" class="ghost" data-chat="${esc(chat.id)}">${esc(chat.title)}</button><button type="button" class="ghost" data-rename="${esc(chat.id)}">Имя</button><button type="button" class="ghost" data-delete="${esc(chat.id)}">Удалить</button></div>`
       ).join("");
       const chat = chats.find((item) => item.id === current);
       $("#messages").innerHTML = (chat ? chat.messages : []).map((message) =>
@@ -777,6 +797,37 @@
       renderChats();
     });
     $("#chat-list").addEventListener("click", (event) => {
+      const renameId = event.target.dataset && event.target.dataset.rename;
+      const deleteId = event.target.dataset && event.target.dataset.delete;
+      if (renameId) {
+        const chat = chats.find((item) => item.id === renameId);
+        if (!chat) return;
+        const input = document.createElement("input");
+        input.value = chat.title;
+        event.target.parentElement.replaceWith(input);
+        input.focus();
+        const commit = () => {
+          const title = input.value.trim();
+          if (title) chat.title = title;
+          saveChats();
+          renderChats();
+        };
+        input.addEventListener("keydown", (key) => {
+          if (key.key === "Enter") commit();
+          if (key.key === "Escape") renderChats();
+        });
+        input.addEventListener("blur", commit);
+        return;
+      }
+      if (deleteId) {
+        const chat = chats.find((item) => item.id === deleteId);
+        if (!chat || !confirm("Удалить диалог «" + chat.title + "»?")) return;
+        chats = chats.filter((item) => item.id !== deleteId);
+        if (current === deleteId) current = chats[0] ? chats[0].id : null;
+        saveChats();
+        renderChats();
+        return;
+      }
       const id = event.target.dataset && event.target.dataset.chat;
       if (!id) return;
       current = id;

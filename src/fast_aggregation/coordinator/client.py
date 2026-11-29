@@ -43,6 +43,50 @@ class HttpNodeClient:
     def request_update(self, host: str, port: int) -> dict:
         return self._request("POST", self._url(host, port, "/v1/maintenance/update"), timeout=3)
 
+    def model_status(self, host: str, port: int, payload: dict) -> dict:
+        return self._request("POST", self._url(host, port, "/v1/models/status"), json=payload, timeout=30)
+
+    def upload_model(self, host: str, port: int, path, sha256: str, on_progress=None) -> dict:
+        import httpx
+
+        file_path = path
+        size = file_path.stat().st_size
+        sent = 0
+
+        def chunks():
+            nonlocal sent
+            with file_path.open("rb") as handle:
+                while True:
+                    block = handle.read(1024 * 1024)
+                    if not block:
+                        break
+                    sent += len(block)
+                    if on_progress is not None:
+                        on_progress(sent, size)
+                    yield block
+
+        url = self._url(host, port, "/v1/models/upload")
+        try:
+            response = httpx.post(
+                url,
+                content=chunks(),
+                headers={**self._headers(), "X-File-Name": file_path.name, "X-Sha256": sha256},
+                timeout=httpx.Timeout(60.0, read=600.0),
+                verify=self.verify,
+            )
+        except httpx.HTTPError as exc:
+            from fast_aggregation.errors import FastAggError
+
+            raise FastAggError(f"Нет связи с узлом {url}: {exc}") from exc
+        if response.status_code >= 400:
+            from fast_aggregation.errors import FastAggError
+
+            raise FastAggError(f"Узел {url} ответил {response.status_code}: {response.text.strip()}")
+        return response.json()
+
+    def start_replica(self, host: str, port: int, payload: dict) -> dict:
+        return self._request("POST", self._url(host, port, "/v1/replica/start"), json=payload, timeout=120)
+
     def measure(self, host: str, port: int) -> dict[str, float]:
         started = time.perf_counter()
         httpx.get(self._url(host, port, "/health"), timeout=3, verify=self.verify)

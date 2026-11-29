@@ -373,6 +373,7 @@ class CoordinatorService:
             "llm": self._llm_public(model, ctx),
             "embedding": _role_public(roles.get("embedding")),
             "reranker": _role_public(roles.get("rerank")),
+            "replicas": self.replicas_view(),
             "queue": self.generation_queue().snapshot(),
             "failover_tries": 3,
             "failover_budget_sec": 90,
@@ -616,6 +617,11 @@ class CoordinatorService:
                     self.node.refresh_resources()
                     self.publish_local()
                 need = estimate_need(model_path, ctx_size=ctx_size, parallel=parallel)
+                if same and restart and need is not None and self.node is not None:
+                    from fast_aggregation.recovery import credit_gpu_free
+
+                    credit_gpu_free(self.node.resources, int(need.weight_mb))
+                    self.publish_local()
                 plan = self.preview_plan(
                     allow_cpu=allow_cpu,
                     reserve_mb=reserve_mb,
@@ -624,17 +630,15 @@ class CoordinatorService:
                 mode = (placement or "auto").strip().lower()
                 if mode not in {"auto", "single", "split", "replica"}:
                     mode = "auto"
-                if mode != "split":
+                if mode == "replica":
+                    plan.warnings.append("Режим реплик: на каждом подходящем узле будет своя копия модели.")
+                elif mode != "split":
                     from fast_aggregation.cluster.planner import narrow_to_one
 
                     single = narrow_to_one(plan, need.total_mb if need else None)
                     if single is not None:
                         plan = single
-                        if mode == "replica":
-                            plan.warnings.append(
-                                "Копия пока одна: полные копии на других ПК требуют, чтобы GGUF лежал на каждом узле."
-                            )
-                    elif mode in {"single", "replica"}:
+                    elif mode == "single":
                         raise PlacementError(
                             "Модель не помещается на один узел. Выберите режим «Разделить между узлами»."
                         )
@@ -648,6 +652,10 @@ class CoordinatorService:
                     if self.node is not None:
                         self.node.refresh_resources()
                         self.publish_local()
+                        if need is not None:
+                            from fast_aggregation.recovery import credit_gpu_free
+
+                            credit_gpu_free(self.node.resources, int(need.weight_mb))
                     plan = self.preview_plan(
                         allow_cpu=allow_cpu,
                         reserve_mb=reserve_mb,
@@ -673,6 +681,11 @@ class CoordinatorService:
                 }
                 self._persisted_llm = dict(self._launch)
                 self._save_persisted()
+                if mode == "replica":
+                    self._activate_replicas(str(model_path), need, int(ctx_size or 4096))
+                    self.phase = "running"
+                    self._set_deploy("ready", "Реплики готовы", 100)
+                    return self.state()
                 self._set_deploy("rpc", "Запуск RPC на узлах", 0, nodes=[])
                 self._start_workers(plan)
                 self._set_deploy("unpack", "Распаковка сборки", 0)
@@ -806,6 +819,7 @@ class CoordinatorService:
             "deploy": dict(self.deploy),
             "active_model": self.active_model(),
             "failed_model": self.failed_model(),
+            "replicas": self.replicas_view(),
             "participate": self.node is not None,
             "release": self.release,
             "engine_port": self.engine_port,
@@ -1081,6 +1095,123 @@ class CoordinatorService:
             "active_model": self.active_model(),
             "failed_model": self.failed_model(),
         }
+
+    def replicas_view(self) -> list[dict]:
+        from fast_aggregation.cluster.replicas import replica_public
+
+        return [replica_public(item) for item in getattr(self, "_replicas", []) or []]
+
+    def uses_replicas(self) -> bool:
+        return bool(getattr(self, "_replicas", None)) and (self._launch or {}).get("placement") == "replica"
+
+    def acquire_replica(self) -> dict | None:
+        from fast_aggregation.cluster.replicas import pick_replica
+
+        online = {node.node_id for node in self.registry.cluster_nodes() if node.online}
+        if self.node is not None:
+            online.add(self.node.settings.node_id)
+        picked = pick_replica(getattr(self, "_replicas", []) or [], online)
+        if picked is None:
+            return None
+        picked["inflight"] = int(picked.get("inflight") or 0) + 1
+        return picked
+
+    def _sync_replica_link(self, node_id: str, online: bool) -> None:
+        from fast_aggregation.cluster.replicas import note_replica_link
+
+        note_replica_link(getattr(self, "_replicas", []) or [], node_id, online)
+
+    def release_replica(self, node_id: str) -> None:
+        for item in getattr(self, "_replicas", []) or []:
+            if item.get("node_id") == node_id:
+                item["inflight"] = max(0, int(item.get("inflight") or 0) - 1)
+
+    def fail_replica(self, node_id: str, message: str) -> None:
+        for item in getattr(self, "_replicas", []) or []:
+            if item.get("node_id") == node_id and item.get("state") == "available":
+                item["state"] = "unavailable"
+                item["error"] = message or "недоступен"
+                item["inflight"] = max(0, int(item.get("inflight") or 0) - 1)
+
+    def _activate_replicas(self, model_path: str, need, ctx_size: int) -> None:
+        from fast_aggregation.cluster.replicas import file_sha256, should_copy
+
+        path = Path(model_path)
+        size = path.stat().st_size
+        digest = file_sha256(path)
+        need_mb = need.total_mb if need is not None else 0
+        chosen = []
+        for node in self.registry.cluster_nodes():
+            if not node.online:
+                continue
+            free = _node_free_mb(node)
+            if need_mb and free < need_mb:
+                continue
+            chosen.append(node)
+        if not chosen:
+            raise PlacementError("Модель не помещается ни на один узел целиком. Выберите «Разделить между узлами».")
+        self._replicas = []
+        for index, node in enumerate(chosen):
+            port = self.engine_port if self.node is not None and node.node_id == self.node.settings.node_id else 18110 + index
+            item = {
+                "node_id": node.node_id,
+                "name": node.name,
+                "host": "127.0.0.1" if self.node is not None and node.node_id == self.node.settings.node_id else node.host,
+                "port": port,
+                "state": "copying",
+                "error": None,
+                "model": path.name,
+                "model_path": str(path),
+                "inflight": 0,
+                "copied": False,
+                "bytes_done": 0,
+                "bytes_total": size,
+                "sha256": digest,
+            }
+            self._replicas.append(item)
+            self._set_deploy("copy", f"Копия модели на {node.name}", 0)
+            remote_path = self._place_replica_file(node, path, size, digest, item)
+            item["model_path"] = remote_path
+            item["copied"] = True
+            item["bytes_done"] = size
+            self._start_one_replica(node, remote_path, port)
+            item["state"] = "available"
+            item["error"] = None
+        self._set_deploy("ready", "Реплики готовы", 100, nodes=[
+            {"node_id": item["node_id"], "name": item["name"], "status": item["state"]} for item in self._replicas
+        ])
+
+    def _place_replica_file(self, node, path: Path, size: int, digest: str, item: dict) -> str:
+        from fast_aggregation.cluster.replicas import should_copy
+
+        if self.node is not None and node.node_id == self.node.settings.node_id:
+            item["bytes_done"] = size
+            return str(path)
+        payload = {"name": path.name, "size": size, "sha256": digest}
+        status = self.client.model_status(node.host, node.http_port, payload)
+        if not should_copy(size, digest, status.get("size"), status.get("sha256")) or status.get("present"):
+            item["bytes_done"] = size
+            self._set_deploy("copy", f"Файл уже есть на {node.name}", 100)
+            return str(status.get("path") or path.name)
+
+        def on_progress(done: int, total: int) -> None:
+            item["bytes_done"] = done
+            item["bytes_total"] = total
+            percent = int(100 * done / total) if total else 0
+            self._set_deploy("copy", f"Копирование на {node.name}", percent)
+
+        saved = self.client.upload_model(node.host, node.http_port, path, digest, on_progress)
+        return str(saved.get("path") or path.name)
+
+    def _start_one_replica(self, node, model_path: str, port: int) -> None:
+        starter = getattr(self, "replica_starter", None)
+        if starter is not None:
+            starter(node.node_id, node.host, port, model_path)
+            return
+        if self.node is not None and node.node_id == self.node.settings.node_id:
+            self.node.start_replica(model_path, port)
+            return
+        self.client.start_replica(node.host, node.http_port, {"model_path": model_path, "port": port})
 
     def _start_workers(self, plan: PlacementPlan) -> None:
         launched: set[str] = set()
@@ -1907,6 +2038,7 @@ class CoordinatorService:
                 continue
             if solo:
                 self.registry.mark_unavailable(node.node_id, "недоступен, нет сети")
+                self._sync_replica_link(node.node_id, False)
                 continue
             try:
                 payload = self.client.fetch(node.host, node.http_port)
@@ -1914,6 +2046,7 @@ class CoordinatorService:
                 if link_failure_kind(str(exc)) == "unavailable":
                     was_online = node.online
                     self.registry.mark_unavailable(node.node_id, "недоступен")
+                    self._sync_replica_link(node.node_id, False)
                     if was_online:
                         self._note_recovery("узел недоступен", node.name, "ok", "связь пропала, узел не помечен сломанным")
                 else:
@@ -1925,6 +2058,7 @@ class CoordinatorService:
             payload["http_port"] = node.http_port
             self.apply_payload(payload, manual=manual)
             self.registry.mark_error(node.node_id, "")
+            self._sync_replica_link(node.node_id, True)
             if was_down and self.phase == "error" and not getattr(self, "_retry_on_return", False):
                 self._retry_on_return = True
                 self._restarts = 0
@@ -2022,6 +2156,17 @@ def _persisted_role(spec: dict | None) -> dict | None:
         "model",
     )
     return {key: spec.get(key) for key in keys}
+
+
+def _node_free_mb(node) -> int:
+    resources = node.resources
+    if resources is None:
+        return 0
+    free = int(resources.ram_available_mb or 0)
+    for gpu in resources.gpus:
+        if gpu.vram_free_mb is not None:
+            free = max(free, int(gpu.vram_free_mb))
+    return free
 
 
 def _certificate_error(text: str) -> bool:

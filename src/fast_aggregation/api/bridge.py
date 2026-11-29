@@ -103,6 +103,7 @@ class ServiceBridge:
             "adapter": view.get("adapter") or "",
             "recommendation": "При 503 RAG может временно вернуться к локальному Ollama (профиль compose ollama).",
             "recovery": self.service.recovery_view() if hasattr(self.service, "recovery_view") else [],
+            "replicas": view.get("replicas") or [],
             "link": getattr(self.service, "_link_mode", "lan"),
         }
 

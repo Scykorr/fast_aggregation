@@ -115,6 +115,8 @@ def test_ui_and_catalog_are_local(tmp_path: Path):
     assert "googleapis" not in lowered
     assert "cdn." not in lowered
     assert "Новый диалог" in html
+    assert "data-rename" in html and "data-delete" in html
+    assert "Удалить диалог" in html and "saveChats" in html
     assert 'state.phase === "running" && state.active_model && state.active_model.running' in html
     assert "ошибка запуска" in html
 

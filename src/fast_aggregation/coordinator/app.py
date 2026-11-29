@@ -461,6 +461,26 @@ def create_coordinator_app(
         def local_aux_stop(body: AuxStopBody) -> dict:
             return node.stop_aux(body.role)
 
+        @app.post("/v1/models/status")
+        def local_model_status(body: dict) -> dict:
+            return node.model_status(str(body.get("name") or ""), int(body.get("size") or 0), str(body.get("sha256") or ""))
+
+        @app.post("/v1/models/upload")
+        async def local_model_upload(request: Request) -> dict:
+            name = request.headers.get("x-file-name") or "model.gguf"
+            sha = request.headers.get("x-sha256") or ""
+            try:
+                return node.save_model_bytes(name, await request.body(), sha)
+            except FastAggError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        @app.post("/v1/replica/start")
+        def local_replica_start(body: dict) -> dict:
+            try:
+                return node.start_replica(str(body.get("model_path") or ""), int(body.get("port") or 0))
+            except FastAggError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
     async def proxy_openai(path: str, request: Request) -> StreamingResponse:
         if service.phase != "running":
@@ -469,12 +489,21 @@ def create_coordinator_app(
                 detail="Кластер не запущен. На вкладке «Модели» выберите локальный GGUF и нажмите «Запустить».",
             )
         queue = service.generation_queue()
-        needs_slot = request.method in {"POST", "PUT", "PATCH"}
-        if needs_slot and not queue.acquire():
-            raise HTTPException(status_code=429, detail="Очередь генерации заполнена", headers={"Retry-After": "2"})
-        if needs_slot:
-            service.note_chat(True)
-        url = f"http://127.0.0.1:{service.engine_port}/v1/{path}"
+        replica_id = None
+        if service.uses_replicas():
+            replica = service.acquire_replica()
+            if replica is None:
+                raise HTTPException(status_code=503, detail="Нет доступной реплики. Узел недоступен или копия модели не готова.")
+            replica_id = str(replica["node_id"])
+            url = f"http://{replica['host']}:{replica['port']}/v1/{path}"
+            needs_slot = False
+        else:
+            needs_slot = request.method in {"POST", "PUT", "PATCH"}
+            if needs_slot and not queue.acquire():
+                raise HTTPException(status_code=429, detail="Очередь генерации заполнена", headers={"Retry-After": "2"})
+            if needs_slot:
+                service.note_chat(True)
+            url = f"http://127.0.0.1:{service.engine_port}/v1/{path}"
         body = await request.body()
         if path in {"chat/completions", "completions"} and body:
             body = _with_prompt_cache(body)
@@ -497,10 +526,28 @@ def create_coordinator_app(
             )
         except httpx.HTTPError as exc:
             await client.aclose()
-            if needs_slot:
-                service.note_chat(False)
-                queue.release()
-            raise HTTPException(status_code=502, detail=f"llama-server недоступен: {exc}") from exc
+            if replica_id:
+                service.fail_replica(replica_id, "недоступен")
+                nxt = service.acquire_replica()
+                if nxt is None:
+                    raise HTTPException(status_code=503, detail=f"Реплика недоступна: {exc}") from exc
+                replica_id = str(nxt["node_id"])
+                url = f"http://{nxt['host']}:{nxt['port']}/v1/{path}"
+                client = httpx.AsyncClient(timeout=None)
+                try:
+                    upstream = await client.send(
+                        client.build_request(request.method, url, content=body, headers=headers, params=request.query_params),
+                        stream=True,
+                    )
+                except httpx.HTTPError as again:
+                    await client.aclose()
+                    service.fail_replica(replica_id, "недоступен")
+                    raise HTTPException(status_code=503, detail=f"Реплики недоступны: {again}") from again
+            else:
+                if needs_slot:
+                    service.note_chat(False)
+                    queue.release()
+                raise HTTPException(status_code=502, detail=f"llama-server недоступен: {exc}") from exc
 
         async def chunks() -> AsyncIterator[bytes]:
             try:
@@ -509,6 +556,8 @@ def create_coordinator_app(
             finally:
                 await upstream.aclose()
                 await client.aclose()
+                if replica_id:
+                    service.release_replica(replica_id)
                 if needs_slot:
                     service.note_chat(False)
                     queue.release()
