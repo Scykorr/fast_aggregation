@@ -247,6 +247,24 @@ def create_node_app(
         guard(request)
         return service.stop_rpc()
 
+    @app.post("/v1/maintenance/update")
+    def maintenance_update(request: Request) -> dict:
+        guard(request)
+        import sys
+
+        from fast_aggregation.recovery import internet_open
+        from fast_aggregation.update import pull_and_install, source_root, subprocess_runner
+        from fast_aggregation.version import product_version
+
+        repo = source_root()
+        if repo is None:
+            raise HTTPException(status_code=400, detail="Это не git-дерево. Обновление не запускалось, файлы на месте.")
+        try:
+            commit = pull_and_install(repo, sys.executable, subprocess_runner, online=internet_open())
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"commit": commit, "version": product_version()}
+
     return app
 
 

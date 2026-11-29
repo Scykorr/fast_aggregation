@@ -102,6 +102,8 @@ class ServiceBridge:
             "ports": view.get("ports") or {},
             "adapter": view.get("adapter") or "",
             "recommendation": "При 503 RAG может временно вернуться к локальному Ollama (профиль compose ollama).",
+            "recovery": self.service.recovery_view() if hasattr(self.service, "recovery_view") else [],
+            "link": getattr(self.service, "_link_mode", "lan"),
         }
 
     def pull_hf(self, name: str) -> str:

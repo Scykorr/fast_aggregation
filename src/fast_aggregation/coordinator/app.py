@@ -35,6 +35,7 @@ class StartBody(BaseModel):
     cache_type: str = "f16"
     placement: str = "auto"
     slot_save_path: str = ""
+    restart: bool = False
 
 
 class PairBody(BaseModel):
@@ -406,6 +407,7 @@ def create_coordinator_app(
                 cache_type=body.cache_type or "f16",
                 placement=body.placement or "auto",
                 slot_save_path=body.slot_save_path or None,
+                restart=bool(body.restart),
             )
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -528,6 +530,18 @@ def create_coordinator_app(
     @app.post("/api/bench/cancel")
     def cancel_bench() -> dict:
         return service.cancel_bench()
+
+    @app.post("/api/update")
+    def update_sources() -> dict:
+        try:
+            report = service.begin_update()
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if report.get("restart"):
+            import threading
+
+            threading.Timer(0.4, service.restart_process).start()
+        return report
 
     @app.get("/api/integration")
     def integration() -> dict:

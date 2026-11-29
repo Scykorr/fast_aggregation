@@ -40,6 +40,9 @@ class HttpNodeClient:
     def stop_aux(self, host: str, port: int, payload: dict) -> dict:
         return self._request("POST", self._url(host, port, "/v1/aux/stop"), json=payload, timeout=60)
 
+    def request_update(self, host: str, port: int) -> dict:
+        return self._request("POST", self._url(host, port, "/v1/maintenance/update"), timeout=3)
+
     def measure(self, host: str, port: int) -> dict[str, float]:
         started = time.perf_counter()
         httpx.get(self._url(host, port, "/health"), timeout=3, verify=self.verify)

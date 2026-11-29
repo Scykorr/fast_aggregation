@@ -120,7 +120,7 @@ def shed_reasons(plan: PlacementPlan, nodes: list[ClusterNode]) -> list[tuple[st
         seen.add(device.node_id)
         node = by_id.get(device.node_id)
         if node is None or not node.online:
-            reasons.append((device.node_id, f"{device.node_name} пропал из сети"))
+            reasons.append((device.node_id, f"{device.node_name} недоступен"))
             continue
         if node.resources is None:
             continue

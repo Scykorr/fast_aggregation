@@ -91,10 +91,10 @@ def kv_bytes_per_token(meta: dict, cache: str = "f16") -> int:
     return int(layers * kv_heads * (key_dim + value_dim) * width)
 
 
-def assert_fits(plan: PlacementPlan, need: ModelNeed | None) -> str | None:
+def assert_fits(plan: PlacementPlan, need: ModelNeed | None, credit_mb: float = 0) -> str | None:
     if need is None:
         return "Размер модели заранее неизвестен (репозиторий Hugging Face). Проверка вместимости пропущена."
-    have = sum(device.memory_mb for device in plan.devices)
+    have = sum(device.memory_mb for device in plan.devices) + max(0.0, float(credit_mb or 0))
     if need.total_mb > have:
         raise PlacementError(
             f"Нужно около {need.total_mb:.0f} МиБ (веса {need.weight_mb:.0f} + KV {need.kv_mb:.0f}), "

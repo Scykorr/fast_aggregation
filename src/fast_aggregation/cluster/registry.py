@@ -78,6 +78,7 @@ class TrackedNode:
                 "error": self.rpc_error,
             },
             "last_error": self.last_error,
+            "availability": "unavailable" if not self.online(now, ttl) or (self.last_error or "").startswith("недоступен") else "ok",
             "rtt_ms": self.rtt_ms,
             "bandwidth_mbps": self.bandwidth_mbps,
             "limits": self.limits.to_dict() if self.limits else None,
@@ -202,6 +203,12 @@ class NodeRegistry:
             current = self._nodes.get(node_id)
             if current is not None:
                 current.last_error = message
+
+    def mark_unavailable(self, node_id: str, message: str = "недоступен") -> None:
+        with self._lock:
+            current = self._nodes.get(node_id)
+            if current is not None:
+                current.last_error = message if message.startswith("недоступен") else f"недоступен: {message}"
 
     def remove(self, node_id: str) -> bool:
         with self._lock:

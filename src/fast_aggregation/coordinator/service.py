@@ -595,11 +595,16 @@ class CoordinatorService:
         cache_reuse: int = 256,
         slot_save_path: str | None = None,
         placement: str = "auto",
+        restart: bool = False,
     ) -> dict:
         with self._lock:
             if self.phase in {"starting", "stopping"}:
                 raise FastAggError("Кластер уже меняет состояние")
-            if self.phase == "running":
+            active = self.active_model()
+            same = bool(model_path and active and active.get("path") == model_path)
+            if self.phase == "running" and not (same and restart):
+                if same:
+                    raise FastAggError("Модель уже запущена. Нажмите «Перезапустить», чтобы поднять её заново.")
                 raise FastAggError("Кластер уже запущен. Сначала остановите его.")
             self.phase = "starting"
             self.error = None
@@ -633,6 +638,21 @@ class CoordinatorService:
                         raise PlacementError(
                             "Модель не помещается на один узел. Выберите режим «Разделить между узлами»."
                         )
+                credit = 0.0
+                if same and restart and need is not None:
+                    from fast_aggregation.recovery import releasable_weight_mb
+
+                    credit = releasable_weight_mb(True, need.weight_mb)
+                    assert_fits(plan, need, credit_mb=credit)
+                    self._stop_unlocked(keep_launch=True)
+                    if self.node is not None:
+                        self.node.refresh_resources()
+                        self.publish_local()
+                    plan = self.preview_plan(
+                        allow_cpu=allow_cpu,
+                        reserve_mb=reserve_mb,
+                        need_mb=need.total_mb if need else None,
+                    )
                 note = assert_fits(plan, need)
                 if note:
                     plan.warnings.append(note)
@@ -749,22 +769,25 @@ class CoordinatorService:
 
     def stop_cluster(self, *, keep_launch: bool = False) -> dict:
         with self._lock:
-            self.phase = "stopping"
-            run = getattr(self, "_bench", None)
-            if run is not None:
-                run.cancel()
-            self._stop_processes()
-            self.phase = "idle"
-            self.plan = None
-            self.error = None
-            if not keep_launch:
-                self._launch = None
-                self._persisted_llm = None
-                self._llm_restore_error = None
-                self._llm_restore_give_up = False
-                self._restarts = 0
-                self._save_persisted()
+            self._stop_unlocked(keep_launch=keep_launch)
             return self.state()
+
+    def _stop_unlocked(self, *, keep_launch: bool = False) -> None:
+        self.phase = "stopping"
+        run = getattr(self, "_bench", None)
+        if run is not None:
+            run.cancel()
+        self._stop_processes()
+        self.phase = "idle"
+        self.plan = None
+        self.error = None
+        if not keep_launch:
+            self._launch = None
+            self._persisted_llm = None
+            self._llm_restore_error = None
+            self._llm_restore_give_up = False
+            self._restarts = 0
+            self._save_persisted()
 
     def state(self, *, reveal_pair: bool = False) -> dict:
         engine = None
@@ -797,6 +820,8 @@ class CoordinatorService:
             "ports": self.integration_view()["ports"],
             "adapter": getattr(self, "adapter_name", ""),
             "route_warnings": self._route_warnings(),
+            "recovery": self.recovery_view(),
+            "commit": self.source_commit(),
             "links": [
                 {
                     "node_id": node.get("node_id"),
@@ -1665,24 +1690,249 @@ class CoordinatorService:
             except Exception:
                 continue
 
+    def begin_update(self, *, run=None, online: bool | None = None) -> dict:
+        from fast_aggregation.recovery import internet_open, solo_mode
+        from fast_aggregation.update import pull_and_install, source_root, subprocess_runner, version_report
+
+        repo = source_root()
+        if repo is None:
+            raise FastAggError("Это не git-дерево. Обновление не запускалось, файлы на месте.")
+        link = self.link_mode()
+        is_online = (not solo_mode(link)) if online is None else online
+        if is_online and online is None:
+            is_online = internet_open()
+        commit = pull_and_install(repo, sys.executable, run or subprocess_runner, online=is_online)
+        rows = [{"node": "coordinator", "commit": commit, "version": product_version()}]
+        if not solo_mode(link):
+            for node in self.registry.cluster_nodes():
+                if self.node is not None and node.node_id == self.node.settings.node_id:
+                    continue
+                method = getattr(self.client, "request_update", None)
+                if method is None or not node.host:
+                    continue
+                try:
+                    answer = method(node.host, node.http_port)
+                    rows.append({"node": node.name, "commit": str(answer.get("commit") or ""), "version": str(answer.get("version") or "")})
+                except FastAggError as exc:
+                    rows.append({"node": node.name, "commit": "", "version": ""})
+                    self._note_recovery(
+                        "обновление узла",
+                        node.name,
+                        "failed",
+                        str(exc),
+                        hint="Узел ещё без команды update. Один раз обновите его вручную, дальше это сделает координатор.",
+                    )
+        self._note_recovery("обновление", "git pull и pip install -e .", "ok", commit)
+        self._commit_cached = commit
+        return {"commit": commit, "nodes": version_report(commit, rows), "restart": True}
+
+    def restart_process(self) -> None:
+        import os
+        import subprocess
+
+        from fast_aggregation.update import restart_command
+
+        subprocess.Popen(restart_command(), start_new_session=True)
+        os._exit(0)
+
+    def source_commit(self) -> str:
+        cached = getattr(self, "_commit_cached", None)
+        if cached is not None:
+            return cached
+        from fast_aggregation.update import read_local_commit, source_root
+
+        self._commit_cached = read_local_commit(source_root())
+        return self._commit_cached
+
+    def recovery_view(self) -> list[dict]:
+        return list(getattr(self, "_recovery", []))[-20:]
+
+    def _note_recovery(self, event: str, action: str, result: str, detail: str = "", hint: str | None = None) -> dict:
+        row = {"event": event, "action": action, "result": result, "detail": detail, "hint": hint}
+        log_rows = getattr(self, "_recovery", None)
+        if log_rows is None:
+            log_rows = []
+            self._recovery = log_rows
+        log_rows.append(row)
+        del log_rows[:-30]
+        return row
+
+    def link_mode(self) -> str:
+        from fast_aggregation.recovery import classify_link
+        from fast_aggregation.security.certs import all_ipv4_addresses
+
+        mode = classify_link(all_ipv4_addresses() if not hasattr(self, "_link_addresses") else self._link_addresses)
+        self._link_mode = mode
+        return mode
+
+    def recover_once(self) -> list[dict]:
+        """Локальные починки. Сеть не дергается, если адаптеров нет. Повтор ограничен."""
+
+        if time.monotonic() < getattr(self, "_recover_not_before", 0):
+            return []
+        from fast_aggregation.recovery import (
+            legacy_extract_dirs,
+            plan_repairs,
+            remove_legacy_extract_dirs,
+            solo_mode,
+        )
+        from fast_aggregation.runtime.processes import reap_orphaned_servers
+
+        link = self.link_mode()
+        solo = solo_mode(link)
+        if not solo and not getattr(self, "_no_internet", False):
+            self._deferred_fetch = False
+        counts = getattr(self, "_repair_counts", {})
+        root = self.data_dir / "runtimes"
+        listing = getattr(self, "_orphan_listing", None)
+        if listing is None:
+            from fast_aggregation.runtime.processes import process_executables
+
+            live = self._live_pids()
+
+            def listing() -> list[tuple[int, str]]:
+                return [(pid, exe) for pid, exe in process_executables() if pid not in live]
+
+        killed = reap_orphaned_servers(root, listing=listing, kill=getattr(self, "_orphan_kill", None))
+        legacy = legacy_extract_dirs(root)
+        role_errors = " ".join(str(spec.get("error") or "") for spec in (getattr(self, "_roles", {}) or {}).values())
+        snapshot = {
+            "solo": solo,
+            "no_internet": solo or bool(getattr(self, "_no_internet", False)),
+            "orphan_pids": killed,
+            "legacy_dirs": [str(path) for path in legacy],
+            "runtime_missing": "нужны архивы" in (self.error or "") or "Нет локальной сборки" in (self.error or ""),
+            "cert_failed": "CERTIFICATE_VERIFY_FAILED" in role_errors or "certificate verify failed" in role_errors.lower(),
+            "cert_attempts": int(counts.get("refresh_trust") or 0),
+            "engine_down": self.phase == "running" and self.engine is not None and not self.engine.running(),
+            "engine_attempts": int(counts.get("restart_engine") or 0),
+            "rpc_down": self.phase == "running"
+            and self.node is not None
+            and bool(self.node.rpc_backend)
+            and not (self.node._process is not None and self.node._process.running()),
+            "rpc_attempts": int(counts.get("restart_rpc") or 0),
+        }
+        actions = plan_repairs(snapshot)
+        events = []
+        failed = False
+        for action in actions:
+            kind = action["kind"]
+            if kind == "defer_fetch" and getattr(self, "_deferred_fetch", False):
+                continue
+            result, detail, hint = "ok", "сделано", None
+            try:
+                detail = self._run_repair(action, legacy_root=root) or "сделано"
+                if kind == "defer_fetch":
+                    result, hint = "ok", action.get("hint")
+                    self._deferred_fetch = True
+                elif kind == "advise_vram":
+                    result, hint = "failed", action.get("hint")
+                    failed = True
+            except FastAggError as exc:
+                result, detail, hint = "failed", str(exc), action.get("hint") or str(exc)
+                failed = True
+            counts[kind] = int(counts.get(kind) or 0) + 1
+            events.append(self._note_recovery(action["event"], action["action"], result, detail, hint if result == "failed" or kind == "defer_fetch" else None))
+        self._repair_counts = counts
+        attempt = int(counts.get("_cycles") or 0) + (1 if failed else 0)
+        counts["_cycles"] = attempt
+        from fast_aggregation.recovery import backoff_seconds
+
+        self._recover_not_before = time.monotonic() + (backoff_seconds(attempt) if failed else 10)
+        return events
+
+    def _live_pids(self) -> set[int]:
+        found: set[int] = set()
+        if self.engine is not None and self.engine.pid():
+            found.add(int(self.engine.pid()))
+        node = self.node
+        if node is not None and getattr(node, "_process", None) is not None and node._process.pid():
+            found.add(int(node._process.pid()))
+            for item in (getattr(node, "_aux", {}) or {}).values():
+                process = item.get("process") if isinstance(item, dict) else None
+                if process is not None and process.pid():
+                    found.add(int(process.pid()))
+        return found
+
+    def _run_repair(self, action: dict, *, legacy_root: Path) -> str:
+        kind = action["kind"]
+        if kind == "reap":
+            return "остановлены процессы из runtimes"
+        if kind == "delete_zip_dir":
+            from fast_aggregation.recovery import remove_legacy_extract_dirs
+
+            removed = remove_legacy_extract_dirs(legacy_root)
+            return ", ".join(removed) or "папок нет"
+        if kind == "defer_fetch":
+            return action.get("hint") or ""
+        if kind == "fetch_runtime":
+            from fast_aggregation.runtime.downloads import fetch_required_runtimes
+
+            saved = fetch_required_runtimes(
+                self.data_dir / "runtimes",
+                self.release,
+                platform.system(),
+                normalize_arch(platform.machine()),
+                include_server=True,
+                rpc_backend=None,
+                cuda_build=None,
+            )
+            return " ".join(path.name for path in saved)
+        if kind in {"refresh_trust", "restart_engine", "restart_rpc", "free_our_vram"}:
+            if kind == "refresh_trust":
+                for spec in (getattr(self, "_roles", {}) or {}).values():
+                    if spec.get("status") == "failed" and _certificate_error(str(spec.get("error") or "")):
+                        spec["status"] = "assigned"
+                        spec["state"] = "assigned"
+                return "доверие обновлено, роль повторится на следующем опросе"
+            self.restore_once()
+            return "модель и роли запрошены снова"
+        if kind == "advise_vram":
+            return action.get("hint") or ""
+        return kind
+
     def _poll_once(self) -> None:
+        from fast_aggregation.recovery import link_failure_kind, solo_mode
+
+        if self.phase == "running":
+            self._retry_on_return = False
         if self.node is not None:
             self.node.refresh_resources()
             self.publish_local()
+        solo = solo_mode(self.link_mode())
         for node in self.registry.cluster_nodes():
             if self.node is not None and node.node_id == self.node.settings.node_id:
                 continue
             if not node.host or not node.http_port:
                 continue
+            if solo:
+                self.registry.mark_unavailable(node.node_id, "недоступен, нет сети")
+                continue
             try:
                 payload = self.client.fetch(node.host, node.http_port)
             except FastAggError as exc:
-                self.registry.mark_error(node.node_id, str(exc))
+                if link_failure_kind(str(exc)) == "unavailable":
+                    was_online = node.online
+                    self.registry.mark_unavailable(node.node_id, "недоступен")
+                    if was_online:
+                        self._note_recovery("узел недоступен", node.name, "ok", "связь пропала, узел не помечен сломанным")
+                else:
+                    self.registry.mark_error(node.node_id, str(exc))
                 continue
+            was_down = (node.last_error or "").startswith("недоступен") or not node.online
             manual = node.source == "manual"
             payload["advertise_host"] = node.host
             payload["http_port"] = node.http_port
             self.apply_payload(payload, manual=manual)
+            self.registry.mark_error(node.node_id, "")
+            if was_down and self.phase == "error" and not getattr(self, "_retry_on_return", False):
+                self._retry_on_return = True
+                self._restarts = 0
+                self._note_recovery("узел вернулся", node.name, "ok", "связь есть, пробую план ещё раз")
+                try:
+                    self.restore_once()
+                except FastAggError as exc:
+                    self._note_recovery("повтор плана", node.name, "failed", str(exc), hint=str(exc))
             self._poll_ticks += 1
             measurer = getattr(self.client, "measure", None)
             if measurer and self._poll_ticks % 5 == 0:
@@ -1698,6 +1948,10 @@ class CoordinatorService:
                     pass
         self.reconcile_aux()
         self._maybe_degrade()
+        try:
+            self.recover_once()
+        except Exception:
+            log.exception("Автоисправление остановилось и будет повторено позже")
 
     def _maybe_degrade(self) -> None:
         if self.phase != "running" or self.plan is None or not self._launch:

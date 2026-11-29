@@ -166,6 +166,9 @@ def _dispatch(argv: list[str] | None = None) -> int:
     tray.add_argument("--open", action="store_true")
     tray.add_argument("--insecure-http", action="store_true")
 
+    update_cmd = sub.add_parser("update", help="git pull и pip install -e ., если это дерево исходников и есть интернет")
+    update_cmd.add_argument("--data-dir", default="")
+
     doctor = sub.add_parser("doctor", help="Проверка окружения и, по желанию, бинарника llama.cpp")
     doctor.add_argument("--fetch", action="store_true", help="Скачать CPU-сборку закреплённого релиза и показать версию")
     doctor.add_argument("--release", default=DEFAULT_LLAMA_RELEASE)
@@ -205,6 +208,8 @@ def _dispatch(argv: list[str] | None = None) -> int:
         return _roles(args)
     if args.command == "tray":
         return _tray(args)
+    if args.command == "update":
+        return _self_update()
     parser.error("Неизвестная команда")
     return 2
 
@@ -1206,6 +1211,24 @@ def _runtime_fetch_target(system: str, backend: str, cuda_build: str, probe) -> 
             driver = next((gpu.driver for gpu in resources.gpus if gpu.vendor == "nvidia" and gpu.driver), None)
         chosen = select_windows_cuda_build("auto", driver).build
     return "cuda", chosen
+
+
+def _self_update() -> int:
+    from fast_aggregation.recovery import internet_open
+    from fast_aggregation.update import pull_and_install, source_root, subprocess_runner
+
+    repo = source_root()
+    if repo is None:
+        print("Это не git-дерево. Обновление не запускалось, файлы на месте.", file=sys.stderr)
+        return 1
+    try:
+        commit = pull_and_install(repo, sys.executable, subprocess_runner, online=internet_open())
+    except FastAggError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    print(commit)
+    print("Код обновлён. Перезапустите координатор и узлы: роли и модель поднимутся сами.")
+    return 0
 
 
 def _runtime_import(args: argparse.Namespace) -> int:
