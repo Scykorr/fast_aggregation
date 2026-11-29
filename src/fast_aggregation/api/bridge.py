@@ -136,21 +136,29 @@ def _proxy_role(service, role: str, payload: dict, kind: str):
     return data
 
 
-def candidates_for(service) -> list[AuxCandidate]:
+def candidates_for(service, *, device: str = "auto") -> list[AuxCandidate]:
     weights: dict[str, int] = {}
     if service.plan is not None:
-        for device in service.plan.devices:
-            weights[device.node_id] = weights.get(device.node_id, 0) + int(device.weight or device.memory_mb)
+        for planned in service.plan.devices:
+            weights[planned.node_id] = weights.get(planned.node_id, 0) + int(planned.weight or planned.memory_mb)
     found = []
     for node in service.registry.cluster_nodes():
         resources = node.resources
         free = 0
         backend = node.preferred_backend or "cpu"
         if resources is not None:
-            free = resources.ram_available_mb
+            ram = int(resources.ram_available_mb or 0)
+            vram = 0
             for gpu in resources.gpus:
-                if (gpu.vram_free_mb or 0) > free:
-                    free = gpu.vram_free_mb or 0
+                if (gpu.vram_free_mb or 0) > vram:
+                    vram = int(gpu.vram_free_mb or 0)
                     backend = gpu.vendor or backend
+            if device == "cpu":
+                free = ram
+                backend = "cpu"
+            elif device == "vram":
+                free = vram
+            else:
+                free = max(ram, vram)
         found.append(AuxCandidate(node.node_id, int(free or 0), backend, weights.get(node.node_id, 0)))
     return found

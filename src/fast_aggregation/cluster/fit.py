@@ -91,14 +91,40 @@ def kv_bytes_per_token(meta: dict, cache: str = "f16") -> int:
     return int(layers * kv_heads * (key_dim + value_dim) * width)
 
 
-def assert_fits(plan: PlacementPlan, need: ModelNeed | None, credit_mb: float = 0) -> str | None:
+def fit_breakdown(
+    *,
+    nvidia_free_mb: int,
+    reserve_mb: int,
+    holds: list[tuple[str, int]],
+    usable_mb: float,
+    source: str = "nvidia-smi",
+) -> str:
+    """Откуда взялась цифра «свободно в плане»."""
+
+    if holds:
+        reserved = "зарезервировано: " + ", ".join(f"{name} {amount} МиБ" for name, amount in holds)
+    else:
+        reserved = "под роли дополнительно ничего не зарезервировано"
+    return (
+        f"Раскладка: по {source} свободно {nvidia_free_mb} МиБ, резерв {reserve_mb} МиБ, {reserved}. "
+        f"В плане свободно {usable_mb:.0f} МиБ."
+    )
+
+
+def assert_fits(
+    plan: PlacementPlan,
+    need: ModelNeed | None,
+    credit_mb: float = 0,
+    breakdown: str = "",
+) -> str | None:
     if need is None:
         return "Размер модели заранее неизвестен (репозиторий Hugging Face). Проверка вместимости пропущена."
     have = sum(device.memory_mb for device in plan.devices) + max(0.0, float(credit_mb or 0))
     if need.total_mb > have:
+        extra = f" {breakdown}" if breakdown else ""
         raise PlacementError(
             f"Нужно около {need.total_mb:.0f} МиБ (веса {need.weight_mb:.0f} + KV {need.kv_mb:.0f}), "
-            f"в плане свободно {have} МиБ. Уменьшите контекст, возьмите квантование плотнее "
+            f"в плане свободно {have:.0f} МиБ.{extra} Уменьшите контекст, возьмите квантование плотнее "
             "или добавьте устройство."
         )
     return need.note

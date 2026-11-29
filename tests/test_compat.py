@@ -139,7 +139,9 @@ def test_aux_placement_avoids_the_main_split_and_reserves_memory():
     assert picked is not None and picked.node_id == "side"
     tight = place_auxiliary([heavy, AuxCandidate("tiny", 100, "cpu", 0)], 1400)
     assert tight is not None and tight.node_id == "gpu"
-    assert reserve_mb({"embedding": {"node_id": "side", "need_mb": 1400, "status": "up"}})["side"] == 1400
+    assert reserve_mb({"embedding": {"node_id": "side", "need_mb": 1400, "status": "starting"}})["side"] == 1400
+    assert reserve_mb({"embedding": {"node_id": "side", "need_mb": 1400, "status": "assigned", "argv": ["-ngl", "0"]}}) == {}
+    assert reserve_mb({"embedding": {"node_id": "side", "need_mb": 1400, "status": "up", "argv": ["-ngl", "0"]}}) == {}
 
 
 def test_role_failover_moves_then_stops_after_three_tries(tmp_path):

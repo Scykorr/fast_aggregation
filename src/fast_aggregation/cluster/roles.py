@@ -71,11 +71,51 @@ def place_auxiliary(candidates: list[AuxCandidate], need_mb: int) -> AuxCandidat
     return max(pool, key=lambda item: (item.split_weight <= 0, item.free_mb, item.backend != "cpu"))
 
 
+def role_on_cpu(spec: dict) -> bool:
+    """Роль на CPU-сборке: -ngl 0 не занимает VRAM."""
+
+    argv = [str(item) for item in (spec.get("argv") or [])]
+    for index, token in enumerate(argv):
+        if token in {"-ngl", "--n-gpu-layers"} and index + 1 < len(argv) and argv[index + 1] == "0":
+            return True
+        if token in {"-ngl=0", "--n-gpu-layers=0"}:
+            return True
+    return str(spec.get("backend") or spec.get("device") or "").lower() == "cpu"
+
+
+def role_is_starting(spec: dict) -> bool:
+    """Память роли ещё не видна в nvidia-smi: процесс только запускается."""
+
+    return str(spec.get("status") or spec.get("state") or "") in {"starting", "replacing"}
+
+
 def reserve_mb(assignments: dict[str, dict]) -> dict[str, int]:
+    """VRAM только у GPU-роли, которая уже запускается, но ещё не отражена в свободной памяти.
+
+    CPU-роли и роли без процесса (assigned, failed, up) сюда не входят:
+    у запущенной GPU-роли занятое уже сидит в memory.free.
+    """
+
     totals: dict[str, int] = {}
     for spec in assignments.values():
         node_id = str(spec.get("node_id") or "")
-        if not node_id or spec.get("status") == "down":
+        if not node_id or role_on_cpu(spec) or not role_is_starting(spec):
             continue
         totals[node_id] = totals.get(node_id, 0) + int(spec.get("need_mb") or 0)
     return totals
+
+
+def reserve_ram_mb(assignments: dict[str, dict]) -> dict[str, int]:
+    """ОЗУ CPU-роли, пока её процесс ещё не запущен и не уменьшил доступную память."""
+
+    totals: dict[str, int] = {}
+    for spec in assignments.values():
+        node_id = str(spec.get("node_id") or "")
+        if not node_id or not role_on_cpu(spec) or not role_is_starting(spec):
+            continue
+        totals[node_id] = totals.get(node_id, 0) + int(spec.get("need_mb") or 0)
+    return totals
+
+
+def cpu_aux_filename(name: str) -> bool:
+    return any(role_on_cpu(spec) and spec.get("gguf") == name for spec in SUGGESTED_ROLES.values())

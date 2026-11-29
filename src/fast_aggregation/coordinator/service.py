@@ -197,27 +197,30 @@ class CoordinatorService:
     def _nodes_after_aux(self):
         from dataclasses import replace
 
-        from fast_aggregation.cluster.roles import reserve_mb
+        from fast_aggregation.cluster.roles import reserve_mb, reserve_ram_mb
 
         nodes = self.registry.cluster_nodes()
-        reserved = reserve_mb(getattr(self, "_roles", {}) or {})
-        if not reserved:
+        roles = getattr(self, "_roles", {}) or {}
+        vram_reserved = reserve_mb(roles)
+        ram_reserved = reserve_ram_mb(roles)
+        if not vram_reserved and not ram_reserved:
             return nodes
         adjusted = []
         for node in nodes:
-            take = reserved.get(node.node_id, 0)
+            vram_take = vram_reserved.get(node.node_id, 0)
+            ram_take = ram_reserved.get(node.node_id, 0)
             resources = node.resources
-            if take <= 0 or resources is None:
+            if (vram_take <= 0 and ram_take <= 0) or resources is None:
                 adjusted.append(node)
                 continue
-            left = take
+            left = vram_take
             gpus = []
             for gpu in resources.gpus:
                 free = gpu.vram_free_mb or 0
                 used = min(free, left)
                 gpus.append(replace(gpu, vram_free_mb=free - used))
                 left -= used
-            ram = max(0, resources.ram_available_mb - left)
+            ram = max(0, resources.ram_available_mb - ram_take)
             adjusted.append(replace(node, resources=replace(resources, gpus=gpus, ram_available_mb=ram)))
         return adjusted
 
@@ -662,7 +665,7 @@ class CoordinatorService:
                         reserve_mb=reserve_mb,
                         need_mb=need.total_mb if need else None,
                     )
-                note = assert_fits(plan, need)
+                note = assert_fits(plan, need, breakdown=self._memory_breakdown(reserve_mb))
                 if note:
                     plan.warnings.append(note)
                 self.plan = plan
@@ -991,19 +994,25 @@ class CoordinatorService:
         except (MemoryError, OSError, ValueError) as exc:
             log.error("Файл модели не разобран: %s: %s", file, exc)
             return _unreadable_model(file, exc)
+        from fast_aggregation.cluster.roles import cpu_aux_filename
+
+        breakdown = self._memory_breakdown(reserve_mb, ram=cpu_aux_filename(file.name))
         try:
-            plan = self.preview_plan(
-                allow_cpu=allow_cpu,
-                reserve_mb=reserve_mb,
-                need_mb=need.total_mb if need else None,
-            )
-            note = assert_fits(plan, need)
+            if cpu_aux_filename(file.name):
+                plan = self._ram_plan()
+            else:
+                plan = self.preview_plan(
+                    allow_cpu=allow_cpu,
+                    reserve_mb=reserve_mb,
+                    need_mb=need.total_mb if need else None,
+                )
+            note = assert_fits(plan, need, breakdown=breakdown)
             fits = True
             error = None
             placement = plan.to_dict()
         except FastAggError as exc:
             fits = False
-            error = str(exc)
+            error = str(exc) if breakdown in str(exc) else f"{exc} {breakdown}".strip()
             note = None
             placement = None
         return {
@@ -1018,6 +1027,76 @@ class CoordinatorService:
             "error": error,
             "plan": placement,
         }
+
+    def _memory_breakdown(self, reserve_mb: int, *, ram: bool = False) -> str:
+        from fast_aggregation.cluster.fit import fit_breakdown
+        from fast_aggregation.cluster.roles import role_is_starting, role_on_cpu
+
+        nvidia_free = 0
+        ram_free = 0
+        roles = getattr(self, "_roles", {}) or {}
+        for node in self.registry.cluster_nodes():
+            resources = node.resources
+            if resources is None:
+                continue
+            ram_free += int(resources.ram_available_mb or 0)
+            for gpu in resources.gpus:
+                if gpu.vendor == "nvidia" and gpu.source == "nvidia-smi" and gpu.vram_free_mb:
+                    nvidia_free += int(gpu.vram_free_mb)
+        if ram:
+            holds = [
+                (f"{spec.get('role')} запускается на CPU", int(spec.get("need_mb") or 0))
+                for spec in roles.values()
+                if role_on_cpu(spec) and role_is_starting(spec)
+            ]
+            take = sum(amount for _name, amount in holds)
+            usable = max(0, ram_free - take)
+            return fit_breakdown(
+                nvidia_free_mb=ram_free,
+                reserve_mb=0,
+                holds=holds,
+                usable_mb=usable,
+                source="ОЗУ",
+            )
+        holds = [
+            (f"{spec.get('role')} запускается на GPU", int(spec.get("need_mb") or 0))
+            for spec in roles.values()
+            if not role_on_cpu(spec) and role_is_starting(spec)
+        ]
+        usable = max(0, nvidia_free - max(0, reserve_mb) - sum(amount for _name, amount in holds))
+        return fit_breakdown(
+            nvidia_free_mb=nvidia_free,
+            reserve_mb=max(0, reserve_mb),
+            holds=holds,
+            usable_mb=usable,
+        )
+
+    def _ram_plan(self):
+        from fast_aggregation.cluster.roles import reserve_ram_mb
+        from fast_aggregation.models import PlannedDevice, PlacementPlan
+
+        reserved = reserve_ram_mb(getattr(self, "_roles", {}) or {})
+        devices = []
+        for node in self.registry.cluster_nodes():
+            if node.resources is None or not node.online:
+                continue
+            memory = max(0, int(node.resources.ram_available_mb or 0) - int(reserved.get(node.node_id, 0)))
+            devices.append(
+                PlannedDevice(
+                    node_id=node.node_id,
+                    node_name=node.name,
+                    host=node.host,
+                    rpc_port=node.rpc_port,
+                    http_port=node.http_port,
+                    device_index=0,
+                    backend="cpu",
+                    name="ОЗУ",
+                    kind="cpu",
+                    memory_mb=memory,
+                    share=1.0,
+                )
+            )
+        return PlacementPlan(devices)
 
     def engine_snapshot(self) -> dict:
         layers = self.plan.to_dict()["devices"] if self.plan else []
@@ -1592,18 +1671,19 @@ class CoordinatorService:
 
     def assign_role(self, role: str, node_id: str | None = None, model_path: str = "") -> dict:
         from fast_aggregation.api.bridge import candidates_for
-        from fast_aggregation.cluster.roles import SUGGESTED_ROLES, place_auxiliary
+        from fast_aggregation.cluster.roles import SUGGESTED_ROLES, place_auxiliary, role_on_cpu
 
         if role not in SUGGESTED_ROLES:
             raise FastAggError("Роль должна быть embedding или rerank")
         spec = dict(SUGGESTED_ROLES[role])
+        memory = "cpu" if role_on_cpu(spec) else "vram"
         picked = None
         if node_id:
-            picked = next((item for item in candidates_for(self) if item.node_id == node_id), None)
+            picked = next((item for item in candidates_for(self, device=memory) if item.node_id == node_id), None)
             if picked is None:
                 raise FastAggError("Узел не в кластере")
         else:
-            picked = place_auxiliary(candidates_for(self), int(spec["need_mb"]))
+            picked = place_auxiliary(candidates_for(self, device=memory), int(spec["need_mb"]))
             if picked is None:
                 raise FastAggError("Нет узла со свободной памятью вне основного разреза")
         tracked = self.registry.get(picked.node_id)
@@ -1734,7 +1814,7 @@ class CoordinatorService:
 
     def _failover_role(self, spec: dict, nodes: dict) -> None:
         from fast_aggregation.api.bridge import candidates_for
-        from fast_aggregation.cluster.roles import place_auxiliary
+        from fast_aggregation.cluster.roles import place_auxiliary, role_on_cpu
 
         tries = int(spec.get("tries") or 0) + 1
         spec["tries"] = tries
@@ -1750,7 +1830,8 @@ class CoordinatorService:
             return
         previous = str(spec.get("node_id") or "")
         alive = {item.node_id for item in nodes.values() if item.online and item.node_id != previous}
-        pool = [item for item in candidates_for(self) if item.node_id in alive]
+        memory = "cpu" if role_on_cpu(spec) else "vram"
+        pool = [item for item in candidates_for(self, device=memory) if item.node_id in alive]
         picked = place_auxiliary(pool, int(spec.get("need_mb") or 0))
         if picked is None:
             spec["detail"] = f"попытка {tries} из 3: нет узла со свободной памятью"
