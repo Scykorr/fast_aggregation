@@ -111,6 +111,17 @@ def ensure_compose(project: Path, kit: Path) -> str:
     return "docker-compose.fastagg.yml скопирован в папку RAG"
 
 
+def choose_compose_mode(docker_compose_ok: bool, forced: str = "") -> str:
+    """docker — Docker Desktop из PowerShell, wsl — docker внутри дистрибутива."""
+
+    mode = (forced or "").strip().lower()
+    if mode in {"docker", "wsl"}:
+        return mode
+    if mode:
+        raise FastAggError("Режим compose должен быть docker или wsl.")
+    return "docker" if docker_compose_ok else "wsl"
+
+
 def compose_shell(wsl_path: str, profile: str, *, down: bool = False) -> str:
     if profile not in PROFILES:
         raise FastAggError("Профиль compose должен быть core или ollama, и только один.")

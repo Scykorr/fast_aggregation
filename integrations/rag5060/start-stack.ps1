@@ -1,10 +1,13 @@
-# Поднимает координатор fastagg, ждёт модель и запускает RAG-5060 в WSL.
+# Поднимает координатор fastagg, ждёт модель и запускает RAG-5060.
+# Docker Desktop, если `docker compose version` отвечает, иначе WSL.
 # Один профиль compose: core, если кластер готов, иначе только ollama.
 param(
     [string]$RagPath = "D:\RAG 5060",
     [string]$Distro = "Ubuntu-24.04",
     [int]$TimeoutSec = 180,
-    [string]$RagHealth = "http://127.0.0.1:28080/api/health"
+    [string]$RagHealth = "http://127.0.0.1:28080/api/health",
+    [ValidateSet("", "docker", "wsl")]
+    [string]$ComposeMode = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,13 +39,49 @@ if (-not (Test-Path $RagPath)) {
     Write-Error "Папка RAG не найдена: $RagPath"
     exit 1
 }
-$wslPath = To-WslPath $RagPath
-$compose = "cd `"$wslPath`" && docker compose -f docker-compose.yml -f docker-compose.fastagg.yml --profile $profileName up -d"
-Write-Host "docker compose --profile $profileName"
-wsl -d $Distro -- bash -lc $compose
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "docker compose завершился с кодом $LASTEXITCODE"
-    exit $LASTEXITCODE
+function Test-DockerCompose {
+    try {
+        & docker compose version *> $null
+        return $LASTEXITCODE -eq 0
+    } catch {
+        return $false
+    }
+}
+
+$useDocker = $false
+if ($ComposeMode -eq "docker") {
+    $useDocker = $true
+} elseif ($ComposeMode -eq "wsl") {
+    $useDocker = $false
+} else {
+    $useDocker = Test-DockerCompose
+}
+
+$composeArgs = @(
+    "compose", "-f", "docker-compose.yml", "-f", "docker-compose.fastagg.yml",
+    "--profile", $profileName, "up", "-d"
+)
+if ($useDocker) {
+    Write-Host "docker compose --profile $profileName (Docker Desktop)"
+    Push-Location $RagPath
+    try {
+        & docker @composeArgs
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "docker compose завершился с кодом $LASTEXITCODE"
+            exit $LASTEXITCODE
+        }
+    } finally {
+        Pop-Location
+    }
+} else {
+    $wslPath = To-WslPath $RagPath
+    $compose = "cd `"$wslPath`" && docker compose -f docker-compose.yml -f docker-compose.fastagg.yml --profile $profileName up -d"
+    Write-Host "docker compose --profile $profileName (WSL $Distro)"
+    wsl -d $Distro -- bash -lc $compose
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "docker compose завершился с кодом $LASTEXITCODE"
+        exit $LASTEXITCODE
+    }
 }
 
 $deadline = (Get-Date).AddSeconds($TimeoutSec)

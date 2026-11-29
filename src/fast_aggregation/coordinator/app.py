@@ -16,7 +16,7 @@ from fast_aggregation.constants import DEFAULT_VRAM_RESERVE_MB
 from fast_aggregation.coordinator.service import CoordinatorService
 from fast_aggregation.discovery.udp import DiscoveryService
 from fast_aggregation.errors import FastAggError
-from fast_aggregation.node.app import RpcStartBody
+from fast_aggregation.node.app import AuxStartBody, AuxStopBody, RpcStartBody
 
 _INDEX = Path(__file__).resolve().parent.parent / "web" / "index.html"
 
@@ -447,6 +447,17 @@ def create_coordinator_app(
             result = node.stop_rpc()
             service.publish_local()
             return result
+
+        @app.post("/v1/aux/start")
+        def local_aux_start(body: AuxStartBody) -> dict:
+            try:
+                return node.start_aux(body.role, body.model_path, body.port, body.extra_args)
+            except FastAggError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        @app.post("/v1/aux/stop")
+        def local_aux_stop(body: AuxStopBody) -> dict:
+            return node.stop_aux(body.role)
 
     @app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
     async def proxy_openai(path: str, request: Request) -> StreamingResponse:

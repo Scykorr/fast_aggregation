@@ -202,8 +202,20 @@
 {
   "ok": true,
   "roles": {
-    "llm": {"available": true, "model": "model-Q4_K_M.gguf", "effective_ctx": 4096, "replacing": false},
+    "llm": {
+      "state": "available",
+      "error": null,
+      "model": "model-Q4_K_M.gguf",
+      "node": "node-a",
+      "available": true,
+      "effective_ctx": 4096,
+      "replacing": false
+    },
     "embedding": {
+      "state": "starting",
+      "error": null,
+      "model": "bge-m3-Q8_0.gguf",
+      "node": "node-b",
       "available": false,
       "replacing": true,
       "status": "replacing",
@@ -215,7 +227,15 @@
       "dim": 1024,
       "detail": "попытка 1 из 3: порт не открылся"
     },
-    "reranker": {"available": false, "replacing": false, "detail": "роль не назначена"}
+    "reranker": {
+      "state": "assigned",
+      "error": null,
+      "model": null,
+      "node": null,
+      "available": false,
+      "replacing": false,
+      "detail": "роль не назначена"
+    }
   },
   "failover_budget_sec": 90,
   "recommendation": "При 503 RAG может временно вернуться к локальному Ollama (профиль compose ollama).",
@@ -223,7 +243,9 @@
 }
 ```
 
-`available: true` только при статусе `up`. `replacing: true` — перенос идёт. После третьей неудачи статус `down`, `replacing: false`, эмбеддинги и реранкер отвечают `503`.
+У каждой роли стабильны четыре поля, на них опирается RAG: `state` (`assigned`, `starting`, `available`, `failed`), `error` (строка или `null`), `model`, `node`. `available: true` только при `state: available`. `replacing: true` — перенос идёт, `state` при этом `starting`. После третьей неудачи `state` становится `failed`. Ошибка проверки сертификата тоже ставит `failed` и текст в `error`, без вечного `assigned`. Эмбеддинги и реранкер в этом состоянии отвечают `503`.
+
+После перезапуска координатора сохранённые `llm`, `embedding` и `rerank` поднимаются сами. Пока узла нет, `state` остаётся `assigned`.
 
 Как быстро это происходит. Опрос узлов каждые 3 с. Узел считается выбывшим через 12 с без успешного ответа (TTL реестра). Затем координатор до 3 раз запускает llama-server роли на другом узле со свободной памятью, по возможности вне основного разреза. Каждый запуск ждёт порт до 25 с. Вместе с ожиданием TTL бюджет около 90 с (`failover_budget_sec`). Память роли (около 1400 МиБ эмбеддинги, 1200 МиБ реранкер) вычитается из бюджета этого узла для основного разреза.
 

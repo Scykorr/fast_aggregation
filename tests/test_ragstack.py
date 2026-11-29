@@ -4,12 +4,26 @@ import pytest
 
 from fast_aggregation.errors import FastAggError
 from fast_aggregation.ragstack import (
+    choose_compose_mode,
     compose_shell,
     disable_cluster,
     enable_cluster,
     merge_env,
     windows_to_wsl,
 )
+
+
+def test_compose_mode_prefers_docker_desktop_unless_forced():
+    assert choose_compose_mode(True) == "docker"
+    assert choose_compose_mode(False) == "wsl"
+    assert choose_compose_mode(True, "wsl") == "wsl"
+    assert choose_compose_mode(False, "docker") == "docker"
+    with pytest.raises(FastAggError):
+        choose_compose_mode(True, "podman")
+    script = Path("integrations/rag5060/start-stack.ps1").read_text(encoding="utf-8")
+    assert "docker compose version" in script
+    assert "ComposeMode" in script
+    assert "wsl -d $Distro" in script
 
 
 def test_wsl_path_and_single_profile():

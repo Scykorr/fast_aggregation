@@ -31,7 +31,7 @@ from fast_aggregation.node.app import create_node_app
 from fast_aggregation.node.service import NodeService, NodeSettings, default_node_name
 from fast_aggregation.paths import home_dir, load_node_id
 from fast_aggregation.resources.probe import normalize_arch, probe_machine
-from fast_aggregation.security.certs import ensure_cert, local_names
+from fast_aggregation.security.certs import ensure_cert, local_names, refresh_trust_bundle
 from fast_aggregation.security.token import (
     load_membership,
     load_or_create,
@@ -555,9 +555,9 @@ def _run_coordinator(
     if not open_mode:
         token = load_or_create(data / "cluster_token", new_token)
         code = load_or_create(data / "pairing_code", new_code)
-        _cert, _key, fingerprint = ensure_cert(data / "tls", local_names(advertise))
+        cert_path, _key, fingerprint = ensure_cert(data / "tls", local_names(advertise))
         if not args.insecure_http:
-            ssl_kwargs = {"ssl_certfile": str(data / "tls" / "cert.pem"), "ssl_keyfile": str(data / "tls" / "key.pem")}
+            ssl_kwargs = {"ssl_certfile": str(cert_path), "ssl_keyfile": str(data / "tls" / "key.pem")}
     scheme = "https" if ssl_kwargs else "http"
     loopback = "127.0.0.1" if plan.dashboard_host in {"0.0.0.0", ""} else plan.dashboard_host
     dashboard_url = f"{scheme}://{loopback}:{plan.dashboard_port}"
@@ -593,8 +593,8 @@ def _run_coordinator(
         include_server_runtime=True,
     )
     bundle = data / "trusted-bundle.pem"
-    if ssl_kwargs and not bundle.is_file():
-        bundle.write_text((data / "tls" / "cert.pem").read_text(encoding="utf-8"), encoding="utf-8")
+    if ssl_kwargs:
+        refresh_trust_bundle(bundle, data / "tls" / "cert.pem", data / "trusted")
     client = HttpNodeClient(
         token=token,
         scheme="https" if ssl_kwargs else "http",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import json
 import logging
 import platform
 import sys
@@ -102,17 +103,23 @@ class CoordinatorService:
 
     def start_background(self) -> None:
         self.publish_local()
+        self._load_persisted_roles()
         if not self.background or self._thread is not None:
             return
         self._stop.clear()
         self._thread = threading.Thread(target=self._poll_loop, name="fa-poll", daemon=True)
         self._thread.start()
+        self._schedule_restore()
 
     def shutdown(self) -> None:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2)
             self._thread = None
+        restore = getattr(self, "_restore_thread", None)
+        if restore is not None:
+            restore.join(timeout=2)
+            self._restore_thread = None
         try:
             self.stop_cluster()
         except FastAggError:
@@ -363,12 +370,7 @@ class CoordinatorService:
             "api_port": getattr(self, "api_port", 11435),
             "api_bind": getattr(self, "api_bind", "127.0.0.1"),
             "effective_ctx": ctx,
-            "llm": {
-                "available": self.phase == "running",
-                "model": model or "fastagg",
-                "effective_ctx": ctx,
-                "replacing": False,
-            },
+            "llm": self._llm_public(model, ctx),
             "embedding": _role_public(roles.get("embedding")),
             "reranker": _role_public(roles.get("rerank")),
             "queue": self.generation_queue().snapshot(),
@@ -649,6 +651,8 @@ class CoordinatorService:
                     "slot_save_path": slot_save_path or "",
                     "placement": placement or "auto",
                 }
+                self._persisted_llm = dict(self._launch)
+                self._save_persisted()
                 self._set_deploy("rpc", "Запуск RPC на узлах", 0, nodes=[])
                 self._start_workers(plan)
                 self._set_deploy("unpack", "Распаковка сборки", 0)
@@ -755,7 +759,11 @@ class CoordinatorService:
             self.error = None
             if not keep_launch:
                 self._launch = None
+                self._persisted_llm = None
+                self._llm_restore_error = None
+                self._llm_restore_give_up = False
                 self._restarts = 0
+                self._save_persisted()
             return self.state()
 
     def state(self, *, reveal_pair: bool = False) -> dict:
@@ -1015,7 +1023,11 @@ class CoordinatorService:
         return self.pairing_card()
 
     def _assign_side_roles(self, keep: str) -> None:
+        roles = getattr(self, "_roles", {}) or {}
         for role in ("embedding", "rerank"):
+            current = roles.get(role) or {}
+            if current.get("model_path") and current.get("node_id"):
+                continue
             try:
                 spec = self.assign_role(role)
             except FastAggError:
@@ -1284,6 +1296,143 @@ class CoordinatorService:
             run.cancel()
         return self.bench_view()
 
+    def _llm_public(self, model: str, ctx: int) -> dict:
+        node = None
+        if self.plan is not None and self.plan.devices:
+            node = self.plan.devices[0].node_id
+        elif self.node is not None:
+            node = self.node.settings.node_id
+        persisted = getattr(self, "_persisted_llm", None) or {}
+        if not model and persisted.get("model_path"):
+            model = Path(str(persisted["model_path"])).name
+        elif not model and persisted.get("hf_repo"):
+            model = str(persisted["hf_repo"])
+        if self.phase == "running":
+            state, error = "available", None
+        elif self.phase == "starting":
+            state, error = "starting", None
+        elif self.phase == "error":
+            state, error = "failed", self.error
+        elif persisted:
+            state, error = "assigned", getattr(self, "_llm_restore_error", None)
+        else:
+            state, error = "assigned", None
+            model = model or None
+        if error == "":
+            error = None
+        return {
+            "state": state,
+            "error": error,
+            "model": model or None,
+            "node": node,
+            "available": state == "available",
+            "effective_ctx": ctx,
+            "replacing": False,
+        }
+
+    def _roles_path(self) -> Path:
+        return self.data_dir / "roles.json"
+
+    def _save_persisted(self) -> None:
+        llm = getattr(self, "_persisted_llm", None)
+        if llm is None and self._launch and (self._launch.get("model_path") or self._launch.get("hf_repo")):
+            llm = dict(self._launch)
+        roles = getattr(self, "_roles", {}) or {}
+        payload = {"llm": llm, "embedding": _persisted_role(roles.get("embedding")), "rerank": _persisted_role(roles.get("rerank"))}
+        path = self._roles_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(path)
+
+    def _load_persisted_roles(self) -> None:
+        path = self._roles_path()
+        if not path.is_file():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            log.exception("Не удалось прочитать %s", path)
+            return
+        if not isinstance(payload, dict):
+            return
+        llm = payload.get("llm")
+        if isinstance(llm, dict) and (llm.get("model_path") or llm.get("hf_repo")):
+            self._persisted_llm = llm
+        from fast_aggregation.cluster.roles import SUGGESTED_ROLES
+
+        roles = getattr(self, "_roles", None)
+        if roles is None:
+            roles = {}
+            self._roles = roles
+        for key in ("embedding", "rerank"):
+            raw = payload.get(key)
+            if not isinstance(raw, dict) or not raw.get("node_id"):
+                continue
+            spec = dict(SUGGESTED_ROLES.get(key) or {})
+            spec.update(raw)
+            spec["status"] = "assigned"
+            spec["state"] = "assigned"
+            spec["error"] = None
+            spec["replacing"] = False
+            spec["tries"] = 0
+            spec.setdefault("detail", "Роль восстановлена, ждём узел")
+            roles[key] = spec
+
+    def _schedule_restore(self) -> None:
+        if getattr(self, "_restore_thread", None) is not None:
+            return
+        thread = threading.Thread(target=self._restore_loop, name="fa-restore", daemon=True)
+        self._restore_thread = thread
+        thread.start()
+
+    def _restore_loop(self) -> None:
+        while not self._stop.wait(2):
+            try:
+                self.restore_once()
+            except Exception:
+                log.exception("Не удалось восстановить роли")
+            if self._roles_settled():
+                return
+
+    def _roles_settled(self) -> bool:
+        if getattr(self, "_persisted_llm", None) and self.phase != "running" and not getattr(self, "_llm_restore_give_up", False):
+            return False
+        for spec in (getattr(self, "_roles", {}) or {}).values():
+            if spec.get("status") in {"assigned", "starting"}:
+                return False
+        return True
+
+    def restore_once(self) -> None:
+        """Поднимает сохранённые роли. Пока узлов нет, LLM остаётся assigned и попытка повторяется."""
+
+        self.publish_local()
+        llm = getattr(self, "_persisted_llm", None)
+        if llm and self.phase in {"idle", "error"} and not getattr(self, "_llm_restore_give_up", False):
+            if not self.registry.cluster_nodes():
+                self._llm_restore_error = "Ждём появления узла"
+            else:
+                self._llm_restore_error = None
+                try:
+                    self.start_cluster(
+                        model_path=llm.get("model_path"),
+                        hf_repo=llm.get("hf_repo"),
+                        ctx_size=llm.get("ctx_size"),
+                        parallel=int(llm.get("parallel") or 1),
+                        allow_cpu=bool(llm.get("allow_cpu")),
+                        reserve_mb=int(llm.get("reserve_mb") or 512),
+                        cache_type=str(llm.get("cache_type") or "f16"),
+                        cache_reuse=int(llm.get("cache_reuse") or 256),
+                        slot_save_path=llm.get("slot_save_path") or None,
+                        placement=str(llm.get("placement") or "auto"),
+                    )
+                except FastAggError as exc:
+                    self._llm_restore_error = str(exc)
+                    if "не найден" in str(exc):
+                        self._llm_restore_give_up = True
+                    log.info("Повторный запуск модели не удался: %s", exc)
+        self.reconcile_aux()
+
     def assign_role(self, role: str, node_id: str | None = None, model_path: str = "") -> dict:
         from fast_aggregation.api.bridge import candidates_for
         from fast_aggregation.cluster.roles import SUGGESTED_ROLES, place_auxiliary
@@ -1304,6 +1453,8 @@ class CoordinatorService:
         spec["node_id"] = picked.node_id
         spec["host"] = tracked.host if tracked else ""
         spec["status"] = "assigned"
+        spec["state"] = "assigned"
+        spec["error"] = None
         spec["replacing"] = False
         spec["tries"] = 0
         if model_path:
@@ -1315,7 +1466,10 @@ class CoordinatorService:
         if roles is None:
             roles = {}
             self._roles = roles
+        spec["model"] = Path(model_path).name if model_path else spec.get("gguf")
+        spec["node"] = picked.node_id
         roles[role] = spec
+        self._save_persisted()
         return spec
 
     def reconcile_aux(self) -> None:
@@ -1329,13 +1483,22 @@ class CoordinatorService:
             node = nodes.get(str(spec.get("node_id") or ""))
             online = bool(node and node.online)
             status = spec.get("status") or "down"
-            if status == "down":
+            if status in {"down", "failed"}:
                 continue
             if online and status == "up":
                 spec["tries"] = 0
                 spec["replacing"] = False
+                spec["state"] = "available"
+                spec["error"] = None
                 continue
-            if online and status == "assigned":
+            if not online and status in {"assigned", "starting"}:
+                spec["status"] = "assigned"
+                spec["state"] = "assigned"
+                spec["replacing"] = False
+                if not spec.get("error"):
+                    spec["detail"] = "Ждём появления узла"
+                continue
+            if online and status in {"assigned", "starting"}:
                 self._try_launch_assigned(spec, node)
                 continue
             self._failover_role(spec, nodes)
@@ -1345,17 +1508,30 @@ class CoordinatorService:
             spec["detail"] = "Узел выбран. Укажите model_path к GGUF на этом узле."
             return
         spec["replacing"] = True
+        spec["status"] = "starting"
+        spec["state"] = "starting"
         try:
             self._launch_aux(node.host, node.http_port, spec)
         except FastAggError as exc:
+            message = str(exc)
             spec["replacing"] = False
+            spec["error"] = message
+            spec["detail"] = message
+            if _certificate_error(message):
+                spec["status"] = "failed"
+                spec["state"] = "failed"
+                log.warning("Роль %s не запущена, сертификат не подошёл: %s", spec.get("role"), message)
+                return
             spec["status"] = "assigned"
-            spec["detail"] = str(exc)
+            spec["state"] = "assigned"
             return
         spec["status"] = "up"
+        spec["state"] = "available"
+        spec["error"] = None
         spec["replacing"] = False
         spec["tries"] = 0
         spec["detail"] = "llama-server роли запущен"
+        self._save_persisted()
 
     def _failover_role(self, spec: dict, nodes: dict) -> None:
         from fast_aggregation.api.bridge import candidates_for
@@ -1366,9 +1542,12 @@ class CoordinatorService:
         spec["replacing"] = True
         spec["status"] = "replacing"
         if tries > 3:
-            spec["status"] = "down"
+            spec["status"] = "failed"
+            spec["state"] = "failed"
             spec["replacing"] = False
-            spec["detail"] = "Узел роли недоступен, исчерпаны 3 попытки переноса"
+            spec["error"] = "Узел роли недоступен, исчерпаны 3 попытки переноса"
+            spec["detail"] = spec["error"]
+            self._save_persisted()
             return
         previous = str(spec.get("node_id") or "")
         alive = {item.node_id for item in nodes.values() if item.online and item.node_id != previous}
@@ -1378,28 +1557,51 @@ class CoordinatorService:
             spec["detail"] = f"попытка {tries} из 3: нет узла со свободной памятью"
             if tries >= 3:
                 spec["status"] = "down"
+                spec["state"] = "failed"
+                spec["error"] = spec["detail"]
                 spec["replacing"] = False
             return
         target = nodes[picked.node_id]
         try:
             self._launch_aux(target.host, target.http_port, spec)
         except FastAggError as exc:
-            spec["detail"] = f"попытка {tries} из 3: {exc}"
+            message = str(exc)
+            spec["detail"] = f"попытка {tries} из 3: {message}"
+            spec["error"] = spec["detail"]
+            if _certificate_error(message):
+                spec["status"] = "failed"
+                spec["state"] = "failed"
+                spec["replacing"] = False
+                return
             if tries >= 3:
                 spec["status"] = "down"
+                spec["state"] = "failed"
                 spec["replacing"] = False
             return
         spec["node_id"] = picked.node_id
         spec["host"] = target.host
+        spec["node"] = picked.node_id
         spec["status"] = "up"
+        spec["state"] = "available"
+        spec["error"] = None
         spec["replacing"] = False
         spec["tries"] = 0
         spec["detail"] = "роль перенесена"
+        self._save_persisted()
+
+    def _control_endpoint(self, node_id: str, host: str, port: int) -> tuple[str, int]:
+        """Свой узел координатора обслуживается по loopback, не по LAN-IP."""
+
+        local = self.node.settings.node_id if self.node is not None else ""
+        if local and node_id == local:
+            return "127.0.0.1", int(port)
+        return host, int(port)
 
     def _launch_aux(self, host: str, http_port: int, spec: dict) -> None:
         model = str(spec.get("model_path") or "")
         if not model:
             raise FastAggError("На узле не указан локальный путь к GGUF роли")
+        host, http_port = self._control_endpoint(str(spec.get("node_id") or ""), host, http_port)
         payload = {
             "role": spec.get("role"),
             "model_path": model,
@@ -1549,12 +1751,70 @@ def _halt(process, *, force: bool) -> None:
     process.stop()
 
 
+def _persisted_role(spec: dict | None) -> dict | None:
+    if not spec or not spec.get("node_id"):
+        return None
+    keys = (
+        "role",
+        "node_id",
+        "host",
+        "model_path",
+        "port",
+        "need_mb",
+        "argv",
+        "gguf",
+        "embedding_model_id",
+        "node",
+        "model",
+    )
+    return {key: spec.get(key) for key in keys}
+
+
+def _certificate_error(text: str) -> bool:
+    lowered = text.lower()
+    return "certificate_verify_failed" in lowered or "certificate verify failed" in lowered
+
+
+def _public_state(spec: dict) -> str:
+    status = str(spec.get("status") or "")
+    if status == "up":
+        return "available"
+    if status in {"replacing", "starting"}:
+        return "starting"
+    if status in {"failed", "down"}:
+        return "failed"
+    explicit = str(spec.get("state") or "")
+    if explicit in {"assigned", "starting", "available", "failed"}:
+        return explicit
+    return "assigned"
+
+
 def _role_public(spec: dict | None) -> dict:
     if not spec:
-        return {"available": False, "replacing": False, "detail": "роль не назначена"}
-    status = spec.get("status") or "down"
+        return {
+            "state": "assigned",
+            "error": None,
+            "model": None,
+            "node": None,
+            "available": False,
+            "replacing": False,
+            "detail": "роль не назначена",
+        }
+    state = _public_state(spec)
+    path = str(spec.get("model_path") or "")
+    model = Path(path).name if path else spec.get("model") or spec.get("gguf")
+    error = spec.get("error")
+    if error in ("", None) and state == "failed":
+        error = spec.get("detail") or None
+    if error == "":
+        error = None
+    status = spec.get("status") or ("up" if state == "available" else "assigned")
     return {
-        "available": status == "up",
+        "state": state,
+        "error": error,
+        "model": model,
+        "node": spec.get("node") or spec.get("node_id"),
+        "available": state == "available",
         "replacing": bool(spec.get("replacing")),
         "status": status,
         "node_id": spec.get("node_id"),
