@@ -469,9 +469,14 @@ def create_coordinator_app(
         async def local_model_upload(request: Request) -> dict:
             name = request.headers.get("x-file-name") or "model.gguf"
             sha = request.headers.get("x-sha256") or ""
+            partial = node.open_model_partial(name)
             try:
-                return node.save_model_bytes(name, await request.body(), sha)
+                with partial.open("wb") as handle:
+                    async for chunk in request.stream():
+                        handle.write(chunk)
+                return node.finish_model_upload(name, partial, sha)
             except FastAggError as exc:
+                partial.unlink(missing_ok=True)
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         @app.post("/v1/replica/start")

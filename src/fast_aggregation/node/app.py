@@ -234,10 +234,14 @@ def create_node_app(
         guard(request)
         name = request.headers.get("x-file-name") or "model.gguf"
         sha = request.headers.get("x-sha256") or ""
-        payload = await request.body()
+        partial = service.open_model_partial(name)
         try:
-            return service.save_model_bytes(name, payload, sha)
+            with partial.open("wb") as handle:
+                async for chunk in request.stream():
+                    handle.write(chunk)
+            return service.finish_model_upload(name, partial, sha)
         except FastAggError as exc:
+            partial.unlink(missing_ok=True)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/v1/replica/start")

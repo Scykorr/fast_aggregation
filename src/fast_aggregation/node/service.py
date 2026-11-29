@@ -195,6 +195,23 @@ class NodeService:
         present = path.is_file() and not should_copy(size, sha256, remote_size, remote_hash)
         return {"present": present, "path": str(path), "size": remote_size, "sha256": remote_hash}
 
+    def open_model_partial(self, name: str) -> Path:
+        path = self.model_file(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_suffix(path.suffix + ".partial")
+        return partial
+
+    def finish_model_upload(self, name: str, partial: Path, sha256: str) -> dict:
+        from fast_aggregation.cluster.replicas import file_sha256
+
+        digest = file_sha256(partial)
+        if sha256 and digest.lower() != sha256.lower():
+            partial.unlink(missing_ok=True)
+            raise RuntimeError_(f"Контрольная сумма {name} не сошлась")
+        path = self.model_file(name)
+        partial.replace(path)
+        return {"present": True, "path": str(path), "size": path.stat().st_size, "sha256": digest}
+
     def save_model_bytes(self, name: str, payload: bytes, sha256: str) -> dict:
         import hashlib
 
