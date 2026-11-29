@@ -108,6 +108,93 @@ def test_own_node_aux_uses_loopback_and_cert_failure_is_failed(tmp_path: Path):
     assert calls == []
 
 
+def test_aux_http_400_marks_failed_and_stops_retries(tmp_path: Path):
+    calls: list[tuple] = []
+
+    def starter(host, port, payload):
+        calls.append((host, port, payload["role"], payload.get("model_path")))
+        raise FastAggError(
+            "Узел https://127.0.0.1:47080/v1/aux/start ответил 400: Неизвестный бэкенд «auto»"
+        )
+
+    service = CoordinatorService(
+        registry=_registry(),
+        data_dir=tmp_path,
+        node=_local_node(tmp_path / "node"),
+        background=False,
+    )
+    service.aux_starter = starter
+    service.assign_role("embedding", "local-1", r"D:\programms\fast_aggregation\user-data\models\bge-m3-Q8_0.gguf")
+    service.reconcile_aux()
+    view = service.integration_view()["embedding"]
+    assert view["state"] == "failed"
+    assert "400" in (view["error"] or "")
+    assert "Неизвестный бэкенд" in (view["error"] or "")
+    assert len(calls) == 1
+    service.reconcile_aux()
+    service.reconcile_aux()
+    assert len(calls) == 1
+
+
+def test_start_aux_fetches_cpu_when_preferred_backend_is_auto(tmp_path: Path):
+    fetched: list[tuple] = []
+    folder = tmp_path / "cpu-runtime"
+    folder.mkdir()
+    (folder / "llama-server.exe").write_text("srv", encoding="utf-8")
+    (folder / "llama-server").write_text("srv", encoding="utf-8")
+
+    class _Proc:
+        def __init__(self, args, cwd, log_path):
+            self.args = args
+            self._running = True
+
+        def start(self):
+            self._running = True
+
+        def running(self):
+            return self._running
+
+        def stop(self, timeout=8):
+            self._running = False
+
+        def kill(self):
+            self._running = False
+
+        def tail(self, limit=80):
+            return []
+
+        def exit_code(self):
+            return None
+
+        def pid(self):
+            return 42
+
+    node = NodeService(
+        NodeSettings(
+            node_id="local-1",
+            name="laptop",
+            http_port=47080,
+            rpc_port=50052,
+            advertise_host="192.168.1.16",
+            data_dir=tmp_path / "node",
+            preferred_backend="auto",
+            release="b12359",
+        ),
+        prober=lambda: machine(gpus=[gpu(free=8000, total=8000)]),
+        runtime_fetcher=lambda release, backend: fetched.append((release, backend)) or folder,
+        process_factory=lambda argv, cwd, log_path: _Proc(argv, cwd, log_path),
+        port_ready=lambda port, host="127.0.0.1": True,
+    )
+    model = tmp_path / "bge-m3-Q8_0.gguf"
+    model.write_bytes(b"GGUF")
+    result = node.start_aux("embedding", str(model), 18081, ["--embedding", "--pooling", "mean"])
+    assert result["running"] is True
+    assert fetched == [("b12359", "cpu")]
+    started = node._aux["embedding"]["process"]
+    assert "-ngl" in started.args and "0" in started.args
+    assert "--embedding" in started.args
+
+
 def test_roles_survive_restart_and_wait_for_a_node(tmp_path: Path):
     model = tmp_path / "qwen3-4b-Q4_K_M.gguf"
     model.write_bytes(b"GGUF")

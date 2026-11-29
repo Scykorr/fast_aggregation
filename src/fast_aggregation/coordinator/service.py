@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import platform
+import re
 import sys
 import threading
 import time
@@ -1642,6 +1643,13 @@ class CoordinatorService:
             if status in {"down", "failed"}:
                 continue
             if online and status == "up":
+                if not self._local_aux_running(spec):
+                    spec["status"] = "assigned"
+                    spec["state"] = "assigned"
+                    spec["error"] = "llama-server роли остановился, поднимаю снова"
+                    spec["detail"] = spec["error"]
+                    self._try_launch_assigned(spec, node)
+                    continue
                 spec["tries"] = 0
                 spec["replacing"] = False
                 spec["state"] = "available"
@@ -1655,6 +1663,9 @@ class CoordinatorService:
                     spec["detail"] = "Ждём появления узла"
                 continue
             if online and status in {"assigned", "starting"}:
+                retry_after = float(spec.get("retry_after") or 0)
+                if retry_after and time.monotonic() < retry_after:
+                    continue
                 self._try_launch_assigned(spec, node)
                 continue
             self._failover_role(spec, nodes)
@@ -1673,21 +1684,53 @@ class CoordinatorService:
             spec["replacing"] = False
             spec["error"] = message
             spec["detail"] = message
-            if _certificate_error(message):
+            log.warning("Роль %s не запущена: %s", spec.get("role"), message)
+            # 4xx и ошибка сертификата — без ретраев, пока параметры не сменят.
+            if _certificate_error(message) or _client_http_error(message):
                 spec["status"] = "failed"
                 spec["state"] = "failed"
-                log.warning("Роль %s не запущена, сертификат не подошёл: %s", spec.get("role"), message)
+                spec.pop("retry_after", None)
+                self._save_persisted()
+                return
+            tries = int(spec.get("tries") or 0) + 1
+            spec["tries"] = tries
+            from fast_aggregation.recovery import backoff_seconds
+
+            if tries >= 3:
+                spec["status"] = "failed"
+                spec["state"] = "failed"
+                spec.pop("retry_after", None)
+                self._save_persisted()
                 return
             spec["status"] = "assigned"
             spec["state"] = "assigned"
+            spec["retry_after"] = time.monotonic() + backoff_seconds(tries)
+            self._save_persisted()
             return
         spec["status"] = "up"
         spec["state"] = "available"
         spec["error"] = None
         spec["replacing"] = False
         spec["tries"] = 0
+        spec.pop("retry_after", None)
         spec["detail"] = "llama-server роли запущен"
+        # Свой узел слушает aux на 127.0.0.1 — так же ходим в /v1/embeddings.
+        local = self.node.settings.node_id if self.node is not None else ""
+        if local and str(spec.get("node_id") or "") == local:
+            spec["host"] = "127.0.0.1"
         self._save_persisted()
+
+    def _local_aux_running(self, spec: dict) -> bool:
+        """Для своего узла проверяем, что ManagedProcess роли ещё жив."""
+
+        if self.node is None:
+            return True
+        if str(spec.get("node_id") or "") != self.node.settings.node_id:
+            return True
+        role = str(spec.get("role") or "")
+        item = (getattr(self.node, "_aux", {}) or {}).get(role)
+        process = item.get("process") if isinstance(item, dict) else None
+        return bool(process is not None and process.running())
 
     def _failover_role(self, spec: dict, nodes: dict) -> None:
         from fast_aggregation.api.bridge import candidates_for
@@ -1743,6 +1786,9 @@ class CoordinatorService:
         spec["replacing"] = False
         spec["tries"] = 0
         spec["detail"] = "роль перенесена"
+        local = self.node.settings.node_id if self.node is not None else ""
+        if local and picked.node_id == local:
+            spec["host"] = "127.0.0.1"
         self._save_persisted()
 
     def _control_endpoint(self, node_id: str, host: str, port: int) -> tuple[str, int]:
@@ -1766,6 +1812,7 @@ class CoordinatorService:
         }
         role = str(spec.get("role") or "")
         self._started_aux.append((host, http_port, role))
+        log.info("aux/start %s → %s:%s payload=%s", role, host, http_port, payload)
         starter = getattr(self, "aux_starter", None)
         if starter is not None:
             starter(host, http_port, payload)
@@ -1773,7 +1820,11 @@ class CoordinatorService:
         method = getattr(self.client, "start_aux", None)
         if method is None:
             raise FastAggError("Клиент узла не запускает вспомогательный llama-server")
-        method(host, http_port, payload)
+        try:
+            method(host, http_port, payload)
+        except FastAggError as exc:
+            log.warning("aux/start %s ответ ошибки: %s (payload=%s)", role, exc, payload)
+            raise
 
     def schedule_bench(self) -> None:
         def wait_and_run() -> None:
@@ -1919,10 +1970,11 @@ class CoordinatorService:
         if listing is None:
             from fast_aggregation.runtime.processes import process_executables
 
-            live = self._live_pids()
-
             def listing() -> list[tuple[int, str]]:
-                return [(pid, exe) for pid, exe in process_executables() if pid not in live]
+                # PID ролей читаем в момент listing, иначе гонка со стартом aux:
+                # снимок «до» пустой → только что поднятый llama-server попадает под reap.
+                protected = self._live_pids()
+                return [(pid, exe) for pid, exe in process_executables() if pid not in protected]
 
         killed = reap_orphaned_servers(root, listing=listing, kill=getattr(self, "_orphan_kill", None))
         legacy = legacy_extract_dirs(root)
@@ -2172,6 +2224,12 @@ def _node_free_mb(node) -> int:
 def _certificate_error(text: str) -> bool:
     lowered = text.lower()
     return "certificate_verify_failed" in lowered or "certificate verify failed" in lowered
+
+
+def _client_http_error(text: str) -> bool:
+    """Ответ узла 4xx — параметры запроса неверны, бесконечно повторять бессмысленно."""
+
+    return re.search(r"ответил 4\d\d\b", text) is not None
 
 
 def _public_state(spec: dict) -> str:

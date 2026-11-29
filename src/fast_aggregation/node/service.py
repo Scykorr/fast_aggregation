@@ -167,18 +167,24 @@ class NodeService:
             return self.describe()["rpc"]
 
     def start_aux(self, role: str, model_path: str, port: int, extra_args: list[str]) -> dict:
-        folder = self._fetch_runtime(self.settings.release or "b12359", self.settings.preferred_backend or "cpu")
+        # Embedding/rerank — CPU llama-server. preferred_backend=auto сюда передавать нельзя:
+        # resolve_asset не знает «auto» и отвечает 400 «Неизвестный бэкенд».
+        folder = self._fetch_runtime(self.settings.release or "b12359", "cpu", role="server")
         binary = executable(folder, self.resources.os_name, "server")
         host = self.settings.bind_host or "127.0.0.1"
         if host == "0.0.0.0":
             host = "127.0.0.1"
-        argv = [str(binary), "--host", host, "--port", str(port), "--model", model_path, *extra_args]
+        args = list(extra_args)
+        if "-ngl" not in args and "--n-gpu-layers" not in args:
+            args.extend(["-ngl", "0"])
+        argv = [str(binary), "--host", host, "--port", str(port), "--model", model_path, *args]
         log_path = self.settings.data_dir / "logs" / f"aux-{role}.log"
         process = self._process_factory(argv, binary.parent, log_path)
         process.start()
         if not self._probe_port(port, host):
+            tail = "\n".join(process.tail(40))
             process.stop()
-            raise RuntimeError_(f"llama-server роли {role} не открыл {host}:{port}")
+            raise RuntimeError_(f"llama-server роли {role} не открыл {host}:{port}. {tail}".rstrip())
         self._aux[role] = {"process": process, "port": port, "model": model_path, "running": True}
         return {"role": role, "port": port, "running": True, "model": model_path}
 
@@ -226,7 +232,10 @@ class NodeService:
         return {"present": True, "path": str(path), "size": len(payload), "sha256": digest}
 
     def start_replica(self, model_path: str, port: int) -> dict:
-        folder = self._fetch_runtime(self.settings.release or "b12359", self.settings.preferred_backend or "cpu")
+        backend = self.settings.preferred_backend or "cpu"
+        if backend.strip().lower() in {"", "auto"}:
+            backend = choose_backend(self.resources, "auto", self.resources.os_name)
+        folder = self._fetch_runtime(self.settings.release or "b12359", backend, role="server")
         binary = executable(folder, self.resources.os_name, "server")
         host = self.settings.bind_host or "0.0.0.0"
         argv = [str(binary), "--host", host if host != "127.0.0.1" else "127.0.0.1", "--port", str(port), "--model", model_path]
@@ -284,7 +293,14 @@ class NodeService:
         self.cuda_reason = choice.reason
         return choice.build
 
-    def _fetch_runtime(self, release: str, backend: str, cuda_build: str | None = None) -> Path:
+    def _fetch_runtime(
+        self,
+        release: str,
+        backend: str,
+        cuda_build: str | None = None,
+        *,
+        role: str = "rpc",
+    ) -> Path:
         if self._runtime_fetcher is not None:
             return self._runtime_fetcher(release, backend)
         cache = self.settings.data_dir / "runtimes"
@@ -295,7 +311,7 @@ class NodeService:
                 self.resources.arch,
                 backend,
                 cache,
-                role="rpc",
+                role=role,
                 cuda_build=cuda_build,
                 allow_download=self.settings.allow_download,
                 mirror=self.settings.runtime_mirror,

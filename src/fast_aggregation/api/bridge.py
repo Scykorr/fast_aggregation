@@ -118,13 +118,18 @@ def _proxy_role(service, role: str, payload: dict, kind: str):
     spec = (getattr(service, "_roles", {}) or {}).get(role)
     if not spec or spec.get("status") != "up":
         raise CompatError(503, f"Роль {role} не размещена или узел недоступен")
-    url = f"http://{spec['host']}:{spec['port']}/v1/{'embeddings' if kind == 'embeddings' else 'rerank'}"
+    host = str(spec.get("host") or "127.0.0.1")
+    port = int(spec.get("port") or 0)
+    node = getattr(service, "node", None)
+    if node is not None and str(spec.get("node_id") or "") == node.settings.node_id:
+        host = "127.0.0.1"
+    url = f"http://{host}:{port}/v1/{'embeddings' if kind == 'embeddings' else 'rerank'}"
     try:
         response = httpx.post(url, json=payload, timeout=30)
     except httpx.HTTPError as exc:
         raise CompatError(503, f"Узел роли {role} не ответил: {exc}") from exc
     if response.status_code >= 400:
-        raise CompatError(503, f"Узел роли {role} ответил {response.status_code}")
+        raise CompatError(503, f"Узел роли {role} ответил {response.status_code}: {response.text.strip()[:300]}")
     data = response.json()
     if kind == "embeddings":
         return [item["embedding"] for item in data.get("data") or []]
