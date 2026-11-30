@@ -1670,24 +1670,21 @@ class CoordinatorService:
         self.reconcile_aux()
 
     def assign_role(self, role: str, node_id: str | None = None, model_path: str = "") -> dict:
-        from fast_aggregation.api.bridge import candidates_for
-        from fast_aggregation.cluster.roles import SUGGESTED_ROLES, place_auxiliary, role_on_cpu
+        from fast_aggregation.cluster.roles import SUGGESTED_ROLES
 
         if role not in SUGGESTED_ROLES:
             raise FastAggError("Роль должна быть embedding или rerank")
         spec = dict(SUGGESTED_ROLES[role])
-        memory = "cpu" if role_on_cpu(spec) else "vram"
-        picked = None
+        tracked = None
         if node_id:
-            picked = next((item for item in candidates_for(self, device=memory) if item.node_id == node_id), None)
-            if picked is None:
+            tracked = self.registry.get(node_id)
+            if tracked is None:
                 raise FastAggError("Узел не в кластере")
         else:
-            picked = place_auxiliary(candidates_for(self, device=memory), int(spec["need_mb"]))
-            if picked is None:
-                raise FastAggError("Нет узла со свободной памятью вне основного разреза")
-        tracked = self.registry.get(picked.node_id)
-        spec["node_id"] = picked.node_id
+            tracked = self._best_aux_node(spec, model_path)
+            if tracked is None:
+                raise FastAggError("Нет узла со свободной памятью для роли")
+        spec["node_id"] = tracked.node_id
         spec["host"] = tracked.host if tracked else ""
         spec["status"] = "assigned"
         spec["state"] = "assigned"
@@ -1704,7 +1701,9 @@ class CoordinatorService:
             roles = {}
             self._roles = roles
         spec["model"] = Path(model_path).name if model_path else spec.get("gguf")
-        spec["node"] = picked.node_id
+        spec["node"] = tracked.node_id
+        if model_path and tracked is not None:
+            self._apply_aux_placement(spec, tracked)
         roles[role] = spec
         self._save_persisted()
         return spec
@@ -1750,16 +1749,104 @@ class CoordinatorService:
                 continue
             self._failover_role(spec, nodes)
 
+    def _best_aux_node(self, spec: dict, model_path: str):
+        best = None
+        best_rank: tuple | None = None
+        for node in self.registry.cluster_nodes():
+            if not node.online:
+                continue
+            placement, nvidia = self._placement_on(spec, node, model_path)
+            ram = int(node.resources.ram_available_mb or 0) if node.resources else 0
+            rank = (1 if placement.device == "gpu" else 0, nvidia if placement.device == "gpu" else 0, ram)
+            if best_rank is None or rank > best_rank:
+                best_rank = rank
+                best = node
+        return best
+
+    def _placement_on(self, spec: dict, node, model_path: str):
+        from fast_aggregation.cluster.aux_runtime import choose_aux_placement, context_of_file, measure_aux
+        from fast_aggregation.cluster.roles import role_is_starting, role_on_cpu
+
+        ctx = context_of_file(model_path)
+        weight, kv, scratch = measure_aux(model_path, ctx)
+        nvidia = 0
+        if node is not None and node.resources is not None:
+            for gpu in node.resources.gpus:
+                if gpu.vendor == "nvidia" and gpu.source == "nvidia-smi" and gpu.vram_free_mb:
+                    nvidia = max(nvidia, int(gpu.vram_free_mb))
+        other = 0
+        for other_spec in (getattr(self, "_roles", {}) or {}).values():
+            if other_spec is spec or other_spec.get("role") == spec.get("role"):
+                continue
+            if node is None or other_spec.get("node_id") != node.node_id:
+                continue
+            if role_on_cpu(other_spec) or not role_is_starting(other_spec):
+                continue
+            other += int(other_spec.get("need_mb") or 0)
+        placement = choose_aux_placement(
+            ctx=ctx,
+            weight_mb=weight,
+            kv_mb=kv,
+            scratch=scratch,
+            nvidia_free_mb=nvidia,
+            reserve_mb=512,
+            other_roles_mb=other,
+        )
+        return placement, nvidia
+
+    def _apply_aux_placement(self, spec: dict, node) -> None:
+        from fast_aggregation.cluster.aux_runtime import apply_placement
+
+        placement, _nvidia = self._placement_on(spec, node, str(spec.get("model_path") or ""))
+        apply_placement(spec, placement)
+
+    def _apply_cpu_fallback(self, spec: dict, message: str) -> None:
+        from fast_aggregation.cluster.aux_runtime import AuxPlacement, apply_placement
+
+        ctx = int(spec.get("n_ctx") or 2048)
+        apply_placement(
+            spec,
+            AuxPlacement("cpu", 0, ctx, int(spec.get("need_mb") or 1), f"откат на CPU: {message}"),
+        )
+        spec["error"] = f"GPU не поднялся: {message}"
+
     def _try_launch_assigned(self, spec: dict, node) -> None:
         if not spec.get("model_path"):
             spec["detail"] = "Узел выбран. Укажите model_path к GGUF на этом узле."
             return
+        self._apply_aux_placement(spec, node)
         spec["replacing"] = True
         spec["status"] = "starting"
         spec["state"] = "starting"
+        gpu = spec.get("device") == "gpu"
         try:
             self._launch_aux(node.host, node.http_port, spec)
         except FastAggError as exc:
+            if gpu and _gpu_runtime_failure(str(exc)):
+                self._note_recovery(
+                    "роль на GPU",
+                    str(spec.get("role") or ""),
+                    "failed",
+                    str(exc),
+                    hint="GPU не поднялся, роль переводится на CPU. LLM не останавливается.",
+                )
+                self._apply_cpu_fallback(spec, str(exc))
+                try:
+                    self._launch_aux(node.host, node.http_port, spec)
+                except FastAggError as again:
+                    exc = again
+                else:
+                    spec["status"] = "up"
+                    spec["state"] = "available"
+                    spec["replacing"] = False
+                    spec["tries"] = 0
+                    spec.pop("retry_after", None)
+                    spec["detail"] = spec.get("placement_reason") or "роль на CPU после отката с GPU"
+                    local = self.node.settings.node_id if self.node is not None else ""
+                    if local and str(spec.get("node_id") or "") == local:
+                        spec["host"] = "127.0.0.1"
+                    self._save_persisted()
+                    return
             message = str(exc)
             spec["replacing"] = False
             spec["error"] = message
@@ -2287,6 +2374,12 @@ def _persisted_role(spec: dict | None) -> dict | None:
         "embedding_model_id",
         "node",
         "model",
+        "device",
+        "placement",
+        "placement_reason",
+        "n_ctx",
+        "n_batch",
+        "n_ubatch",
     )
     return {key: spec.get(key) for key in keys}
 
@@ -2305,6 +2398,11 @@ def _node_free_mb(node) -> int:
 def _certificate_error(text: str) -> bool:
     lowered = text.lower()
     return "certificate_verify_failed" in lowered or "certificate verify failed" in lowered
+
+
+def _gpu_runtime_failure(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in ("out of memory", "oom", "cuda", "не открыл", "health"))
 
 
 def _client_http_error(text: str) -> bool:
@@ -2362,6 +2460,12 @@ def _role_public(spec: dict | None) -> dict:
         "quant": spec.get("quant"),
         "dim": spec.get("dim"),
         "detail": spec.get("detail") or "",
+        "n_ctx": spec.get("n_ctx"),
+        "n_batch": spec.get("n_batch"),
+        "n_ubatch": spec.get("n_ubatch"),
+        "device": spec.get("device"),
+        "placement": spec.get("placement"),
+        "placement_reason": spec.get("placement_reason"),
     }
 
 

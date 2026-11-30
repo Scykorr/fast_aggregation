@@ -167,16 +167,18 @@ class NodeService:
             return self.describe()["rpc"]
 
     def start_aux(self, role: str, model_path: str, port: int, extra_args: list[str]) -> dict:
-        # Embedding/rerank — CPU llama-server. preferred_backend=auto сюда передавать нельзя:
-        # resolve_asset не знает «auto» и отвечает 400 «Неизвестный бэкенд».
-        folder = self._fetch_runtime(self.settings.release or "b12359", "cpu", role="server")
+        # -ngl 0 — CPU-сборка. -ngl > 0 — CUDA. «auto» в resolve_asset нет.
+        args = list(extra_args)
+        ngl = _ngl_value(args)
+        if ngl is None:
+            args.extend(["-ngl", "0"])
+            ngl = 0
+        backend = "cpu" if ngl == 0 else "cuda"
+        folder = self._fetch_runtime(self.settings.release or "b12359", backend, role="server")
         binary = executable(folder, self.resources.os_name, "server")
         host = self.settings.bind_host or "127.0.0.1"
         if host == "0.0.0.0":
             host = "127.0.0.1"
-        args = list(extra_args)
-        if "-ngl" not in args and "--n-gpu-layers" not in args:
-            args.extend(["-ngl", "0"])
         argv = [str(binary), "--host", host, "--port", str(port), "--model", model_path, *args]
         log_path = self.settings.data_dir / "logs" / f"aux-{role}.log"
         process = self._process_factory(argv, binary.parent, log_path)
@@ -338,6 +340,21 @@ class NodeService:
 
 def _default_process(argv: list[str], cwd: Path | None, log_path: Path) -> ManagedProcess:
     return ManagedProcess(argv, cwd=cwd, log_path=log_path)
+
+
+def _ngl_value(args: list[str]) -> int | None:
+    for index, token in enumerate(args):
+        if token in {"-ngl", "--n-gpu-layers"} and index + 1 < len(args):
+            try:
+                return int(args[index + 1])
+            except ValueError:
+                return 0
+        if token.startswith("-ngl=") or token.startswith("--n-gpu-layers="):
+            try:
+                return int(token.split("=", 1)[1])
+            except ValueError:
+                return 0
+    return None
 
 
 def _halt(process, *, force: bool) -> None:

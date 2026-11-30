@@ -170,6 +170,8 @@ def _interesting(key: str) -> str | None:
         return "key_length"
     if key.endswith(".attention.value_length"):
         return "value_length"
+    if key.endswith(".context_length"):
+        return "context_length"
     return None
 
 
