@@ -104,6 +104,24 @@ def test_update_prefers_a_local_installer_and_stays_silent(tmp_path: Path):
     assert offline["source"] == "none"
 
 
+def test_github_release_picks_the_small_installer(monkeypatch):
+    from fast_aggregation.cluster.program_update import github_small_installer_url
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {
+                "assets": [
+                    {"name": "fastagg-setup-cuda-0.7.0-b26.exe", "browser_download_url": "https://example.invalid/cuda"},
+                    {"name": "fastagg-setup-0.7.0-b26.exe", "browser_download_url": "https://example.invalid/small"},
+                ]
+            }
+
+    monkeypatch.setattr(httpx, "get", lambda *args, **kwargs: Response())
+    assert github_small_installer_url() == "https://example.invalid/small"
+
+
 def test_fastest_interface_that_sees_the_nodes_wins():
     slow = Adapter("Ethernet", "192.168.1.10", speed=100)
     direct = Adapter("Link", "10.32.237.25", speed=2500)

@@ -444,10 +444,13 @@ class CoordinatorService:
             online=False,
         )
         if source["source"] == "none" and not url:
+            from fast_aggregation.cluster.program_update import github_small_installer_url
             from fast_aggregation.recovery import internet_open
 
             if internet_open(timeout=1.5):
-                source = {"source": "github", "url": "", "path": "", "detail": "Проверка выпуска GitHub"}
+                found = github_small_installer_url()
+                if found:
+                    source = {"source": "github", "url": found, "path": ""}
         if source["source"] == "none":
             raise FastAggError(source.get("detail") or "Установщик не найден")
         job = {"status": "running", "detail": source["source"], "source": source}
