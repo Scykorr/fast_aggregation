@@ -714,14 +714,14 @@ class CoordinatorService:
                 process = self._process_factory(argv, binary.parent, log_path)
                 self.engine = process
                 process.start()
-                self._set_deploy("load", "Загрузка модели", 0)
+                self._set_deploy("load", "Передача весов на узлы", 0)
                 if not self._wait_until_healthy():
                     tail = "\n".join(process.tail(40))
                     code = process.exit_code()
+                    reason = getattr(self, "_load_reason", "") or "нет ответа /health"
+                    code_text = f" Код выхода: {code}." if code not in (None, 0) else ""
                     raise RuntimeError_(
-                        "llama-server не ответил на /health. "
-                        + (f"Код выхода: {code}. " if code not in (None, 0) else "")
-                        + tail
+                        f"llama-server не ответил на /health. Причина: {reason}.{code_text} {tail}".rstrip()
                     )
                 self.phase = "running"
                 self._set_deploy("ready", "Готово", 100)
@@ -999,6 +999,7 @@ class CoordinatorService:
         from fast_aggregation.cluster.roles import cpu_aux_filename
 
         breakdown = self._memory_breakdown(reserve_mb, ram=cpu_aux_filename(file.name))
+        transfer = ""
         try:
             if cpu_aux_filename(file.name):
                 plan = self._ram_plan()
@@ -1009,6 +1010,11 @@ class CoordinatorService:
                     need_mb=need.total_mb if need else None,
                 )
             note = assert_fits(plan, need, breakdown=breakdown)
+            if need is not None and plan.devices:
+                transfer = self._transfer_note(plan, need.weight_mb)
+                if transfer:
+                    note = ((note + " ") if note else "") + transfer
+                    plan.warnings.append(transfer)
             fits = True
             error = None
             placement = plan.to_dict()
@@ -1025,6 +1031,7 @@ class CoordinatorService:
             "weight_mib": round(need.weight_mb, 1) if need else None,
             "kv_mib": round(need.kv_mb, 1) if need else None,
             "note": note,
+            "transfer": transfer if need is not None else "",
             "fits": fits,
             "error": error,
             "plan": placement,
@@ -1380,37 +1387,207 @@ class CoordinatorService:
             cuda_build=cuda_build,
         )
 
+    def _transfer_note(self, plan: PlacementPlan, weight_mb: float) -> str:
+        from fast_aggregation.cluster.loadwait import slow_link_text
+
+        local = self.node.settings.node_id if self.node is not None else None
+        speeds = {node.node_id: node.bandwidth_mbps for node in self.registry.cluster_nodes()}
+        return slow_link_text(plan, weight_mb, local, speeds)
+
+    def _transfer_budget(self) -> tuple[float, float | None]:
+        launch = self._launch or {}
+        path = str(launch.get("model_path") or "")
+        weight = 0.0
+        if path:
+            try:
+                weight = Path(path).stat().st_size
+            except OSError:
+                weight = 0.0
+        plan = self.plan
+        local = self.node.settings.node_id if self.node is not None else None
+        remote_share = 1.0
+        slowest: float | None = None
+        if plan is not None and plan.devices:
+            remote_share = sum(device.share for device in plan.devices if device.node_id != local)
+            speeds = []
+            for device in plan.devices:
+                if device.node_id == local:
+                    continue
+                tracked = self.registry.get(device.node_id)
+                if tracked is not None and tracked.bandwidth_mbps:
+                    speeds.append(float(tracked.bandwidth_mbps))
+            if speeds:
+                slowest = min(speeds)
+        return weight * max(0.0, remote_share), slowest
+
+    def _load_sample(self) -> dict:
+        engine = self.engine
+        lines = engine.tail(400) if engine is not None else []
+        io_bytes = 0
+        net_sent = 0
+        pid = engine.pid() if engine is not None else None
+        if pid:
+            try:
+                import psutil
+
+                counters = psutil.Process(pid).io_counters()
+                io_bytes = int(getattr(counters, "write_bytes", 0) or 0) + int(getattr(counters, "read_bytes", 0) or 0)
+            except (ImportError, OSError, AttributeError):
+                io_bytes = 0
+        try:
+            import psutil
+
+            net = psutil.net_io_counters()
+            net_sent = int(getattr(net, "bytes_sent", 0) or 0)
+        except (ImportError, OSError, AttributeError):
+            net_sent = 0
+        return {
+            "log_lines": len(lines),
+            "io_bytes": io_bytes,
+            "net_sent": net_sent,
+            "vram_free_mb": self._remote_vram_free(),
+        }
+
+    def _remote_vram_free(self) -> int | None:
+        plan = self.plan
+        if plan is None:
+            return None
+        local = self.node.settings.node_id if self.node is not None else None
+        total = 0
+        seen = False
+        for device in plan.devices:
+            if device.node_id == local or device.node_id in {item.node_id for item in plan.devices[: plan.devices.index(device)]}:
+                continue
+            tracked = self.registry.get(device.node_id)
+            if tracked is None or not tracked.host:
+                continue
+            scheme = "http"
+            remembered = getattr(self.client, "_schemes", None)
+            if isinstance(remembered, dict):
+                scheme = remembered.get((tracked.host, tracked.http_port), "http")
+            try:
+                response = httpx.get(
+                    f"{scheme}://{tracked.host}:{tracked.http_port}/health",
+                    timeout=1.5,
+                    verify=False,
+                    trust_env=False,
+                )
+                body = response.json()
+            except (httpx.HTTPError, OSError, ValueError):
+                continue
+            resources = body.get("resources") if isinstance(body, dict) else None
+            if not isinstance(resources, dict):
+                continue
+            for gpu in resources.get("gpus") or []:
+                if isinstance(gpu, dict) and gpu.get("vram_free_mb") is not None:
+                    total += int(gpu["vram_free_mb"])
+                    seen = True
+        return total if seen else None
+
+    def _report_load(self, tick: dict) -> None:
+        weight, mbps = self._transfer_budget()
+        current = tick.get("sample") or {}
+        previous = tick.get("previous") or {}
+        sent = 0
+        for key in ("io_bytes", "net_sent"):
+            delta = int(current.get(key) or 0) - int(previous.get(key) or 0)
+            if delta > sent:
+                sent = delta
+        # Накопленная отправка хранится между тиками.
+        sent_total = int(getattr(self, "_load_sent", 0))
+        if sent > 0:
+            sent_total += sent
+        self._load_sent = sent_total
+        elapsed = max(float(tick.get("elapsed") or 0), 0.001)
+        speed = sent_total / elapsed
+        speed_mib = speed / (1024 * 1024)
+        target = weight if weight > 0 else 0
+        percent = None
+        if target > 0 and sent_total > 0:
+            percent = min(99, int(sent_total / target * 100))
+        remaining = max(0.0, target - sent_total)
+        eta = ""
+        if speed > 0 and remaining > 0:
+            from fast_aggregation.cluster.loadwait import format_duration
+
+            eta = ", ещё около " + format_duration(remaining / speed)
+        speed_text = f"{speed_mib:.1f} МиБ/с" if sent_total else "скорость ещё не видна"
+        detail = f"отправлено {sent_total / (1024 * 1024):.0f} МиБ"
+        if target:
+            detail += f" из {target / (1024 * 1024):.0f}"
+        detail += f", {speed_text}{eta}"
+        if mbps:
+            detail += f", канал {mbps:.0f} Мбит/с"
+        nodes = []
+        plan = self.plan
+        if plan is not None:
+            local = self.node.settings.node_id if self.node is not None else None
+            seen: set[str] = set()
+            for device in plan.devices:
+                if device.node_id in seen:
+                    continue
+                seen.add(device.node_id)
+                share = sum(item.share for item in plan.devices if item.node_id == device.node_id)
+                piece = sent_total * share
+                goal = weight * share
+                if device.node_id == local:
+                    status = "локально"
+                else:
+                    status = f"{piece / (1024 * 1024):.0f}"
+                    if goal:
+                        status += f"/{goal / (1024 * 1024):.0f} МиБ"
+                    else:
+                        status += " МиБ"
+                nodes.append({"node_id": device.node_id, "name": device.node_name, "status": status})
+        self._set_deploy("load", "Передача весов на узлы", percent, detail=detail, nodes=nodes)
+
     def _wait_until_healthy(self) -> bool:
         if self._health_check is not None:
-            return self._health_check()
-        deadline = time.monotonic() + 180
-        started = time.monotonic()
+            self._load_reason = "проверка готовности не прошла"
+            return bool(self._health_check())
+        from fast_aggregation.cluster.loadwait import LoadPolicy, watch_load
+
+        self._load_sent = 0
+        weight, mbps = self._transfer_budget()
         url = f"http://127.0.0.1:{self.engine_port}/health"
-        self._set_deploy("ready", "Проверка готовности", 0)
-        while time.monotonic() < deadline:
-            if self.engine is not None and not self.engine.running() and self.engine.exit_code() not in (None, 0):
-                return False
+
+        def healthy() -> bool:
             try:
-                response = httpx.get(url, timeout=2)
-                if response.status_code == 200:
-                    return True
+                response = httpx.get(url, timeout=2, trust_env=False)
             except httpx.HTTPError:
-                pass
-            percent = None
-            if self.engine is not None:
-                for line in reversed(self.engine.tail(30)):
-                    digits = "".join(ch for ch in line if ch.isdigit())
-                    if "%" in line and digits:
-                        try:
-                            percent = max(0, min(100, int(digits[:3])))
-                        except ValueError:
-                            percent = None
-                        break
-            if percent is None:
-                percent = min(95, int((time.monotonic() - started) / 90 * 100))
-            self._set_deploy("load", "Загрузка модели", percent)
-            time.sleep(0.4)
-        return False
+                return False
+            return response.status_code == 200
+
+        def alive() -> bool:
+            engine = self.engine
+            return engine is not None and engine.running()
+
+        def code() -> int | None:
+            engine = self.engine
+            return None if engine is None else engine.exit_code()
+
+        import os
+
+        stall = os.environ.get("FASTAGG_LOAD_STALL_SEC", "").strip()
+        minimum = os.environ.get("FASTAGG_LOAD_MIN_SEC", "").strip()
+        policy = LoadPolicy(
+            stall_sec=float(stall) if stall else float(getattr(self, "load_stall_sec", 300) or 300),
+            min_cap_sec=float(minimum) if minimum else float(getattr(self, "load_min_cap_sec", 600) or 600),
+        )
+        outcome = watch_load(
+            alive=alive,
+            exit_code=code,
+            healthy=healthy,
+            sample=self._load_sample,
+            clock=time.monotonic,
+            sleep=time.sleep,
+            policy=policy,
+            weight_bytes=weight,
+            mbps=mbps,
+            on_tick=self._report_load,
+        )
+        self._load_reason = outcome.reason
+        return outcome.status == "ready"
 
     def _stop_processes(self, *, force: bool = False) -> None:
         if self.engine is not None:
