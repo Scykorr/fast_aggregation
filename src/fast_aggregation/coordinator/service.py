@@ -273,7 +273,211 @@ class CoordinatorService:
             "backend": str(getattr(self, "_rag_backend", "") or saved.get("rag_backend") or ""),
             "health": str(getattr(self, "_rag_health", "") or ""),
             "log": list(getattr(self, "_rag_log", []) or saved.get("rag_log") or []),
+            "detected": self._rag_detected(),
+            "docker_url": f"http://host.docker.internal:{int(getattr(self, 'api_port', 11435) or 11435)}",
+            "listen_url": "http://127.0.0.1:28080",
         }
+
+    def _rag_detected(self) -> bool:
+        from fast_aggregation.instance import read_state
+
+        saved = read_state(self.data_dir)
+        saved_path = Path(str(saved.get("rag_path") or r"D:\RAG 5060"))
+        if (saved_path / "docker-compose.yml").is_file() or (saved_path / "docker-compose.fastagg.yml").is_file():
+            return True
+        import httpx
+
+        try:
+            response = httpx.get("http://127.0.0.1:28080/", timeout=0.6, trust_env=False)
+        except (httpx.HTTPError, OSError):
+            return False
+        return response.status_code < 500
+
+    def prepare_rag(self) -> dict:
+        """Один щелчок: чат, если его нет, плюс эмбеддинг и реранкер."""
+
+        notes = [f"Для Docker: {self.rag_state()['docker_url']}"]
+        if self.phase != "running":
+            chat = self._first_chat_model()
+            if chat is not None:
+                try:
+                    self.start_cluster(
+                        model_path=str(chat),
+                        hf_repo=None,
+                        ctx_size=4096,
+                        parallel=1,
+                        allow_cpu=False,
+                        reserve_mb=512,
+                    )
+                    notes.append(f"Запущен {chat.name}")
+                except FastAggError as exc:
+                    notes.append(str(exc))
+            else:
+                notes.append("Чат-модели в папках нет")
+        for role in ("embedding", "rerank"):
+            try:
+                spec = self.prepare_role(role)
+                notes.append(f"{role}: {spec.get('detail') or spec.get('status')}")
+            except FastAggError as exc:
+                notes.append(f"{role}: {exc}")
+        self._rag_note(" ".join(notes))
+        state = self.rag_state()
+        state["notes"] = notes
+        return state
+
+    def prepare_role(self, role: str) -> dict:
+        from fast_aggregation.cluster.modelfolders import find_gguf
+        from fast_aggregation.cluster.roles import SUGGESTED_ROLES
+
+        if role not in SUGGESTED_ROLES:
+            raise FastAggError("Роль должна быть embedding или rerank")
+        spec = SUGGESTED_ROLES[role]
+        found = find_gguf(self.model_folders(), str(spec["gguf"]))
+        if found is None:
+            job = self.start_role_download(role)
+            return {"role": role, "status": "downloading", "detail": job.get("detail") or "Скачивание", "job": job}
+        return self.assign_role(role, None, str(found))
+
+    def start_role_download(self, role: str) -> dict:
+        from fast_aggregation.cluster.roles import SUGGESTED_ROLES
+
+        spec = SUGGESTED_ROLES[role]
+        dest_dir = self.models_dir or (self.data_dir / "models")
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / str(spec["gguf"])
+        job = {"role": role, "file": dest.name, "done": 0, "total": 0, "status": "running", "detail": "Скачивание"}
+        self._role_job = job
+
+        def work() -> None:
+            from fast_aggregation.cluster.fetchfile import download_resume
+
+            try:
+                def progress(done: int, total: int) -> None:
+                    job["done"] = done
+                    job["total"] = total
+                    job["detail"] = f"{done // (1024 * 1024)} МиБ"
+
+                download_resume(str(spec["url"]), dest, on_progress=progress)
+                assigned = self.assign_role(role, None, str(dest))
+                job["status"] = "done"
+                job["detail"] = assigned.get("node_label") or "назначено"
+            except Exception as exc:
+                job["status"] = "error"
+                job["detail"] = str(exc)
+
+        threading.Thread(target=work, name="fa-role-download", daemon=True).start()
+        return job
+
+    def _first_chat_model(self) -> Path | None:
+        from fast_aggregation.cluster.roles import SUGGESTED_ROLES
+
+        skip = {str(item["gguf"]).lower() for item in SUGGESTED_ROLES.values()}
+        files: list[Path] = []
+        for folder in self.model_folders():
+            if not folder.is_dir():
+                continue
+            files.extend(path for path in folder.rglob("*.gguf") if path.is_file() and path.name.lower() not in skip)
+        if not files:
+            return None
+        files.sort(key=lambda path: path.stat().st_size)
+        return files[0]
+
+    def set_adapter(self, ip: str) -> dict:
+        from fast_aggregation.bindpick import lan_adapters, pick_lan_adapter
+        from fast_aggregation.instance import read_state, write_state
+
+        chosen = pick_lan_adapter(lan_adapters(), ip)
+        if chosen is None:
+            raise FastAggError("Такой сетевой интерфейс не найден")
+        self.public_host = chosen.ip
+        self.adapter_name = chosen.name
+        self.adapter_manual = True
+        if self.node is not None:
+            self.node.settings.advertise_host = chosen.ip
+            self.node.settings.bind_host = chosen.ip
+        state = read_state(self.data_dir)
+        state["adapter_ip"] = chosen.ip
+        state["adapter_name"] = chosen.name
+        write_state(self.data_dir, state)
+        return {"adapter": chosen.name, "ip": chosen.ip, "manual": True}
+
+    def reconcile_adapter(self) -> None:
+        if getattr(self, "adapter_manual", False) or self.phase == "running":
+            return
+        from fast_aggregation.bindpick import choose_fastest_for_nodes, lan_adapters
+
+        ips = [node.host for node in self.registry.cluster_nodes() if node.host and not node.host.startswith("127.")]
+        if not ips:
+            return
+        chosen = choose_fastest_for_nodes(lan_adapters(), ips)
+        if chosen is None or chosen.ip == getattr(self, "public_host", ""):
+            return
+        self.public_host = chosen.ip
+        self.adapter_name = chosen.name
+        if self.node is not None:
+            self.node.settings.advertise_host = chosen.ip
+            self.node.settings.bind_host = chosen.ip
+
+    def program_update_status(self) -> dict:
+        from fast_aggregation.cluster.program_update import choose_update_source, local_installer
+
+        folder = self.data_dir / "updates"
+        local = local_installer(folder)
+        lan = ""
+        if getattr(self, "public_host", "") and local is not None:
+            lan = f"http://{self.public_host}:{getattr(self, 'public_port', 47080)}/updates/setup.exe"
+        plan = choose_update_source(local=local, lan_url="", github_url="", online=False)
+        plan["job"] = getattr(self, "_update_job", None)
+        plan["lan_url"] = lan
+        return plan
+
+    def begin_program_update(self, url: str = "") -> dict:
+        from fast_aggregation.cluster.program_update import choose_update_source, local_installer, silent_install_argv
+
+        folder = self.data_dir / "updates"
+        folder.mkdir(parents=True, exist_ok=True)
+        local = local_installer(folder)
+        source = choose_update_source(
+            local=None if url else local,
+            lan_url=url,
+            github_url="",
+            online=False,
+        )
+        if source["source"] == "none" and not url:
+            from fast_aggregation.recovery import internet_open
+
+            if internet_open(timeout=1.5):
+                source = {"source": "github", "url": "", "path": "", "detail": "Проверка выпуска GitHub"}
+        if source["source"] == "none":
+            raise FastAggError(source.get("detail") or "Установщик не найден")
+        job = {"status": "running", "detail": source["source"], "source": source}
+        self._update_job = job
+
+        def work() -> None:
+            try:
+                installer = Path(source["path"]) if source.get("path") else folder / "fastagg-setup.exe"
+                if source.get("url"):
+                    from fast_aggregation.cluster.fetchfile import download_resume
+
+                    download_resume(source["url"], installer)
+                if not installer.is_file():
+                    raise FastAggError("Файл установщика не появился")
+                import subprocess
+
+                subprocess.Popen(silent_install_argv(installer))
+                job["status"] = "done"
+                job["detail"] = "Установщик запущен. Программа перезапустится после установки."
+            except Exception as exc:
+                job["status"] = "error"
+                job["detail"] = str(exc)
+
+        threading.Thread(target=work, name="fa-setup-update", daemon=True).start()
+        return job
+
+    def installer_file(self) -> Path | None:
+        from fast_aggregation.cluster.program_update import local_installer
+
+        return local_installer(self.data_dir / "updates")
 
     def save_rag_settings(self, path: str, distro: str, autostart: bool) -> dict:
         from fast_aggregation.instance import read_state, write_state
@@ -839,6 +1043,9 @@ class CoordinatorService:
             "fastagg_version": full_version(),
             "ports": self.integration_view()["ports"],
             "adapter": getattr(self, "adapter_name", ""),
+            "adapter_ip": getattr(self, "public_host", ""),
+            "role_job": getattr(self, "_role_job", None),
+            "program_update": self.program_update_status(),
             "route_warnings": self._route_warnings(),
             "recovery": self.recovery_view(),
             "commit": self.source_commit(),
@@ -894,11 +1101,14 @@ class CoordinatorService:
         }
 
     def model_folders(self) -> list[Path]:
+        from fast_aggregation.cluster.modelfolders import candidate_dirs
+
         folders = list(getattr(self, "model_dirs", None) or [])
-        if not folders and self.models_dir is not None:
-            folders = [self.models_dir]
+        if self.models_dir is not None:
+            folders.append(self.models_dir)
+        extras = [Path(item) for item in getattr(self, "extra_model_dirs", []) or []]
         unique: list[Path] = []
-        for folder in folders:
+        for folder in candidate_dirs(self.data_dir, folders, extras):
             if folder not in unique:
                 unique.append(folder)
         return unique
@@ -1849,16 +2059,22 @@ class CoordinatorService:
         self.reconcile_aux()
 
     def assign_role(self, role: str, node_id: str | None = None, model_path: str = "") -> dict:
+        from fast_aggregation.cluster.identity import resolve_node
+        from fast_aggregation.cluster.modelfolders import find_gguf
         from fast_aggregation.cluster.roles import SUGGESTED_ROLES
 
         if role not in SUGGESTED_ROLES:
             raise FastAggError("Роль должна быть embedding или rerank")
         spec = dict(SUGGESTED_ROLES[role])
+        if not model_path or not Path(model_path).is_file():
+            found = find_gguf(self.model_folders(), model_path or str(spec.get("gguf") or ""))
+            if found is not None:
+                model_path = str(found)
         tracked = None
         if node_id:
-            tracked = self.registry.get(node_id)
+            tracked = self.registry.get(node_id) or resolve_node(self.registry.cluster_nodes(), node_id)
             if tracked is None:
-                raise FastAggError("Узел не в кластере")
+                raise FastAggError("Узел не найден по имени или адресу")
         else:
             tracked = self._best_aux_node(spec, model_path)
             if tracked is None:
@@ -1881,6 +2097,7 @@ class CoordinatorService:
             self._roles = roles
         spec["model"] = Path(model_path).name if model_path else spec.get("gguf")
         spec["node"] = tracked.node_id
+        spec["node_label"] = f"{tracked.name} · {tracked.host}" if tracked.host else tracked.name
         if model_path and tracked is not None:
             self._apply_aux_placement(spec, tracked)
         roles[role] = spec
@@ -1944,7 +2161,7 @@ class CoordinatorService:
 
     def _placement_on(self, spec: dict, node, model_path: str):
         from fast_aggregation.cluster.aux_runtime import choose_aux_placement, context_of_file, measure_aux
-        from fast_aggregation.cluster.roles import role_is_starting, role_on_cpu
+        from fast_aggregation.cluster.roles import other_role_vram_mb
 
         ctx = context_of_file(model_path)
         weight, kv, scratch = measure_aux(model_path, ctx)
@@ -1953,15 +2170,11 @@ class CoordinatorService:
             for gpu in node.resources.gpus:
                 if gpu.vendor == "nvidia" and gpu.source == "nvidia-smi" and gpu.vram_free_mb:
                     nvidia = max(nvidia, int(gpu.vram_free_mb))
-        other = 0
-        for other_spec in (getattr(self, "_roles", {}) or {}).values():
-            if other_spec is spec or other_spec.get("role") == spec.get("role"):
-                continue
-            if node is None or other_spec.get("node_id") != node.node_id:
-                continue
-            if role_on_cpu(other_spec) or not role_is_starting(other_spec):
-                continue
-            other += int(other_spec.get("need_mb") or 0)
+        other = other_role_vram_mb(
+            getattr(self, "_roles", {}) or {},
+            node.node_id if node is not None else "",
+            str(spec.get("role") or ""),
+        )
         placement = choose_aux_placement(
             ctx=ctx,
             weight_mb=weight,
@@ -2473,6 +2686,7 @@ class CoordinatorService:
                 except FastAggError as exc:
                     self._note_recovery("повтор плана", node.name, "failed", str(exc), hint=str(exc))
             self._poll_ticks += 1
+            self.reconcile_adapter()
             measurer = getattr(self.client, "measure", None)
             if measurer and self._poll_ticks % 5 == 0:
                 try:

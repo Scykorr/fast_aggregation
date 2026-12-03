@@ -58,12 +58,14 @@ class TrackedNode:
         )
 
     def to_public(self, now: float, ttl: float) -> dict:
+        from fast_aggregation.cluster.identity import node_label
         from fast_aggregation.version import version_status
 
         status = version_status(self.version)
         return {
             "node_id": self.node_id,
             "name": self.name,
+            "label": node_label(self.name, self.host, self.node_id),
             "host": self.host,
             "http_port": self.http_port,
             "rpc_port": self.rpc_port,

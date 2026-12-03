@@ -3,13 +3,13 @@
 
 #define MyAppName "fastagg"
 #ifndef MyAppVersion
-#define MyAppVersion "0.6.0"
+#define MyAppVersion "0.7.0"
 #endif
 #ifndef MyAppVersionFull
-#define MyAppVersionFull "0.6.0"
+#define MyAppVersionFull "0.7.0"
 #endif
 #ifndef MyAppVersionQuad
-#define MyAppVersionQuad "0.6.0.0"
+#define MyAppVersionQuad "0.7.0.0"
 #endif
 #define MyAppExe "fastagg.exe"
 
@@ -23,7 +23,7 @@ DefaultDirName={autopf}\fastagg
 DefaultGroupName=fastagg
 OutputDir=..\dist\installer
 #ifndef SetupBaseName
-#define SetupBaseName "fastagg-setup-0.6.0"
+#define SetupBaseName "fastagg-setup-0.7.0"
 #endif
 OutputBaseFilename={#SetupBaseName}
 Compression=lzma2
@@ -40,9 +40,9 @@ WizardStyle=modern
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Tasks]
-Name: "rolecoord"; Description: "Автозапуск в роли координатора"; GroupDescription: "Роль этого компьютера:"; Flags: exclusive
-Name: "rolenode"; Description: "Автозапуск в роли узла"; GroupDescription: "Роль этого компьютера:"; Flags: exclusive unchecked
-Name: "ragstack"; Description: "После входа поднять координатор и стек RAG"; GroupDescription: "Роль этого компьютера:"; Flags: unchecked exclusive
+Name: "rolecoord"; Description: "Координатор"; GroupDescription: "Роль этого компьютера:"; Flags: exclusive
+Name: "rolenode"; Description: "Узел"; GroupDescription: "Роль этого компьютера:"; Flags: exclusive unchecked
+Name: "ragstack"; Description: "Запускать RAG"; GroupDescription: "Дополнительно:"; Flags: unchecked
 Name: "desktopicon"; Description: "Ярлык на рабочем столе"; GroupDescription: "Дополнительно:"; Flags: checkedonce
 
 [Files]

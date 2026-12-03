@@ -65,6 +65,7 @@ class Adapter:
     ip: str
     vpn: bool = False
     virtual: bool = False
+    speed: int = 0
 
 
 @dataclass(frozen=True)
@@ -240,10 +241,37 @@ def pick_lan_adapter(adapters: list[Adapter], explicit: str = "") -> Adapter | N
     return usable[0]
 
 
+def same_subnet(left: str, right: str) -> bool:
+    return left.count(".") == 3 and right.count(".") == 3 and left.rsplit(".", 1)[0] == right.rsplit(".", 1)[0]
+
+
+def choose_fastest_for_nodes(adapters: list[Adapter], node_ips: list[str], explicit: str = "") -> Adapter | None:
+    """Интерфейс, который видит узлы. При равенстве берётся более быстрый."""
+
+    if explicit.strip():
+        return pick_lan_adapter(adapters, explicit)
+    from fast_aggregation.netinfo import is_apipa
+
+    usable = [
+        item
+        for item in adapters
+        if is_private_ipv4(item.ip) and not item.vpn and not item.virtual and not is_apipa(item.ip)
+    ]
+    if not usable:
+        return None
+
+    def score(item: Adapter) -> tuple:
+        reach = sum(1 for ip in node_ips if ip and same_subnet(item.ip, ip))
+        return (reach, item.speed, 0 if item.vpn else 1)
+
+    return max(usable, key=score)
+
+
 def lan_adapters() -> list[Adapter]:
     from fast_aggregation.netinfo import _skip_interface, is_apipa, is_unwanted_adapter
 
     found: list[Adapter] = []
+    stats = psutil.net_if_stats()
     for name, addresses in psutil.net_if_addrs().items():
         if _skip_interface(name):
             continue
@@ -254,7 +282,8 @@ def lan_adapters() -> list[Adapter]:
             if not ip or ip.startswith("127.") or is_apipa(ip):
                 continue
             virtual = is_unwanted_adapter(name)
-            found.append(Adapter(name=name, ip=ip, vpn=is_vpn_name(name) or virtual, virtual=virtual))
+            speed = int(getattr(stats.get(name), "speed", 0) or 0)
+            found.append(Adapter(name=name, ip=ip, vpn=is_vpn_name(name) or virtual, virtual=virtual, speed=speed))
     return found
 
 

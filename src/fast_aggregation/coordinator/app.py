@@ -25,6 +25,18 @@ class ManualNodeBody(BaseModel):
     address: str = Field(min_length=1)
 
 
+class RolePrepareBody(BaseModel):
+    role: str = Field(min_length=1)
+
+
+class AdapterBody(BaseModel):
+    ip: str = Field(min_length=1)
+
+
+class ProgramUpdateBody(BaseModel):
+    url: str = ""
+
+
 class StartBody(BaseModel):
     model_path: str | None = None
     hf_repo: str | None = None
@@ -215,6 +227,41 @@ def create_coordinator_app(
     @app.get("/api/rag")
     def rag_state() -> dict:
         return service.rag_state()
+
+    @app.post("/api/rag/prepare")
+    def rag_prepare() -> dict:
+        try:
+            return service.prepare_rag()
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/roles/prepare")
+    def role_prepare(body: RolePrepareBody) -> dict:
+        try:
+            return service.prepare_role(body.role)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/adapter")
+    def set_adapter(body: AdapterBody) -> dict:
+        try:
+            return service.set_adapter(body.ip)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/program/update")
+    def program_update(body: ProgramUpdateBody) -> dict:
+        try:
+            return service.begin_program_update(body.url)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/updates/setup.exe")
+    def serve_setup() -> FileResponse:
+        path = service.installer_file()
+        if path is None:
+            raise HTTPException(status_code=404, detail="Установщик ещё не лежит в папке updates")
+        return FileResponse(path, filename=path.name)
 
     @app.post("/api/rag")
     def rag_save(body: RagSettingsBody) -> dict:

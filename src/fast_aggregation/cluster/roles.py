@@ -83,6 +83,31 @@ def role_on_cpu(spec: dict) -> bool:
     return str(spec.get("backend") or spec.get("device") or "").lower() == "cpu"
 
 
+def role_holds_vram(spec: dict) -> bool:
+    """Запущенная или назначенная GPU-роль занимает видеопамять в плане.
+
+    -ngl 0 не занимает. Роль в down/failed уже не держит оценку.
+    """
+
+    if role_on_cpu(spec):
+        return False
+    state = str(spec.get("status") or spec.get("state") or "")
+    return state in {"assigned", "starting", "replacing", "up", "available"}
+
+
+def other_role_vram_mb(assignments: dict[str, dict], node_id: str, role: str) -> int:
+    total = 0
+    for spec in assignments.values():
+        if str(spec.get("role") or "") == role:
+            continue
+        if str(spec.get("node_id") or "") != node_id:
+            continue
+        if not role_holds_vram(spec):
+            continue
+        total += int(spec.get("need_mb") or 0)
+    return total
+
+
 def role_is_starting(spec: dict) -> bool:
     """Память роли ещё не видна в nvidia-smi: процесс только запускается."""
 

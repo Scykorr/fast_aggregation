@@ -1,0 +1,113 @@
+"""Выпуск 0.7.0: роли, папки, докачка, интерфейс, установщик."""
+
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import httpx
+
+from fast_aggregation.bindpick import Adapter, choose_fastest_for_nodes
+from fast_aggregation.cluster.fetchfile import download_resume
+from fast_aggregation.cluster.identity import node_label, resolve_node
+from fast_aggregation.cluster.modelfolders import candidate_dirs, find_gguf
+from fast_aggregation.cluster.program_update import choose_update_source, silent_install_argv
+from fast_aggregation.cluster.roles import other_role_vram_mb
+from fast_aggregation.models import ClusterNode
+
+
+def _node(node_id: str, name: str, host: str) -> ClusterNode:
+    return ClusterNode(node_id, name, host, 47000, 50052, True, None)
+
+
+def test_user_never_needs_the_uuid_to_pick_a_node():
+    nodes = [
+        _node("abc123", "DOD-VC", "10.32.237.73"),
+        _node("def456", "DOD-TC1", "10.32.237.50"),
+    ]
+    assert resolve_node(nodes, "10.32.237.73").node_id == "abc123"
+    assert resolve_node(nodes, "DOD-TC1").node_id == "def456"
+    assert resolve_node(nodes, "abc123").name == "DOD-VC"
+    assert "abc123" not in node_label("DOD-VC", "10.32.237.73", "abc123")
+
+
+def test_running_gpu_role_is_subtracted_and_cpu_role_is_not():
+    roles = {
+        "embedding": {
+            "role": "embedding",
+            "node_id": "desk",
+            "status": "up",
+            "argv": ["-ngl", "99"],
+            "need_mb": 1400,
+        },
+        "idle-cpu": {
+            "role": "rerank",
+            "node_id": "desk",
+            "status": "up",
+            "argv": ["-ngl", "0"],
+            "need_mb": 1200,
+        },
+    }
+    assert other_role_vram_mb(roles, "desk", "rerank") == 1400
+    assert other_role_vram_mb(roles, "desk", "embedding") == 0
+
+
+def test_gguf_is_found_by_name_in_any_known_folder(tmp_path: Path):
+    extra = tmp_path / "elsewhere"
+    extra.mkdir()
+    (extra / "bge-m3-Q8_0.gguf").write_bytes(b"GGUF")
+    folders = candidate_dirs(tmp_path / "data", [], [extra])
+    found = find_gguf(folders, "bge-m3-Q8_0.gguf")
+    assert found == extra / "bge-m3-Q8_0.gguf"
+
+
+def test_download_resumes_with_range(tmp_path: Path):
+    payload = b"abcdefghijklmnopqrstuvwxyz"
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            header = self.headers.get("Range")
+            if header and header.startswith("bytes="):
+                start = int(header.split("=", 1)[1].split("-", 1)[0])
+                body = payload[start:]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{len(payload) - 1}/{len(payload)}")
+            else:
+                body = payload
+                self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        dest = tmp_path / "model.gguf"
+        part = Path(str(dest) + ".part")
+        part.write_bytes(payload[:4])
+        download_resume(f"http://127.0.0.1:{port}/model.gguf", dest, opener=httpx.stream)
+        assert dest.read_bytes() == payload
+    finally:
+        server.shutdown()
+
+
+def test_update_prefers_a_local_installer_and_stays_silent(tmp_path: Path):
+    installer = tmp_path / "fastagg-setup-0.7.0-b26.exe"
+    installer.write_bytes(b"setup")
+    choice = choose_update_source(local=installer, lan_url="http://10.32.237.25:47080/updates/setup.exe", online=False)
+    assert choice["source"] == "file"
+    assert silent_install_argv(installer)[1:] == ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+    offline = choose_update_source(local=None, lan_url="", online=False)
+    assert offline["source"] == "none"
+
+
+def test_fastest_interface_that_sees_the_nodes_wins():
+    slow = Adapter("Ethernet", "192.168.1.10", speed=100)
+    direct = Adapter("Link", "10.32.237.25", speed=2500)
+    vpn = Adapter("WireGuard", "10.8.0.2", vpn=True, speed=10000)
+    chosen = choose_fastest_for_nodes([slow, direct, vpn], ["10.32.237.73", "10.32.237.50"])
+    assert chosen is not None
+    assert chosen.ip == "10.32.237.25"
