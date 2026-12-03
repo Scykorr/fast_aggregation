@@ -142,7 +142,12 @@ class MachineResources:
         }
 
     def backend_names(self) -> set[str]:
-        return {backend.name for backend in self.backends if backend.available}
+        names = {backend.name for backend in self.backends if backend.available}
+        if any(gpu.vendor == "nvidia" and (gpu.vram_total_mb or gpu.vram_free_mb) for gpu in self.gpus):
+            names.add("cuda")
+        if not names:
+            names.add("cpu")
+        return names
 
 
 @dataclass
@@ -166,6 +171,7 @@ class Announce:
     rpc_running: bool | None = None
     rpc_error: str | None = None
     rpc_pid: int | None = None
+    http_scheme: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

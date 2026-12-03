@@ -2274,7 +2274,13 @@ class CoordinatorService:
                     self.registry.mark_unavailable(node.node_id, "недоступен")
                     self._sync_replica_link(node.node_id, False)
                 continue
-            was_down = (node.last_error or "").startswith("недоступен") or not node.online
+            except Exception as exc:
+                message = f"Нет связи с узлом {node.host}:{node.http_port}: {exc}"
+                self.registry.mark_error(node.node_id, message)
+                continue
+            tracked = self.registry.get(node.node_id)
+            previous_error = (tracked.last_error if tracked is not None else "") or ""
+            was_down = previous_error.startswith("недоступен") or not node.online
             manual = node.source == "manual"
             payload["advertise_host"] = node.host
             payload["http_port"] = node.http_port

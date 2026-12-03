@@ -93,22 +93,30 @@ def test_announce_snapshot_reaches_the_registry():
     assert public["rpc"]["port"] == 50052
 
 
-def test_coordinator_retries_plain_http_after_tls_failure(monkeypatch: pytest.MonkeyPatch):
+def test_ssl_wrong_version_falls_back_to_http_and_is_remembered(monkeypatch: pytest.MonkeyPatch):
+    import ssl
+
     calls: list[str] = []
 
     def fake(method, url, **kwargs):
         del method, kwargs
         calls.append(url)
         if url.startswith("https"):
-            raise httpx.ConnectError("certificate verify failed")
-        return httpx.Response(200, json={"node_id": "dod-tc1", "ok": True})
+            raise ssl.SSLError("[SSL: WRONG_VERSION_NUMBER] wrong version number (_ssl.c:1010)")
+        return httpx.Response(200, json={"node_id": "dod-vc", "resources": {"gpus": []}, "ok": True})
 
     monkeypatch.setattr(httpx, "request", fake)
     client = HttpNodeClient(token="t", scheme="https", verify=True)
-    body = client.fetch("10.32.237.50", 47000)
-    assert body["ok"] is True
-    assert calls[0].startswith("https://10.32.237.50:47000/v1/node")
-    assert calls[1].startswith("http://10.32.237.50:47000/v1/node")
+    client._schemes[("10.32.237.73", 47000)] = "https"
+    body = client.fetch("10.32.237.73", 47000)
+    assert body["node_id"] == "dod-vc"
+    assert any(url.startswith("https://10.32.237.73:47000/") for url in calls)
+    assert any(url.startswith("http://10.32.237.73:47000/") for url in calls)
+    assert client._schemes[("10.32.237.73", 47000)] == "http"
+    calls.clear()
+    client.fetch("10.32.237.73", 47000)
+    assert calls
+    assert all(url.startswith("http://") for url in calls)
 
 
 def _service(tmp_path: Path, resources, fetcher) -> NodeService:

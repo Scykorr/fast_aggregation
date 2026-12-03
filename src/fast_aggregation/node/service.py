@@ -160,6 +160,7 @@ class NodeService:
         announce.rpc_running = running
         announce.rpc_error = self.rpc_error or ""
         announce.rpc_pid = process.pid() if running and process is not None else None
+        announce.http_scheme = "http"
 
     def announce(self) -> Announce:
         process = self._process
@@ -180,6 +181,7 @@ class NodeService:
             rpc_running=running,
             rpc_error=self.rpc_error or "",
             rpc_pid=process.pid() if running and process is not None else None,
+            http_scheme="http",
         )
 
     def describe(self) -> dict:

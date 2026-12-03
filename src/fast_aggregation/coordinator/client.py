@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ssl
 import time
 from typing import Protocol
 
@@ -27,7 +28,27 @@ class HttpNodeClient:
         self._schemes: dict[tuple[str, int], str] = {}
 
     def fetch(self, host: str, port: int) -> dict:
-        return self._request_path("GET", host, port, "/v1/node", timeout=5)
+        """Снимок узла. Сначала схема, которая уже сработала, иначе обычный HTTP.
+
+        Узлы 0.6.0+23 говорят plain HTTP. HTTPS к ним даёт WRONG_VERSION_NUMBER.
+        Если /v1/node не открылся, берём публичный /health: там те же ресурсы и RPC.
+        """
+
+        errors: list[str] = []
+        for scheme in self._scheme_order(host, port):
+            for path in ("/v1/node", "/health"):
+                try:
+                    data = self._call(scheme, host, port, "GET", path, timeout=5)
+                except FastAggError as exc:
+                    errors.append(str(exc))
+                    if _transport_failure(str(exc)):
+                        break
+                    continue
+                if isinstance(data, dict) and (isinstance(data.get("resources"), dict) or data.get("node_id")):
+                    self._schemes[(host, port)] = scheme
+                    return data
+                errors.append(f"Узел {scheme}://{host}:{port}{path} вернул неожиданный ответ")
+        raise FastAggError(errors[-1] if errors else f"Нет связи с узлом {host}:{port}")
 
     def start_rpc(self, host: str, port: int, payload: dict) -> dict:
         return self._request_path("POST", host, port, "/v1/rpc/start", timeout=600, json=payload)
@@ -52,10 +73,9 @@ class HttpNodeClient:
 
         file_path = path
         size = file_path.stat().st_size
-        sent = 0
 
         def chunks():
-            nonlocal sent
+            sent = 0
             with file_path.open("rb") as handle:
                 while True:
                     block = handle.read(1024 * 1024)
@@ -66,38 +86,47 @@ class HttpNodeClient:
                         on_progress(sent, size)
                     yield block
 
-        url = self._url(host, port, "/v1/models/upload")
-        try:
-            response = httpx.post(
-                url,
-                content=chunks(),
-                headers={**self._headers(), "X-File-Name": file_path.name, "X-Sha256": sha256},
-                timeout=httpx.Timeout(60.0, read=600.0),
-                verify=self._verify_for(host, port),
-            )
-        except httpx.HTTPError as exc:
-            from fast_aggregation.errors import FastAggError
+        errors: list[str] = []
+        for scheme in self._scheme_order(host, port):
+            url = f"{scheme}://{host}:{port}/v1/models/upload"
+            try:
+                response = httpx.post(
+                    url,
+                    content=chunks(),
+                    headers={**self._headers(), "X-File-Name": file_path.name, "X-Sha256": sha256},
+                    timeout=httpx.Timeout(60.0, read=600.0),
+                    verify=False if scheme == "http" else self.verify,
+                    trust_env=False,
+                )
+            except (httpx.HTTPError, ssl.SSLError, OSError, TimeoutError) as exc:
+                errors.append(f"Нет связи с узлом {url}: {exc}")
+                continue
+            if response.status_code >= 400:
+                from fast_aggregation.errors import FastAggError
 
-            raise FastAggError(f"Нет связи с узлом {url}: {exc}") from exc
-        if response.status_code >= 400:
-            from fast_aggregation.errors import FastAggError
+                raise FastAggError(f"Узел {url} ответил {response.status_code}: {response.text.strip()}")
+            self._schemes[(host, port)] = scheme
+            return response.json()
+        from fast_aggregation.errors import FastAggError
 
-            raise FastAggError(f"Узел {url} ответил {response.status_code}: {response.text.strip()}")
-        return response.json()
+        raise FastAggError(errors[-1] if errors else f"Нет связи с узлом {host}:{port}")
 
     def start_replica(self, host: str, port: int, payload: dict) -> dict:
         return self._request_path("POST", host, port, "/v1/replica/start", timeout=120, json=payload)
 
     def measure(self, host: str, port: int) -> dict[str, float]:
+        scheme = self._schemes.get((host, port), "http")
+        verify = False if scheme == "http" else self.verify
         started = time.perf_counter()
-        httpx.get(self._url(host, port, "/health"), timeout=3, verify=self.verify)
+        httpx.get(f"{scheme}://{host}:{port}/health", timeout=3, verify=verify, trust_env=False)
         rtt_ms = (time.perf_counter() - started) * 1000
         started = time.perf_counter()
         response = httpx.get(
-            self._url(host, port, "/v1/bench?bytes=524288"),
+            f"{scheme}://{host}:{port}/v1/bench?bytes=524288",
             headers=self._headers(),
             timeout=10,
-            verify=self.verify,
+            verify=verify,
+            trust_env=False,
         )
         response.raise_for_status()
         elapsed = max(time.perf_counter() - started, 1e-6)
@@ -119,6 +148,18 @@ class HttpNodeClient:
             return {}
         return {"Authorization": f"Bearer {self.token}"}
 
+    def _scheme_order(self, host: str, port: int) -> list[str]:
+        remembered = self._schemes.get((host, port))
+        if remembered in {"http", "https"}:
+            other = "https" if remembered == "http" else "http"
+            return [remembered, other]
+        return ["http", "https"]
+
+    def _call(self, scheme: str, host: str, port: int, method: str, path: str, timeout: float, json: dict | None = None) -> dict:
+        url = f"{scheme}://{host}:{port}{path}"
+        verify = False if scheme == "http" else self.verify
+        return _request(method, url, timeout, json=json, headers=self._headers(), verify=verify)
+
     def _request_path(
         self,
         method: str,
@@ -128,22 +169,15 @@ class HttpNodeClient:
         timeout: float,
         json: dict | None = None,
     ) -> dict:
-        preferred = self._schemes.get((host, port), self.scheme)
-        schemes = [preferred]
-        other = "http" if preferred == "https" else "https"
-        if other not in schemes:
-            schemes.append(other)
         errors: list[str] = []
-        for scheme in schemes:
-            url = f"{scheme}://{host}:{port}{path}"
-            verify = self.verify if scheme == "https" else False
+        for scheme in self._scheme_order(host, port):
             try:
-                data = _request(method, url, timeout, json=json, headers=self._headers(), verify=verify)
+                data = self._call(scheme, host, port, method, path, timeout, json=json)
             except FastAggError as exc:
                 errors.append(str(exc))
-                if not _transport_failure(str(exc)):
-                    raise
-                continue
+                if _transport_failure(str(exc)):
+                    continue
+                raise
             self._schemes[(host, port)] = scheme
             return data
         raise FastAggError(errors[-1] if errors else f"Нет связи с узлом {host}:{port}")
@@ -153,9 +187,28 @@ class HttpNodeClient:
 
 
 def _transport_failure(message: str) -> bool:
+    text = (message or "").lower()
     if message.startswith("Нет связи"):
         return True
-    return "вернул не JSON" in message or "неожиданный ответ" in message
+    markers = (
+        "wrong_version_number",
+        "wrong version number",
+        "ssl",
+        "certificate",
+        "tls",
+        "protocol",
+        "empty reply",
+        "connect",
+        "connection",
+        "timed out",
+        "timeout",
+        "refused",
+        "unreachable",
+        "eof occurred",
+        "вернул не json",
+        "неожиданный ответ",
+    )
+    return any(marker in text for marker in markers)
 
 
 def _request(
@@ -167,8 +220,16 @@ def _request(
     verify: bool | str = True,
 ) -> dict:
     try:
-        response = httpx.request(method, url, json=json, headers=headers, timeout=timeout, verify=verify)
-    except httpx.HTTPError as exc:
+        response = httpx.request(
+            method,
+            url,
+            json=json,
+            headers=headers,
+            timeout=timeout,
+            verify=verify,
+            trust_env=False,
+        )
+    except (httpx.HTTPError, ssl.SSLError, OSError, TimeoutError) as exc:
         raise FastAggError(f"Нет связи с узлом {url}: {exc}") from exc
     if response.status_code >= 400:
         detail = response.text.strip()

@@ -193,7 +193,11 @@ def _slots_for_node(
 
 def _gpus_for_backend(resources: MachineResources, backend: str) -> list[GpuDevice]:
     if backend == "cuda":
-        return [gpu for gpu in resources.gpus if gpu.vendor == "nvidia" and gpu.source == "nvidia-smi"]
+        return [
+            gpu
+            for gpu in resources.gpus
+            if gpu.vendor == "nvidia" and (gpu.vram_total_mb or gpu.vram_free_mb)
+        ]
     if backend == "rocm":
         return [gpu for gpu in resources.gpus if gpu.vendor == "amd"]
     if backend == "sycl":

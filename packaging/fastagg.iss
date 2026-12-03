@@ -49,9 +49,11 @@ Name: "desktopicon"; Description: "Ярлык на рабочем столе"; G
 Source: "..\dist\fastagg.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\integrations\rag5060\start-stack.ps1"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\integrations\rag5060\docker-compose.fastagg.yml"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+; Каталог данных пользователя не чистится. Повторная установка обычного
+; установщика поверх CUDA не удаляет уже лежащие архивы llama.cpp.
 Source: "runtimes\*"; DestDir: "{%USERPROFILE}\.fast_aggregation\runtimes\b12359"; Flags: ignoreversion recursesubdirs skipifsourcedoesntexist uninsneveruninstall
 #ifdef BundleCuda
-Source: "cuda\*.zip"; DestDir: "{%USERPROFILE}\.fast_aggregation\runtimes\b12359"; Flags: ignoreversion
+Source: "cuda\*.zip"; DestDir: "{%USERPROFILE}\.fast_aggregation\runtimes\b12359"; Flags: ignoreversion uninsneveruninstall
 #endif
 ; Архивы CUDA, положенные рядом с setup.exe в папку cuda\, ставятся без пересборки установщика.
 Source: "{src}\cuda\*"; DestDir: "{%USERPROFILE}\.fast_aggregation\runtimes\b12359"; Flags: external skipifsourcedoesntexist recursesubdirs uninsneveruninstall

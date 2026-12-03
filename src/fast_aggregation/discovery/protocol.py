@@ -67,6 +67,7 @@ def decode_announce(packet: bytes, token: str | None = None) -> Announce | None:
         rpc_running=bool(data["rpc_running"]) if isinstance(data.get("rpc_running"), bool) else None,
         rpc_error=str(data["rpc_error"]) if isinstance(data.get("rpc_error"), str) else None,
         rpc_pid=int(data["rpc_pid"]) if isinstance(data.get("rpc_pid"), int) and int(data["rpc_pid"]) > 0 else None,
+        http_scheme=str(data.get("http_scheme") or ""),
     )
 
 

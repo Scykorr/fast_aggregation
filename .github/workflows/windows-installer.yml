@@ -66,13 +66,18 @@ jobs:
           & $iscc @common "/DSetupBaseName=fastagg-setup-$env:FASTAGG_FILE" packaging\fastagg.iss
           & $iscc @common "/DSetupBaseName=fastagg-setup-cuda-$env:FASTAGG_FILE" packaging\fastagg-cuda.iss
 
-      - name: Upload exe and installer
+      - name: Upload non-CUDA installer
         uses: actions/upload-artifact@v4
         with:
-          name: fastagg-windows-${{ env.FASTAGG_FILE }}
-          path: |
-            dist/fastagg.exe
-            dist/installer/*.exe
+          name: fastagg-setup-${{ env.FASTAGG_FILE }}
+          path: dist/installer/fastagg-setup-${{ env.FASTAGG_FILE }}.exe
+          if-no-files-found: error
+
+      - name: Upload CUDA installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: fastagg-setup-cuda-${{ env.FASTAGG_FILE }}
+          path: dist/installer/fastagg-setup-cuda-${{ env.FASTAGG_FILE }}.exe
           if-no-files-found: error
 
       - name: Attach to GitHub Release
