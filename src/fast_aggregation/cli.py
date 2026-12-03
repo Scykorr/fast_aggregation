@@ -68,8 +68,9 @@ def _dispatch(argv: list[str] | None = None) -> int:
     scan = sub.add_parser("scan", help="Показать ресурсы этой машины")
     scan.add_argument("--json", action="store_true")
 
-    node = sub.add_parser("node", help="Узел: публикует ресурсы и поднимает RPC по запросу")
+    node = sub.add_parser("node", help="Узел: публикует ресурсы и поднимает RPC")
     _common(node)
+    node.add_argument("action", nargs="?", default="serve", choices=("serve", "status"), help="status печатает JSON диагностики и не запускает службу")
     node.add_argument("--http-port", type=int, default=NODE_HTTP_PORT)
     node.add_argument("--open", action="store_true", help="Без токена. Только своя лаборатория")
     node.add_argument("--insecure-http", action="store_true", help="HTTP без TLS")
@@ -185,6 +186,8 @@ def _dispatch(argv: list[str] | None = None) -> int:
     if args.command == "doctor":
         return _doctor(args)
     if args.command == "node":
+        if getattr(args, "action", "serve") == "status":
+            return _node_status(args)
         return _serve_node(args)
     if args.command == "coordinator":
         return _serve_coordinator(args)
@@ -392,12 +395,13 @@ def _serve_node(args: argparse.Namespace) -> int:
     from fast_aggregation.bindpick import lan_adapters, pick_lan_adapter
 
     lan = pick_lan_adapter(lan_adapters(), args.advertise or ("" if args.bind in {"", "0.0.0.0"} else args.bind))
-    node_bind = args.bind if args.bind not in {"", "0.0.0.0"} else (lan.ip if lan else args.bind or "0.0.0.0")
+    advertise = args.advertise or (lan.ip if lan else "")
+    node_bind = advertise or (args.bind if args.bind not in {"", "0.0.0.0"} else "")
     service = _build_node(
         args,
         http_port=args.http_port,
-        bind_host=node_bind if node_bind not in {"0.0.0.0", ""} else "",
-        advertise=lan.ip if lan and not args.advertise else args.advertise,
+        bind_host=node_bind,
+        advertise=advertise,
     )
     service.settings.allow_download = bool(args.allow_download)
     mirror = args.runtime_from.strip()
@@ -420,23 +424,57 @@ def _serve_node(args: argparse.Namespace) -> int:
     discovery = DiscoveryService(
         announce,
         port=args.discovery_port,
-        bind_host=node_bind if node_bind not in {"0.0.0.0", ""} else "",
+        bind_host=node_bind,
         on_announce=_remember,
         token=token or None,
     )
     app = create_node_app(service, discovery, token=token or None, session=session)
-    scheme = "http" if args.open or args.insecure_http else "https"
-    ssl_kwargs = _ssl_kwargs(data, args.advertise or guess_advertise_host()) if scheme == "https" else {}
+    service.attach_announce(announce)
+    service.start_maintenance()
+    shown = advertise or "127.0.0.1"
     if token:
-        line = f"Узел {service.settings.name} сопряжён и слушает {scheme}://{node_bind}:{args.http_port}"
+        line = (
+            f"Узел {service.settings.name} сопряжён и слушает http://0.0.0.0:{args.http_port} "
+            f"(в сети {shown}:{args.http_port})"
+        )
     else:
         line = (
-            f"Узел {service.settings.name} слушает {scheme}://{node_bind}:{args.http_port}, RPC-порт {service.settings.rpc_port}. "
+            f"Узел {service.settings.name} слушает http://0.0.0.0:{args.http_port}, RPC-порт {service.settings.rpc_port}. "
             "Сопряжения ещё нет: координатор может нажать «Сопрячь», либо откройте на этом компьютере страницу узла "
             f"и введите код. Объявление в сети уже идёт."
         )
     _print_banner(line)
-    uvicorn.run(app, host=node_bind, port=args.http_port, log_level="info", **ssl_kwargs)
+    uvicorn.run(app, host="0.0.0.0", port=args.http_port, log_level="info")
+    return 0
+
+
+def _node_status(args: argparse.Namespace) -> int:
+    import json
+
+    import httpx
+
+    from fast_aggregation.resources.probe import probe_machine
+    from fast_aggregation.version import full_version
+
+    payload: dict = {
+        "version": full_version(),
+        "hostname": platform.node(),
+        "source": "local-probe",
+    }
+    try:
+        snapshot = probe_machine()
+        payload["resources"] = snapshot.to_dict()
+        payload["probe_error"] = "" if snapshot.gpus and snapshot.ram_total_mb else "GPU не найден" if not snapshot.gpus else ""
+    except Exception as exc:
+        payload["probe_error"] = f"снимок ресурсов: {exc}"
+    try:
+        response = httpx.get(f"http://127.0.0.1:{args.http_port}/health", timeout=2)
+        if response.status_code == 200 and response.headers.get("content-type", "").startswith("application/json"):
+            payload = response.json()
+            payload["source"] = "http://127.0.0.1:%s/health" % args.http_port
+    except Exception as exc:
+        payload["health_error"] = str(exc)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -892,8 +930,7 @@ def _tray(args: argparse.Namespace) -> int:
 
     def status() -> str:
         if args.role != "coordinator":
-            scheme = "http" if args.open or args.insecure_http else "https"
-            url = f"{scheme}://127.0.0.1:{child.http_port}"
+            url = f"http://127.0.0.1:{child.http_port}"
             return "работает" if health_ok(url) else "запускается"
         state = read_state(data)
         url = str(state.get("dashboard_url") or "")
@@ -938,8 +975,7 @@ def _tray(args: argparse.Namespace) -> int:
         start_server()
     node_page = None
     if args.role == "node":
-        scheme = "http" if args.open or args.insecure_http else "https"
-        node_page = f"{scheme}://127.0.0.1:{child.http_port}/pair"
+        node_page = f"http://127.0.0.1:{child.http_port}/pair"
     run_tray(
         url_getter=(lambda: node_page) if node_page else (current_url if args.role == "coordinator" else None),
         status=status,

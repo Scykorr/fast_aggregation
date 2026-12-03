@@ -153,6 +153,8 @@ class CoordinatorService:
             rpc_running=bool(rpc.get("running")),
             rpc_backend=rpc.get("backend"),
             rpc_error=rpc.get("error") or "",
+            rpc_pid=int(rpc["pid"]) if rpc.get("pid") else 0,
+            resource_error=str(payload.get("probe_error") or ""),
             manual=manual,
             paired=bool(payload["paired"]) if "paired" in payload else None,
             summary=str(payload.get("summary") or "") or None,
@@ -2263,14 +2265,14 @@ class CoordinatorService:
             try:
                 payload = self.client.fetch(node.host, node.http_port)
             except FastAggError as exc:
-                if link_failure_kind(str(exc)) == "unavailable":
-                    was_online = node.online
+                message = str(exc)
+                self.registry.mark_error(node.node_id, message)
+                tracked = self.registry.get(node.node_id)
+                if tracked is not None and tracked.resources is None:
+                    self.registry.upsert_details(node.node_id, resource_error=message, seen=False)
+                if link_failure_kind(message) == "unavailable" and not node.online:
                     self.registry.mark_unavailable(node.node_id, "недоступен")
                     self._sync_replica_link(node.node_id, False)
-                    if was_online:
-                        self._note_recovery("узел недоступен", node.name, "ok", "связь пропала, узел не помечен сломанным")
-                else:
-                    self.registry.mark_error(node.node_id, str(exc))
                 continue
             was_down = (node.last_error or "").startswith("недоступен") or not node.online
             manual = node.source == "manual"

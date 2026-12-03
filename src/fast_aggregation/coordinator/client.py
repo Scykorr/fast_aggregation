@@ -24,27 +24,28 @@ class HttpNodeClient:
         self.token = token
         self.scheme = scheme
         self.verify = verify
+        self._schemes: dict[tuple[str, int], str] = {}
 
     def fetch(self, host: str, port: int) -> dict:
-        return self._request("GET", self._url(host, port, "/v1/node"), timeout=5)
+        return self._request_path("GET", host, port, "/v1/node", timeout=5)
 
     def start_rpc(self, host: str, port: int, payload: dict) -> dict:
-        return self._request("POST", self._url(host, port, "/v1/rpc/start"), json=payload, timeout=600)
+        return self._request_path("POST", host, port, "/v1/rpc/start", timeout=600, json=payload)
 
     def stop_rpc(self, host: str, port: int) -> dict:
-        return self._request("POST", self._url(host, port, "/v1/rpc/stop"), timeout=60)
+        return self._request_path("POST", host, port, "/v1/rpc/stop", timeout=60)
 
     def start_aux(self, host: str, port: int, payload: dict) -> dict:
-        return self._request("POST", self._url(host, port, "/v1/aux/start"), json=payload, timeout=60)
+        return self._request_path("POST", host, port, "/v1/aux/start", timeout=60, json=payload)
 
     def stop_aux(self, host: str, port: int, payload: dict) -> dict:
-        return self._request("POST", self._url(host, port, "/v1/aux/stop"), json=payload, timeout=60)
+        return self._request_path("POST", host, port, "/v1/aux/stop", timeout=60, json=payload)
 
     def request_update(self, host: str, port: int) -> dict:
-        return self._request("POST", self._url(host, port, "/v1/maintenance/update"), timeout=3)
+        return self._request_path("POST", host, port, "/v1/maintenance/update", timeout=3)
 
     def model_status(self, host: str, port: int, payload: dict) -> dict:
-        return self._request("POST", self._url(host, port, "/v1/models/status"), json=payload, timeout=30)
+        return self._request_path("POST", host, port, "/v1/models/status", timeout=30, json=payload)
 
     def upload_model(self, host: str, port: int, path, sha256: str, on_progress=None) -> dict:
         import httpx
@@ -72,7 +73,7 @@ class HttpNodeClient:
                 content=chunks(),
                 headers={**self._headers(), "X-File-Name": file_path.name, "X-Sha256": sha256},
                 timeout=httpx.Timeout(60.0, read=600.0),
-                verify=self.verify,
+                verify=self._verify_for(host, port),
             )
         except httpx.HTTPError as exc:
             from fast_aggregation.errors import FastAggError
@@ -85,7 +86,7 @@ class HttpNodeClient:
         return response.json()
 
     def start_replica(self, host: str, port: int, payload: dict) -> dict:
-        return self._request("POST", self._url(host, port, "/v1/replica/start"), json=payload, timeout=120)
+        return self._request_path("POST", host, port, "/v1/replica/start", timeout=120, json=payload)
 
     def measure(self, host: str, port: int) -> dict[str, float]:
         started = time.perf_counter()
@@ -106,15 +107,55 @@ class HttpNodeClient:
         }
 
     def _url(self, host: str, port: int, path: str) -> str:
-        return f"{self.scheme}://{host}:{port}{path}"
+        scheme = self._schemes.get((host, port), self.scheme)
+        return f"{scheme}://{host}:{port}{path}"
+
+    def _verify_for(self, host: str, port: int) -> bool | str:
+        scheme = self._schemes.get((host, port), self.scheme)
+        return self.verify if scheme == "https" else False
 
     def _headers(self) -> dict[str, str]:
         if not self.token:
             return {}
         return {"Authorization": f"Bearer {self.token}"}
 
+    def _request_path(
+        self,
+        method: str,
+        host: str,
+        port: int,
+        path: str,
+        timeout: float,
+        json: dict | None = None,
+    ) -> dict:
+        preferred = self._schemes.get((host, port), self.scheme)
+        schemes = [preferred]
+        other = "http" if preferred == "https" else "https"
+        if other not in schemes:
+            schemes.append(other)
+        errors: list[str] = []
+        for scheme in schemes:
+            url = f"{scheme}://{host}:{port}{path}"
+            verify = self.verify if scheme == "https" else False
+            try:
+                data = _request(method, url, timeout, json=json, headers=self._headers(), verify=verify)
+            except FastAggError as exc:
+                errors.append(str(exc))
+                if not _transport_failure(str(exc)):
+                    raise
+                continue
+            self._schemes[(host, port)] = scheme
+            return data
+        raise FastAggError(errors[-1] if errors else f"Нет связи с узлом {host}:{port}")
+
     def _request(self, method: str, url: str, timeout: float, json: dict | None = None) -> dict:
         return _request(method, url, timeout, json=json, headers=self._headers(), verify=self.verify)
+
+
+def _transport_failure(message: str) -> bool:
+    if message.startswith("Нет связи"):
+        return True
+    return "вернул не JSON" in message or "неожиданный ответ" in message
 
 
 def _request(

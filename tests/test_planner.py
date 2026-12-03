@@ -79,6 +79,23 @@ def test_cpu_nodes_are_skipped_until_allowed():
     assert plan.devices[0].memory_mb == 8192
 
 
+def test_missing_snapshot_names_the_node_and_the_reason():
+    from fast_aggregation.cluster.fit import ModelNeed, assert_fits
+
+    remote = _node("DOD-TC1", "n50", host="10.32.237.50", resources=None)
+    remote.resource_error = "таймаут опроса"
+    local = _node("coord", "c", resources=machine(gpus=[gpu(free=13784, total=16311)]))
+    plan = plan_placement([local, remote], reserve_mb=512)
+    assert any("DOD-TC1" in item and "10.32.237.50" in item and "таймаут опроса" in item for item in plan.warnings)
+    need = ModelNeed(weight_mb=17769, kv_mb=384, total_mb=18153, note="")
+    with pytest.raises(PlacementError, match="DOD-TC1") as caught:
+        assert_fits(plan, need)
+    text = str(caught.value)
+    assert "таймаут опроса" in text
+    assert "10.32.237.50" in text
+    assert "13272" in text
+
+
 def test_offline_and_unknown_nodes_do_not_receive_layers():
     offline = _node("gone", "g", online=False, resources=machine(gpus=[gpu()]))
     unknown = _node("wait", "w", resources=None)

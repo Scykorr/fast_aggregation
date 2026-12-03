@@ -82,7 +82,8 @@ def plan_placement(
             warnings.append(f"Узел {node.name} не в сети и пропущен")
             continue
         if node.resources is None:
-            warnings.append(f"У узла {node.name} ещё нет снимка ресурсов")
+            reason = (node.resource_error or "нет снимка ресурсов").strip()
+            warnings.append(f"Узел {node.name} ({node.host}) не вошёл в план: {reason}")
             continue
         blocked = _blocked_by_limits(node)
         if blocked:
@@ -136,8 +137,9 @@ def _slots_for_node(
         warnings.append(f"{node.name}: {guard.reason}")
     if backend == "cpu":
         if not allow_cpu:
+            extra = f" Причина: {node.resource_error}." if node.resource_error else ""
             warnings.append(
-                f"{node.name}: только CPU. Отметьте «CPU-узлы», чтобы отдать ему слои"
+                f"{node.name} ({node.host}) не вошёл в план: только CPU.{extra} Отметьте «CPU-узлы», чтобы отдать ему слои"
             )
             return [], warnings
         slot = _cpu_slot(node, fraction=cpu_ram_fraction, min_memory_mb=min_memory_mb)

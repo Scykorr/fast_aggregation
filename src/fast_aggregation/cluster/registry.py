@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, field
 
 from fast_aggregation.constants import PEER_TTL_SEC
-from fast_aggregation.models import Announce, ClusterNode, MachineResources, NodeLimits
+from fast_aggregation.models import Announce, ClusterNode, MachineResources, NodeLimits, resources_from_dict
 
 
 @dataclass
@@ -34,6 +34,8 @@ class TrackedNode:
     paired: bool = True
     summary: str = ""
     version: str = ""
+    resource_error: str = ""
+    rpc_pid: int | None = None
 
     def online(self, now: float, ttl: float) -> bool:
         return (now - self.last_seen) <= ttl
@@ -52,6 +54,7 @@ class TrackedNode:
             rtt_ms=self.rtt_ms,
             bandwidth_mbps=self.bandwidth_mbps,
             limits=self.limits,
+            resource_error=self.resource_error,
         )
 
     def to_public(self, now: float, ttl: float) -> dict:
@@ -76,7 +79,10 @@ class TrackedNode:
                 "running": self.rpc_running,
                 "backend": self.rpc_backend,
                 "error": self.rpc_error,
+                "pid": self.rpc_pid,
+                "port": self.rpc_port,
             },
+            "resource_error": self.resource_error,
             "last_error": self.last_error,
             "availability": "unavailable" if not self.online(now, ttl) or (self.last_error or "").startswith("недоступен") else "ok",
             "rtt_ms": self.rtt_ms,
@@ -118,6 +124,18 @@ class NodeRegistry:
             current.preferred_backend = announce.preferred_backend or "auto"
             if announce.version:
                 current.version = announce.version
+            if isinstance(announce.resources, dict):
+                current.resources = resources_from_dict(announce.resources)
+                current.os_name = current.resources.os_name or current.os_name
+                current.arch = current.resources.arch or current.arch
+            if announce.resource_error or isinstance(announce.resources, dict):
+                current.resource_error = announce.resource_error or ""
+            if announce.rpc_running is not None:
+                current.rpc_running = announce.rpc_running
+            if announce.rpc_error is not None:
+                current.rpc_error = announce.rpc_error or None
+            if announce.rpc_pid:
+                current.rpc_pid = announce.rpc_pid
             current.last_seen = moment
             current.source = "manual" if current.manual else "discovery"
             return current
@@ -135,6 +153,8 @@ class NodeRegistry:
         rpc_running: bool | None = None,
         rpc_backend: str | None = None,
         rpc_error: str | None = None,
+        rpc_pid: int | None = None,
+        resource_error: str | None = None,
         last_error: str | None = None,
         manual: bool | None = None,
         rtt_ms: float | None = None,
@@ -178,6 +198,10 @@ class NodeRegistry:
                 current.rpc_backend = rpc_backend
             if rpc_error is not None:
                 current.rpc_error = rpc_error
+            if rpc_pid is not None:
+                current.rpc_pid = rpc_pid or None
+            if resource_error is not None:
+                current.resource_error = resource_error
             if last_error is not None:
                 current.last_error = last_error
             if manual is not None:

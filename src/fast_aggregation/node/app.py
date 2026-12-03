@@ -9,7 +9,6 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
-from fast_aggregation.constants import SOFTWARE
 from fast_aggregation.discovery.udp import DiscoveryService
 from fast_aggregation.errors import FastAggError
 from fast_aggregation.node.service import NodeService
@@ -125,8 +124,11 @@ def create_node_app(
         return host in {"127.0.0.1", "::1", "testclient"}
 
     @app.get("/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok", "software": SOFTWARE, "paired": "yes" if auth.get("token") else "no"}
+    def health() -> dict:
+        body = service.describe()
+        body["status"] = "ok"
+        body["paired"] = bool(auth.get("token"))
+        return body
 
     @app.get("/hello")
     def hello() -> dict:

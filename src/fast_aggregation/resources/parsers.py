@@ -34,7 +34,9 @@ def parse_nvidia_smi(text: str) -> list[GpuDevice]:
     devices: list[GpuDevice] = []
     if not text or not text.strip():
         return devices
-    reader = csv.reader(text.splitlines())
+    sample = next((line for line in text.splitlines() if line.strip()), "")
+    delimiter = ";" if sample.count(";") > sample.count(",") else ","
+    reader = csv.reader(text.splitlines(), delimiter=delimiter)
     for row in reader:
         cells = [cell.strip() for cell in row]
         if len(cells) < 2 or not cells[0] or cells[0].lower().startswith("failed"):
@@ -429,9 +431,13 @@ def _to_float(value: str) -> float | None:
 
 
 def _to_int(value: str) -> int | None:
-    cleaned = value.strip().strip('"')
-    if not cleaned or cleaned in {"[N/A]", "N/A"}:
+    cleaned = value.strip().strip('"').replace("\xa0", " ")
+    if not cleaned or cleaned.upper() in {"[N/A]", "N/A", "[NOT SUPPORTED]", "Н/Д", "[Н/Д]"}:
         return None
+    cleaned = re.sub(r"(?i)\s*(mib|mb|миб|мб)\b", "", cleaned).strip()
+    cleaned = cleaned.replace(" ", "")
+    if "," in cleaned and "." not in cleaned:
+        cleaned = cleaned.replace(",", ".")
     try:
         return int(float(cleaned))
     except ValueError:

@@ -161,6 +161,11 @@ class Announce:
     summary: str = ""
     role: str = "node"
     fingerprint: str = ""
+    resources: dict[str, Any] | None = None
+    resource_error: str = ""
+    rpc_running: bool | None = None
+    rpc_error: str | None = None
+    rpc_pid: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -208,6 +213,7 @@ class ClusterNode:
     rtt_ms: float | None = None
     bandwidth_mbps: float | None = None
     limits: NodeLimits | None = None
+    resource_error: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {

@@ -1,4 +1,4 @@
-"""Короткий UDP-пакет присутствия. Полные ресурсы забираются по HTTP."""
+"""UDP-пакет присутствия. В нём же короткий снимок CPU, RAM и GPU."""
 
 from __future__ import annotations
 
@@ -62,6 +62,11 @@ def decode_announce(packet: bytes, token: str | None = None) -> Announce | None:
         summary=str(data.get("summary") or ""),
         role=str(data.get("role") or "node"),
         fingerprint=str(data.get("fingerprint") or ""),
+        resources=data.get("resources") if isinstance(data.get("resources"), dict) else None,
+        resource_error=str(data.get("resource_error") or "") if "resource_error" in data else "",
+        rpc_running=bool(data["rpc_running"]) if isinstance(data.get("rpc_running"), bool) else None,
+        rpc_error=str(data["rpc_error"]) if isinstance(data.get("rpc_error"), str) else None,
+        rpc_pid=int(data["rpc_pid"]) if isinstance(data.get("rpc_pid"), int) and int(data["rpc_pid"]) > 0 else None,
     )
 
 

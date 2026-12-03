@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import platform
 import re
 import threading
@@ -12,7 +13,7 @@ from pathlib import Path
 
 from fast_aggregation.version import full_version
 from fast_aggregation.cluster.planner import choose_backend
-from fast_aggregation.constants import SOFTWARE
+from fast_aggregation.constants import DEFAULT_LLAMA_RELEASE, SOFTWARE
 from fast_aggregation.errors import FastAggError, RuntimeError_
 from fast_aggregation.models import Announce, MachineResources
 from fast_aggregation.resources.probe import apply_vram_override, probe_machine
@@ -67,20 +68,102 @@ class NodeService:
         self.rpc_error: str | None = None
         self.cuda_build_used: str | None = None
         self.cuda_reason: str | None = None
+        self.probe_error = ""
+        self._announce: Announce | None = None
+        self._maintain: threading.Thread | None = None
         self._aux: dict[str, dict] = {}
         self.resources = self.refresh_resources()
 
     def refresh_resources(self) -> MachineResources:
-        if self._prober is not None:
-            resources = self._prober()
-        else:
-            resources = probe_machine(deep_vulkan=self._deep_probe)
-            self._deep_probe = False
+        try:
+            if self._prober is not None:
+                resources = self._prober()
+            else:
+                resources = probe_machine(deep_vulkan=self._deep_probe)
+                self._deep_probe = False
+        except Exception as exc:
+            self.probe_error = f"снимок ресурсов: {exc}"
+            if not hasattr(self, "resources"):
+                self.resources = _empty_resources()
+            self._touch_announce()
+            return self.resources
         apply_vram_override(resources, self.settings.vram_override_mb)
         self.resources = resources
+        self.probe_error = _probe_error(resources)
+        self._touch_announce()
         return resources
 
+    def attach_announce(self, announce: Announce) -> None:
+        self._announce = announce
+        self._touch_announce()
+
+    def start_maintenance(self) -> None:
+        """Обновляет снимок и поднимает ggml-rpc-server, если его нет."""
+
+        if self._maintain is not None:
+            return
+        stop = threading.Event()
+        self._maintain_stop = stop
+
+        def loop() -> None:
+            stop.wait(1)
+            while not stop.is_set():
+                try:
+                    self.refresh_resources()
+                    self.ensure_rpc_once()
+                except Exception as exc:
+                    self.rpc_error = str(exc)
+                    self._touch_announce()
+                stop.wait(20)
+
+        self._maintain = threading.Thread(target=loop, name="fa-node-maintain", daemon=True)
+        self._maintain.start()
+
+    def ensure_rpc_once(self, *, online: bool | None = None) -> None:
+        process = self._process
+        if process is not None and process.running():
+            self.rpc_error = None
+            self._touch_announce()
+            return
+        if not _has_nvidia(self.resources):
+            self.rpc_error = "GPU не найден, ggml-rpc-server не запущен"
+            self._touch_announce()
+            return
+        if online is None:
+            from fast_aggregation.recovery import internet_open
+
+            online = internet_open(timeout=1.5)
+        release = self.settings.release or DEFAULT_LLAMA_RELEASE
+        previous = self.settings.allow_download
+        if online:
+            self.settings.allow_download = True
+        try:
+            self.start_rpc(release, "cuda")
+        except Exception as exc:
+            text = str(exc)
+            if not online and _missing_runtime(text):
+                self.rpc_error = f"нет CUDA runtime {release}, сеть недоступна — скачивание отложено"
+            else:
+                self.rpc_error = text
+        finally:
+            self.settings.allow_download = previous
+            self._touch_announce()
+
+    def _touch_announce(self) -> None:
+        announce = self._announce
+        if announce is None:
+            return
+        process = self._process
+        running = bool(process and process.running())
+        announce.resources = _announce_resources(self.resources)
+        announce.resource_error = self.probe_error
+        announce.rpc_running = running
+        announce.rpc_error = self.rpc_error or ""
+        announce.rpc_pid = process.pid() if running and process is not None else None
+
     def announce(self) -> Announce:
+        process = self._process
+        running = bool(process and process.running())
         return Announce(
             node_id=self.settings.node_id,
             name=self.settings.name,
@@ -92,6 +175,11 @@ class NodeService:
             preferred_backend=self.settings.preferred_backend,
             software=SOFTWARE,
             version=full_version(),
+            resources=_announce_resources(self.resources),
+            resource_error=self.probe_error,
+            rpc_running=running,
+            rpc_error=self.rpc_error or "",
+            rpc_pid=process.pid() if running and process is not None else None,
         )
 
     def describe(self) -> dict:
@@ -105,11 +193,15 @@ class NodeService:
             "advertise_host": self.settings.advertise_host,
             "http_port": self.settings.http_port,
             "rpc_port": self.settings.rpc_port,
+            "hostname": platform.node() or self.settings.name,
             "preferred_backend": self.settings.preferred_backend,
             "resources": self.resources.to_dict(),
+            "probe_error": self.probe_error,
             "rpc": {
                 "running": running,
                 "backend": self.rpc_backend,
+                "port": self.settings.rpc_port,
+                "pid": process.pid() if running and process is not None else None,
                 "cuda_build": self.cuda_build_used,
                 "cuda_reason": self.cuda_reason,
                 "error": self.rpc_error,
@@ -125,6 +217,11 @@ class NodeService:
                 backend or self.settings.preferred_backend,
                 self.resources.os_name,
             )
+            process = self._process
+            if process is not None and process.running() and (self.rpc_backend or "").lower() == chosen:
+                self.rpc_error = None
+                self._touch_announce()
+                return self.describe()["rpc"]
             cuda_build = self._resolve_cuda_build(chosen)
             folder = self._fetch_runtime(release, chosen, cuda_build)
             binary = executable(folder, self.resources.os_name, "rpc")
@@ -164,6 +261,7 @@ class NodeService:
                 raise RuntimeError_(self.rpc_error + suffix)
             self.rpc_backend = chosen
             self.rpc_error = None
+            self._touch_announce()
             return self.describe()["rpc"]
 
     def start_aux(self, role: str, model_path: str, port: int, extra_args: list[str]) -> dict:
@@ -336,6 +434,43 @@ class NodeService:
             raise
         except OSError as exc:
             raise RuntimeError_(f"Не удалось подготовить сборку llama.cpp: {exc}") from exc
+
+
+def _announce_resources(resources: MachineResources) -> dict:
+    data = resources.to_dict()
+    data.pop("backends", None)
+    data.pop("os_version", None)
+    return data
+
+
+def _probe_error(resources: MachineResources) -> str:
+    if resources.ram_total_mb <= 0 and not resources.cpu_model:
+        return "не удалось прочитать CPU и RAM"
+    if not resources.gpus:
+        return "GPU не найден"
+    return ""
+
+
+def _has_nvidia(resources: MachineResources) -> bool:
+    return any(gpu.vendor == "nvidia" and (gpu.vram_total_mb or 0) > 0 for gpu in resources.gpus)
+
+
+def _missing_runtime(text: str) -> bool:
+    lowered = text.lower()
+    return "архив" in lowered or "runtime" in lowered or "сборк" in lowered
+
+
+def _empty_resources() -> MachineResources:
+    return MachineResources(
+        os_name=platform.system(),
+        os_version="",
+        arch=platform.machine(),
+        cpu_model="",
+        cpu_physical=None,
+        cpu_logical=os.cpu_count() or 1,
+        ram_total_mb=0,
+        ram_available_mb=0,
+    )
 
 
 def _default_process(argv: list[str], cwd: Path | None, log_path: Path) -> ManagedProcess:

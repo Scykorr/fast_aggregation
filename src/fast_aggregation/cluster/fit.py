@@ -122,6 +122,9 @@ def assert_fits(
     have = sum(device.memory_mb for device in plan.devices) + max(0.0, float(credit_mb or 0))
     if need.total_mb > have:
         extra = f" {breakdown}" if breakdown else ""
+        missed = [item for item in plan.warnings if "не вошёл в план" in item]
+        if missed:
+            extra += " Пропущены: " + "; ".join(missed)
         raise PlacementError(
             f"Нужно около {need.total_mb:.0f} МиБ (веса {need.weight_mb:.0f} + KV {need.kv_mb:.0f}), "
             f"в плане свободно {have:.0f} МиБ.{extra} Уменьшите контекст, возьмите квантование плотнее "

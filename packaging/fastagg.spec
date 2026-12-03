@@ -25,6 +25,8 @@ hidden += [
     "PIL.Image",
     "PIL.ImageDraw",
     "psutil",
+    "encodings.cp866",
+    "encodings.cp1251",
     "httpx",
     "h11",
     "uvicorn.logging",

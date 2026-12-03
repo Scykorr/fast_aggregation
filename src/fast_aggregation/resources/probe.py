@@ -50,6 +50,7 @@ class RawOutputs:
     rocm_present: bool = False
     sysfs_gpus: list[GpuDevice] = field(default_factory=list)
     macos_gpus: list[GpuDevice] = field(default_factory=list)
+    nvml_gpus: list[GpuDevice] = field(default_factory=list)
 
 
 def probe_machine(
@@ -87,6 +88,55 @@ def probe_machine(
     return attach_runtime_health(resources)
 
 
+def _resolved(runner: object, args: list[str]) -> list[str]:
+    command = list(args)
+    resolve = getattr(runner, "resolve", None)
+    if command and callable(resolve):
+        found = resolve(command[0])
+        if found:
+            command[0] = found
+    return command
+
+
+def read_nvml() -> tuple[str, list[GpuDevice]]:
+    """Запасной опрос GPU, если nvidia-smi не запустился. Модуль необязателен."""
+
+    try:
+        import pynvml
+    except ImportError:
+        return "pynvml не установлен", []
+    try:
+        pynvml.nvmlInit()
+    except Exception as exc:
+        return f"NVML: {exc}", []
+    devices: list[GpuDevice] = []
+    try:
+        count = int(pynvml.nvmlDeviceGetCount())
+        for index in range(count):
+            handle = pynvml.nvmlDeviceGetHandleByIndex(index)
+            name = pynvml.nvmlDeviceGetName(handle)
+            if isinstance(name, bytes):
+                name = name.decode("utf-8", "replace")
+            memory = pynvml.nvmlDeviceGetMemoryInfo(handle)
+            devices.append(
+                GpuDevice(
+                    name=str(name),
+                    vendor="nvidia",
+                    vram_total_mb=int(memory.total // (1024 * 1024)),
+                    vram_free_mb=int(memory.free // (1024 * 1024)),
+                    source="nvml",
+                )
+            )
+    except Exception as exc:
+        return f"NVML: {exc}", devices
+    finally:
+        try:
+            pynvml.nvmlShutdown()
+        except Exception:
+            pass
+    return "nvml ответил", devices
+
+
 def collect_outputs(
     runner: SubprocessRunner,
     system: str,
@@ -95,7 +145,7 @@ def collect_outputs(
     sysfs_root: Path | None,
 ) -> RawOutputs:
     raw = RawOutputs()
-    nvidia = runner.run(NVIDIA_SMI_ARGS, timeout=8)
+    nvidia = runner.run(_resolved(runner, NVIDIA_SMI_ARGS), timeout=8)
     raw.nvidia_smi_ok = nvidia.ok
     raw.nvidia_smi = nvidia.stdout
     if nvidia.returncode == 127:
@@ -105,17 +155,26 @@ def collect_outputs(
     else:
         detail = (nvidia.stderr or nvidia.stdout or "").strip().splitlines()
         raw.nvidia_smi_detail = detail[-1] if detail else f"nvidia-smi код {nvidia.returncode}"
+    if not nvidia.ok:
+        detail, nvml_gpus = read_nvml()
+        raw.nvml_gpus = nvml_gpus
+        if nvml_gpus:
+            raw.nvidia_smi_ok = True
+            raw.nvidia_smi_detail = detail
 
     if system == "Windows":
         script = POWERSHELL_INVENTORY.replace("\n", "; ")
         completed = runner.run(
-            [
+            _resolved(
+                runner,
+                [
                 "powershell.exe",
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
                 "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " + script,
-            ],
+                ],
+            ),
             timeout=20,
         )
         if completed.ok:
@@ -155,7 +214,9 @@ def assemble_resources(
     ram_available_mb: int,
     vulkan_dll: bool,
 ) -> MachineResources:
-    nvidia_gpus = parse_nvidia_smi(raw.nvidia_smi) if raw.nvidia_smi_ok else []
+    nvidia_gpus = parse_nvidia_smi(raw.nvidia_smi) if raw.nvidia_smi_ok and raw.nvidia_smi else []
+    if not nvidia_gpus and raw.nvml_gpus:
+        nvidia_gpus = list(raw.nvml_gpus)
     win32_gpus = parse_win32_video_controllers(raw.powershell) if system == "Windows" else []
     vulkan_gpus = parse_vulkan_summary(raw.vulkan_summary)
     gpus = merge_gpu_lists(nvidia_gpus, raw.macos_gpus, raw.sysfs_gpus, win32_gpus, vulkan_gpus)
@@ -219,7 +280,7 @@ def read_cpu(
     if system == "Linux":
         model = _linux_cpu_model()
     elif system == "Windows":
-        model = parse_cpu_name_text(powershell_text) or ""
+        model = parse_cpu_name_text(powershell_text) or platform.processor() or ""
     elif system == "Darwin":
         completed = runner.run(["sysctl", "-n", "machdep.cpu.brand_string"], timeout=5)
         if completed.ok:
