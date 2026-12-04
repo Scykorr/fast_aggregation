@@ -159,6 +159,7 @@ class CoordinatorService:
             paired=bool(payload["paired"]) if "paired" in payload else None,
             summary=str(payload.get("summary") or "") or None,
             version=str(payload["version"]) if payload.get("version") else None,
+            mac=str(payload.get("mac") or "") or None,
         )
 
     def add_manual(self, address: str) -> dict:
@@ -195,6 +196,15 @@ class CoordinatorService:
             queue = GenerationQueue()
             self._gen_queue = queue
         return queue
+
+    def tune_queue(self) -> None:
+        queue = self.generation_queue()
+        if self.uses_replicas():
+            replicas = getattr(self, "_replicas", []) or []
+            ready = [item for item in replicas if item.get("state") == "available"]
+            queue.limit = max(1, len(ready) or len(replicas) or 1)
+        else:
+            queue.limit = 1
 
     def _nodes_after_aux(self):
         from dataclasses import replace
@@ -642,6 +652,209 @@ class CoordinatorService:
                     redact(json.dumps({"name": node.get("label") or node.get("name"), "host": node.get("host"), "version": node.get("version"), "last_error": node.get("last_error"), "reach": node.get("reach"), "rpc": node.get("rpc")}, ensure_ascii=False)),
                 )
         return buffer.getvalue()
+
+    def documents_view(self) -> list[dict]:
+        rows = []
+        for item in self._doc_store():
+            rows.append({"file": item.get("file"), "chunks": len(item.get("chunks") or [])})
+        return rows
+
+    def ingest_document(self, name: str, data: bytes) -> dict:
+        from fast_aggregation.cluster.documents import chunk_document, extract_text
+
+        safe = Path(name).name
+        suffix = safe.lower().rsplit(".", 1)[-1]
+        if suffix not in {"pdf", "txt", "md", "docx"}:
+            raise FastAggError("Нужен файл PDF, TXT, MD или DOCX")
+        pages = extract_text(safe, data)
+        chunks = chunk_document(safe, pages)
+        if not chunks:
+            raise FastAggError("В файле нет текста")
+        vectors = self._embed_texts([chunk["text"] for chunk in chunks])
+        if len(vectors) != len(chunks):
+            raise FastAggError("Эмбеддинг вернул не все фрагменты")
+        store = [item for item in self._doc_store() if item.get("file") != safe]
+        store.append({"file": safe, "chunks": chunks, "vectors": vectors})
+        self._write_docs(store)
+        return {"file": safe, "pages": len(pages), "chunks": len(chunks)}
+
+    def document_context(self, query: str, k: int = 4) -> dict:
+        from fast_aggregation.cluster.documents import apply_rerank, citation_block, top_chunks
+
+        chunks: list[dict] = []
+        vectors: list[list[float]] = []
+        for item in self._doc_store():
+            chunks.extend(item.get("chunks") or [])
+            vectors.extend(item.get("vectors") or [])
+        if not chunks:
+            return {"chunks": [], "prompt": ""}
+        query_vector = self._embed_texts([query])[0]
+        picked = top_chunks(query_vector, chunks, vectors, k=8)
+        hook = getattr(self, "_reranker", None)
+        if hook is not None:
+            picked = apply_rerank(picked, hook(query, [row["text"] for row in picked]))
+        else:
+            try:
+                from fast_aggregation.api.bridge import _proxy_role
+
+                picked = apply_rerank(picked, _proxy_role(self, "rerank", {"query": query, "documents": [row["text"] for row in picked]}, "rerank"))
+            except Exception:
+                pass
+        top = picked[: max(1, k)]
+        public = [
+            {"file": row.get("file"), "page": row.get("page"), "text": row.get("text"), "score": row.get("score")}
+            for row in top
+        ]
+        return {"chunks": public, "prompt": citation_block(public)}
+
+    def _doc_store(self) -> list:
+        import json
+
+        cached = getattr(self, "_documents", None)
+        if isinstance(cached, list):
+            return cached
+        path = self.data_dir / "documents.json"
+        if not path.is_file():
+            self._documents = []
+            return self._documents
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = []
+        self._documents = data if isinstance(data, list) else []
+        return self._documents
+
+    def _write_docs(self, store: list) -> None:
+        import json
+
+        self._documents = store
+        (self.data_dir / "documents.json").write_text(json.dumps(store, ensure_ascii=False), encoding="utf-8")
+
+    def _embed_texts(self, texts: list[str]) -> list[list[float]]:
+        hook = getattr(self, "_embedder", None)
+        if hook is not None:
+            return hook(texts)
+        from fast_aggregation.api.bridge import _proxy_role
+
+        return _proxy_role(self, "embedding", {"input": texts}, "embeddings")
+
+    def api_keys_view(self) -> list[dict]:
+        from fast_aggregation.cluster.apikeys import public_key
+
+        return [public_key(item) for item in self._load_api_keys()]
+
+    def create_api_key(self, name: str) -> dict:
+        from fast_aggregation.cluster.apikeys import new_key, public_key
+
+        raw, record = new_key(name)
+        rows = self._load_api_keys()
+        rows.append(record)
+        self._write_api_keys(rows)
+        shown = public_key(record)
+        shown["key"] = raw
+        return shown
+
+    def revoke_api_key(self, key_id: str) -> dict:
+        rows = [item for item in self._load_api_keys() if item.get("id") != key_id]
+        self._write_api_keys(rows)
+        return {"keys": self.api_keys_view()}
+
+    def authorize_api(self, header: str | None) -> bool:
+        from fast_aggregation.cluster.apikeys import match_key
+
+        keys = self._load_api_keys()
+        if not keys:
+            return True
+        if not header or not header.lower().startswith("bearer "):
+            return False
+        token = header.split(" ", 1)[1].strip()
+        if self.token and token == self.token:
+            return True
+        return match_key(keys, token) is not None
+
+    def _load_api_keys(self) -> list[dict]:
+        import json
+
+        path = self.data_dir / "api-keys.json"
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        return data if isinstance(data, list) else []
+
+    def _write_api_keys(self, rows: list) -> None:
+        import json
+
+        (self.data_dir / "api-keys.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def openai_models(self) -> dict:
+        active = self.active_model() or {}
+        name = str(active.get("name") or "local")
+        return {"object": "list", "data": [{"id": name, "object": "model", "owned_by": "fastagg"}]}
+
+    def compare_placement_modes(self) -> dict:
+        from fast_aggregation.cluster.modebench import compare_modes
+
+        nodes = self.registry.public_nodes()
+        speeds = [float(node["bandwidth_mbps"]) for node in nodes if node.get("bandwidth_mbps")]
+        link = min(speeds) if speeds else None
+        devices = self.plan.devices if self.plan is not None else []
+        node_ids = {device.node_id for device in devices}
+        biggest = 0
+        per_node: dict[str, int] = {}
+        for device in devices:
+            per_node[device.node_id] = per_node.get(device.node_id, 0) + int(device.memory_mb or 0)
+            biggest = max(biggest, per_node[device.node_id])
+        model = self.active_model() or {}
+        need = float(model.get("need_mib") or 0)
+        replica_possible = bool(biggest and (not need or biggest >= need)) or len(node_ids) <= 1
+        bench = self.bench_view() if hasattr(self, "bench_view") else {}
+        latest = bench.get("latest") if isinstance(bench, dict) and isinstance(bench.get("latest"), dict) else {}
+        result_row = latest.get("result") if isinstance(latest.get("result"), dict) else latest
+        single = float(result_row.get("generation_tps") or result_row.get("tokens_per_second") or 25)
+        ttft = float(result_row.get("ttft_ms") or 400)
+        result = compare_modes(
+            single_tps=single,
+            single_ttft_ms=ttft,
+            link_mbps=link,
+            embd=4096,
+            nodes=max(1, len(node_ids) or len(nodes) or 1),
+            replica_possible=replica_possible,
+        )
+        self._mode_compare = result
+        return result
+
+    def quant_advice(self, models: list[dict], usable_mib: int, ctx: int = 4096) -> list[dict]:
+        from fast_aggregation.cluster.quants import suggest_quants
+
+        return suggest_quants(models, usable_mib, ctx=ctx)
+
+    def wake_node(self, node_id: str, automatic: bool = False) -> dict:
+        tracked = self.registry.get(node_id)
+        if tracked is None:
+            if automatic:
+                return {"sent": False, "detail": ""}
+            raise FastAggError("Узел не найден")
+        if not tracked.mac:
+            if automatic:
+                return {"sent": False, "detail": ""}
+            raise FastAggError("MAC этого компьютера ещё не известен. Он запоминается, когда узел отвечает в первый раз.")
+        import time
+
+        stamps = getattr(self, "_wol_at", None)
+        if not isinstance(stamps, dict):
+            stamps = {}
+            self._wol_at = stamps
+        now = time.time()
+        if automatic and now - float(stamps.get(node_id) or 0) < 30:
+            return {"sent": False, "detail": "Пакет уже отправлялся недавно"}
+        from fast_aggregation.cluster.wol import send_magic
+
+        send_magic(tracked.mac)
+        stamps[node_id] = now
+        return {"sent": True, "mac": tracked.mac, "detail": f"Пакет пробуждения отправлен на {tracked.name}"}
 
     def installer_file(self) -> Path | None:
         from fast_aggregation.cluster.program_update import local_installer
@@ -1403,6 +1616,8 @@ class CoordinatorService:
             "program_update": self.program_update_status(),
             "cluster_update": self.cluster_update_view(),
             "cluster_panel": self.cluster_panel(),
+            "mode_compare": getattr(self, "_mode_compare", None),
+            "documents": self.documents_view(),
             "route_warnings": self._route_warnings(),
             "recovery": self.recovery_view(),
             "commit": self.source_commit(),
@@ -3017,6 +3232,8 @@ class CoordinatorService:
                 shown = reason.get("text") or message
                 self.registry.mark_error(node.node_id, shown)
                 self.registry.upsert_details(node.node_id, reach=reason, seen=False)
+                if reason.get("code") == "network":
+                    self.wake_node(node.node_id, automatic=True)
                 tracked = self.registry.get(node.node_id)
                 if tracked is not None and tracked.resources is None:
                     self.registry.upsert_details(node.node_id, resource_error=shown, seen=False)

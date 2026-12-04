@@ -196,6 +196,7 @@ class NodeService:
             "http_port": self.settings.http_port,
             "rpc_port": self.settings.rpc_port,
             "hostname": platform.node() or self.settings.name,
+            "mac": _local_mac(),
             "preferred_backend": self.settings.preferred_backend,
             "resources": self.resources.to_dict(),
             "probe_error": self.probe_error,
@@ -546,6 +547,15 @@ def endpoint_from_log(lines: list[str]) -> str:
         if match:
             return f"{match.group(1)}:{match.group(2)}"
     return ""
+
+
+def _local_mac() -> str:
+    try:
+        from fast_aggregation.netinfo import hardware_mac
+
+        return hardware_mac()
+    except OSError:
+        return ""
 
 
 def _rpc_failed(lines: list[str]) -> bool:

@@ -148,6 +148,24 @@ def guess_advertise_host() -> str:
     return host
 
 
+def hardware_mac() -> str:
+    """MAC первого обычного интерфейса. Пустая строка, если его не видно."""
+
+    from fast_aggregation.cluster.wol import normalize_mac
+
+    for name, addresses in psutil.net_if_addrs().items():
+        if _skip_interface(name):
+            continue
+        for address in addresses:
+            family = getattr(address, "family", None)
+            if family not in {psutil.AF_LINK, getattr(socket, "AF_PACKET", None)}:
+                continue
+            cleaned = normalize_mac(address.address or "")
+            if cleaned:
+                return cleaned
+    return ""
+
+
 def local_ipv4_addresses() -> list[str]:
     found: list[str] = []
     for name, addresses in psutil.net_if_addrs().items():

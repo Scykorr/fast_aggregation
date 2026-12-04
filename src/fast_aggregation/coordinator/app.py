@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from fast_aggregation.constants import DEFAULT_VRAM_RESERVE_MB
@@ -291,6 +291,47 @@ def create_coordinator_app(
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/documents")
+    async def documents_upload(request: Request) -> dict:
+        name = request.headers.get("x-file-name") or "file.txt"
+        data = await request.body()
+        if not data:
+            raise HTTPException(status_code=400, detail="Нужен файл")
+        try:
+            return service.ingest_document(name, data)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/documents/context")
+    def documents_context(body: dict) -> dict:
+        try:
+            return service.document_context(str(body.get("query") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/keys")
+    def keys_list() -> dict:
+        return {"keys": service.api_keys_view()}
+
+    @app.post("/api/keys")
+    def keys_create(body: dict) -> dict:
+        return service.create_api_key(str(body.get("name") or ""))
+
+    @app.delete("/api/keys/{key_id}")
+    def keys_revoke(key_id: str) -> dict:
+        return service.revoke_api_key(key_id)
+
+    @app.post("/api/bench/modes")
+    def bench_modes() -> dict:
+        return service.compare_placement_modes()
+
+    @app.post("/api/nodes/wake")
+    def wake(body: dict) -> dict:
+        try:
+            return service.wake_node(str(body.get("node_id") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/diagnostics")
     def diagnostics() -> Response:
         payload = service.diagnostics_zip()
@@ -348,10 +389,17 @@ def create_coordinator_app(
 
     @app.get("/api/models")
     def models(ctx: int = 4096, allow_cpu: bool = False, reserve_mb: int = DEFAULT_VRAM_RESERVE_MB) -> dict:
+        rows = service.list_local_models(ctx, allow_cpu, reserve_mb)
+        usable = sum(int(device.get("memory_mb") or 0) for device in ((service.plan.to_dict() if service.plan else {}).get("devices") or []))
+        if not usable:
+            for node in service.registry.public_nodes():
+                for gpu in ((node.get("resources") or {}).get("gpus") or []):
+                    usable += int(gpu.get("vram_total_mb") or 0)
         return {
             "directory": str(service.models_dir) if service.models_dir else None,
             "directories": [str(folder) for folder in service.model_folders()],
-            "models": service.list_local_models(ctx, allow_cpu, reserve_mb),
+            "models": rows,
+            "advice": service.quant_advice([{"name": row.get("name"), "size_mib": row.get("size_mib")} for row in rows], usable, ctx),
         }
 
     @app.get("/api/models/hf/token")
@@ -586,26 +634,52 @@ def create_coordinator_app(
 
     @app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
     async def proxy_openai(path: str, request: Request) -> StreamingResponse:
+        if not service.authorize_api(request.headers.get("authorization")):
+            raise HTTPException(status_code=401, detail="Нужен ключ API. Создайте его на странице «Интеграции / API».")
+        if path == "models" and request.method == "GET":
+            return JSONResponse(service.openai_models())
+        if path == "embeddings" and request.method == "POST":
+            try:
+                payload = await request.json()
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Нужен JSON") from exc
+            raw = payload.get("input") if isinstance(payload, dict) else None
+            texts = [raw] if isinstance(raw, str) else [str(item) for item in raw or []]
+            try:
+                vectors = service._embed_texts(texts)
+            except Exception as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            return JSONResponse(
+                {
+                    "object": "list",
+                    "data": [{"object": "embedding", "index": index, "embedding": vector} for index, vector in enumerate(vectors)],
+                }
+            )
         if service.phase != "running":
             raise HTTPException(
                 status_code=503,
                 detail="Кластер не запущен. На вкладке «Модели» выберите локальный GGUF и нажмите «Запустить».",
             )
         queue = service.generation_queue()
+        service.tune_queue()
+        client_name = (request.headers.get("x-fastagg-client") or "браузер")[:40]
+        chat_post = request.method in {"POST", "PUT", "PATCH"} and path in {"chat/completions", "completions"}
         replica_id = None
+        needs_slot = chat_post
+        if needs_slot and not queue.acquire(client_name):
+            raise HTTPException(status_code=429, detail=queue.full_message(), headers={"Retry-After": "2"})
+        if needs_slot:
+            service.note_chat(True)
         if service.uses_replicas():
             replica = service.acquire_replica()
             if replica is None:
+                if needs_slot:
+                    service.note_chat(False)
+                    queue.release(client_name)
                 raise HTTPException(status_code=503, detail="Нет доступной реплики. Узел недоступен или копия модели не готова.")
             replica_id = str(replica["node_id"])
             url = f"http://{replica['host']}:{replica['port']}/v1/{path}"
-            needs_slot = False
         else:
-            needs_slot = request.method in {"POST", "PUT", "PATCH"}
-            if needs_slot and not queue.acquire():
-                raise HTTPException(status_code=429, detail="Очередь генерации заполнена", headers={"Retry-After": "2"})
-            if needs_slot:
-                service.note_chat(True)
             url = f"http://127.0.0.1:{service.engine_port}/v1/{path}"
         body = await request.body()
         if path in {"chat/completions", "completions"} and body:
@@ -633,6 +707,9 @@ def create_coordinator_app(
                 service.fail_replica(replica_id, "недоступен")
                 nxt = service.acquire_replica()
                 if nxt is None:
+                    if needs_slot:
+                        service.note_chat(False)
+                        queue.release(client_name)
                     raise HTTPException(status_code=503, detail=f"Реплика недоступна: {exc}") from exc
                 replica_id = str(nxt["node_id"])
                 url = f"http://{nxt['host']}:{nxt['port']}/v1/{path}"
@@ -645,11 +722,14 @@ def create_coordinator_app(
                 except httpx.HTTPError as again:
                     await client.aclose()
                     service.fail_replica(replica_id, "недоступен")
+                    if needs_slot:
+                        service.note_chat(False)
+                        queue.release(client_name)
                     raise HTTPException(status_code=503, detail=f"Реплики недоступны: {again}") from again
             else:
                 if needs_slot:
                     service.note_chat(False)
-                    queue.release()
+                    queue.release(client_name)
                 raise HTTPException(status_code=502, detail=f"llama-server недоступен: {exc}") from exc
 
         async def chunks() -> AsyncIterator[bytes]:
@@ -665,7 +745,7 @@ def create_coordinator_app(
                     service.release_replica(replica_id)
                 if needs_slot:
                     service.note_chat(False)
-                    queue.release()
+                    queue.release(client_name)
 
         media = upstream.headers.get("content-type")
         return StreamingResponse(chunks(), status_code=upstream.status_code, media_type=media)
