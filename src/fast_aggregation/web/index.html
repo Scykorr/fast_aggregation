@@ -1,0 +1,1460 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>fastagg</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #10140f;
+      --panel: #1a2118;
+      --line: #2d3a2a;
+      --text: #e7f0e2;
+      --muted: #9aab96;
+      --ok: #8fce6a;
+      --warn: #e2c16b;
+      --bad: #e07a6a;
+      --accent: #c6f27a;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 15px/1.45 "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); }
+    header { display: flex; justify-content: space-between; gap: 16px; align-items: flex-end; padding: 16px 20px; border-bottom: 1px solid var(--line); }
+    h1 { margin: 0; font-size: 22px; }
+    h2 { margin: 0 0 12px; font-size: 16px; }
+    nav { display: flex; gap: 8px; padding: 12px 20px 0; }
+    nav button { background: transparent; color: var(--text); border: 1px solid var(--line); }
+    nav button.active { background: var(--accent); color: #17200f; border-color: var(--accent); }
+    main { padding: 16px 20px 32px; }
+    .panel { display: none; }
+    .panel.on { display: grid; gap: 16px; }
+    section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
+    .card { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+    .card b { display: block; font-size: 20px; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 8px 6px; vertical-align: top; border-bottom: 1px solid var(--line); }
+    th { color: var(--muted); font-size: 12px; }
+    .muted { color: var(--muted); }
+    .ok { color: var(--ok); }
+    .bad { color: var(--bad); }
+    .warn { color: var(--warn); }
+    .phase { font-weight: 700; }
+    .phase.running { color: var(--ok); }
+    .phase.error { color: var(--bad); }
+    form, .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+    label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+    input, select, textarea { background: #0e130d; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+    textarea { width: 100%; min-height: 72px; resize: vertical; }
+    button { background: var(--accent); color: #17200f; border: 0; border-radius: 8px; padding: 8px 12px; font-weight: 700; cursor: pointer; }
+    button.ghost { background: transparent; color: var(--text); border: 1px solid var(--line); }
+    button:disabled { opacity: .55; cursor: wait; }
+    .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--bad); }
+    .dot.on { background: var(--ok); }
+    .chat-layout { display: grid; grid-template-columns: 220px 1fr; gap: 12px; min-height: 420px; }
+    .chats button { display: block; width: 100%; text-align: left; margin-bottom: 6px; }
+    .chat-row { display: flex; gap: 4px; align-items: center; }
+    .chat-row button[data-rename], .chat-row button[data-delete] { width: auto; }
+    .messages { display: flex; flex-direction: column; gap: 8px; max-height: 480px; overflow: auto; }
+    .bubble pre { background: #0e130d; padding: 8px; overflow: auto; border-radius: 8px; }
+    .bubble table { border-collapse: collapse; }
+    .bubble td, .bubble th { border: 1px solid #2d3a2a; padding: 4px 6px; }
+    .tok { color: #c6f27a; }
+    .msg-tools { display: flex; gap: 6px; align-items: center; }
+    .stat { color: #9aaa93; font-size: 12px; }
+    .codebox { margin: 8px 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; white-space: normal; }
+    .code-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 4px 8px; background: #182016; }
+    .codebox pre { margin: 0; max-height: 240px; }
+    .drop { border: 1px dashed var(--line); border-radius: 10px; padding: 10px; margin: 8px 0; }
+    .bubble { border-radius: 10px; padding: 8px 10px; white-space: normal; }
+    .bubble .body { white-space: pre-wrap; }
+    #composer { position: sticky; bottom: 0; background: var(--panel); padding-top: 8px; }
+    .bubble.user { background: #243024; }
+    .bubble.assistant { background: #121812; border: 1px solid var(--line); }
+    pre { white-space: pre-wrap; background: #0e130d; border-radius: 8px; padding: 10px; margin: 8px 0 0; max-height: 220px; overflow: auto; }
+    .pair code, .pair input { font-family: ui-monospace, Consolas, monospace; }
+    .bar { height: 10px; background: #0e130d; border-radius: 6px; overflow: hidden; margin: 8px 0; }
+    .bar span { display: block; height: 100%; width: 0; background: var(--accent); }
+    .qr { display: inline-block; background: #fff; line-height: 0; }
+    .qr svg { display: block; background: #fff; filter: none; image-rendering: pixelated; image-rendering: crisp-edges; }
+    footer { padding: 8px 20px 20px; }
+    #hf-choices { display: grid; gap: 8px; margin-top: 10px; }
+    @media (max-width: 800px) {
+      header, nav, main { padding-left: 10px; padding-right: 10px; }
+      nav { flex-wrap: wrap; }
+      nav button, button { min-height: 44px; }
+      .chat-layout { grid-template-columns: 1fr; }
+      .messages { max-height: none; }
+      textarea, input, select { font-size: 16px; }
+      table { display: block; overflow-x: auto; }
+      h1 { font-size: 18px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>fastagg <span id="header-version" class="muted"></span></h1>
+      <div id="active-model" class="muted"></div>
+      <div class="muted">Локальный кластер. Интерфейс не ходит в интернет.</div>
+    </div>
+    <div>Состояние: <span id="phase" class="phase">…</span><div id="pair" class="muted"></div><div id="deploy-box" hidden></div></div>
+  </header>
+  <nav>
+    <button type="button" data-tab="overview" class="active">Обзор</button>
+    <button type="button" data-tab="nodes">Узлы</button>
+    <button type="button" data-tab="models">Модели</button>
+    <button type="button" data-tab="chat">Чат</button>
+    <button type="button" data-tab="api">Интеграции</button>
+  </nav>
+  <p id="version-warn" class="warn" hidden></p>
+  <main>
+    <div id="overview" class="panel on">
+      <section class="pair">
+        <h2>Подключить узел</h2>
+        <div class="pair-body"><p class="muted">Код и ссылка появятся здесь.</p></div>
+      </section>
+      <section>
+        <h2>Состояние кластера</h2>
+        <div id="cluster-live" class="muted">Ждём снимок узлов.</div>
+        <button type="button" id="diagnostics" class="ghost">Собрать диагностику</button>
+      </section>
+      <section>
+        <h2>Ёмкость кластера</h2>
+        <div id="cards" class="cards"></div>
+        <div id="notes" class="muted"></div>
+      </section>
+      <section>
+        <h2>Реплики</h2>
+        <div id="replicas" class="muted">Режим одной копии на узел не выбран.</div>
+      </section>
+      <section>
+        <h2>Где лежат слои</h2>
+        <div id="layers">Модель не запущена.</div>
+        <div id="speed" class="muted"></div>
+      </section>
+      <section>
+        <h2>Обновления</h2>
+        <div id="update-banner" class="warn" hidden></div>
+        <div id="update-table" class="muted">Версии появятся после загрузки.</div>
+        <p>
+          <button type="button" id="check-updates">Проверить обновления</button>
+          <button type="button" id="roll-updates" class="ghost" disabled>Обновить кластер</button>
+        </p>
+        <div id="update-history" class="muted"></div>
+      </section>
+      <section>
+        <h2>Что программа сделала сама</h2>
+        <div id="recovery"><p class="muted">Пока автоисправление ничего не записывало.</p></div>
+        <button type="button" id="update-btn" class="ghost">Обновить</button>
+        <div id="update-msg" class="muted"></div>
+      </section>
+      <section>
+        <h2>Журнал llama-server</h2>
+        <pre id="log">Процесс ещё не запускался.</pre>
+      </section>
+    </div>
+    <div id="nodes" class="panel">
+      <section>
+        <h2>Узлы</h2>
+        <div id="node-table">Загрузка…</div>
+        <form id="manual">
+          <label>Подключить по адресу<input id="address" type="text" placeholder="192.168.1.20:47000" /></label>
+          <button type="submit">Подключить</button>
+        </form>
+        <section class="pair">
+          <h2>Подключить узел</h2>
+          <div class="pair-body"><p class="muted">Код и ссылка появятся здесь.</p></div>
+        </section>
+        <form id="scan-form">
+          <label>Скан подсети<input id="cidr" type="text" placeholder="10.32.237.0/24" /></label>
+          <button type="submit" class="ghost">Сканировать</button>
+        </form>
+        <div id="scan-box" class="muted"></div>
+        <div id="node-msg" class="bad"></div>
+      </section>
+    </div>
+    <div id="models" class="panel">
+      <section>
+        <h2>Что поместится</h2>
+        <form id="ctx-form">
+          <label>Контекст
+            <select id="ctx-preset">
+              <option value="4096">4k</option>
+              <option value="8192">8k</option>
+              <option value="16384">16k</option>
+              <option value="32768">32k</option>
+              <option value="custom">свой</option>
+            </select>
+          </label>
+          <label>Свой контекст<input id="ctx" type="number" min="256" step="256" value="4096" /></label>
+          <label>Сжатие KV-кэша
+            <select id="kv-cache">
+              <option value="f16">выкл</option>
+              <option value="q8_0">q8_0</option>
+              <option value="q4_0">q4_0, эксперимент</option>
+            </select>
+          </label>
+          <label>Размещение
+            <select id="placement">
+              <option value="auto">Если влезает на одну машину — держать там</option>
+              <option value="split">Разделить между узлами</option>
+              <option value="replica">Копия на каждом узле</option>
+            </select>
+          </label>
+          <p class="muted">Одна машина быстрее для одного диалога. Разрез нужен, когда модель не влезает в одну карту. Копии дают больше одновременных запросов; пока поднимается одна копия, если файл модели есть только на координаторе.</p>
+          <p id="kv-hint" class="muted"></p>
+          <p><button type="button" id="compare-modes" class="ghost">Сравнить разделение и копии</button></p>
+          <div id="mode-compare" class="muted"></div>
+          <label>CPU-узлы<input id="allow-cpu" type="checkbox" /></label>
+          <button type="submit" class="ghost">Пересчитать</button>
+        </form>
+        <div id="recs"></div>
+      </section>
+      <section>
+        <h2>Скачать модель</h2>
+        <p class="muted">Интернет нужен только для этой загрузки. Вставьте ссылку на файл .gguf или на репозиторий, затем выберите квантование. Токен нужен лишь для закрытых моделей и хранится на этом компьютере.</p>
+        <form id="pull-form">
+          <label>Ссылка<input id="hf-url" type="text" placeholder="организация/модель или ссылка на файл .gguf" /></label>
+          <label>Токен, если модель закрытая<input id="hf-token" type="password" autocomplete="off" /></label>
+          <button type="submit">Показать файлы</button>
+        </form>
+        <div id="hf-choices"></div>
+        <div id="pull-box"></div>
+        <div id="pull-msg" class="bad"></div>
+      </section>
+      <section>
+        <h2>Локальные GGUF</h2>
+        <form id="models-dir-form">
+          <label>Папки моделей, по одной в строке<textarea id="models-dirs" rows="3" placeholder="C:\models&#10;D:\models"></textarea></label>
+          <label>Куда качать<input id="models-dir-input" type="text" placeholder="D:\models" /></label>
+          <button type="submit" class="ghost">Сохранить папку</button>
+        </form>
+        <p id="net-box" class="muted"></p>
+        <form id="adapter-form">
+          <label>Сетевой интерфейс<input id="adapter-ip" placeholder="10.32.237.25" /></label>
+          <button type="submit" class="ghost">Этот интерфейс</button>
+        </form>
+        <p id="models-dir" class="muted">Папка моделей координатора. Её можно сменить флагом --models-dir.</p>
+        <div id="file-msg" class="bad"></div>
+        <div id="files">Папка не задана.</div>
+      </section>
+    </div>
+    <div id="api" class="panel">
+      <section>
+        <h2>Интеграции / API</h2>
+        <p class="muted">Порт для RAG на этой же машине. Из Docker адрес подставляется сам.</p>
+        <div id="rag-banner" class="warn" hidden></div>
+        <p>
+          <button type="button" id="role-embed">Эмбеддинги (bge-m3-Q8_0)</button>
+          <button type="button" id="role-rerank" class="ghost">Реранкер (bge-reranker-v2-m3-Q8_0)</button>
+          <button type="button" id="program-update" class="ghost">Обновить программу</button>
+        </p>
+        <p id="role-job" class="muted"></p>
+        <div id="api-box">Загрузка…</div>
+      </section>
+      <section>
+        <h2>Ключи для Continue и скриптов</h2>
+        <p class="muted">Страница координатора открывается без ключа. Ключ нужен программам, которые ходят в /v1. Секрет показывается один раз.</p>
+        <form id="key-form">
+          <label>Имя<input id="key-name" placeholder="ноутбук" /></label>
+          <button type="submit">Создать ключ</button>
+        </form>
+        <div id="key-once" class="warn"></div>
+        <div id="key-list"></div>
+        <pre id="api-example"></pre>
+      </section>
+      <section>
+        <h2>RAG-5060</h2>
+        <p class="muted">Папка проекта на Windows. Путь для WSL считается сам. Адрес для контейнера: <span id="rag-docker"></span></p>
+        <form id="rag-form">
+          <label>Папка проекта<input id="rag-path" type="text" placeholder="D:\RAG 5060" /></label>
+          <label>Дистрибутив WSL<input id="rag-distro" type="text" placeholder="Ubuntu-24.04" /></label>
+          <label>Работать через кластер<input id="rag-cluster" type="checkbox" /></label>
+          <label>Запускать RAG вместе с агрегатором<input id="rag-auto" type="checkbox" /></label>
+          <button type="submit">Сохранить</button>
+        </form>
+        <p>
+          <button type="button" id="rag-up" class="ghost">Запустить</button>
+          <button type="button" id="rag-down" class="ghost">Остановить</button>
+          <button type="button" id="rag-local" class="ghost">Вернуть локальный Ollama</button>
+        </p>
+        <p id="rag-status" class="muted">Статус появится после сохранения.</p>
+        <pre id="rag-log"></pre>
+      </section>
+    </div>
+    <div id="chat" class="panel">
+      <section>
+        <div class="chat-layout">
+          <div>
+            <button type="button" id="new-chat">Новый диалог</button>
+            <div id="chat-list" class="chats"></div>
+          </div>
+          <div>
+            <div id="queue-line" class="muted"></div>
+            <div id="messages" class="messages"></div>
+            <div id="drop" class="drop">Перетащите сюда PDF, TXT, MD или DOCX. <input id="attach" type="file" accept=".pdf,.txt,.md,.docx" multiple /></div>
+            <div id="doc-list" class="muted"></div>
+            <form id="preset-form">
+              <label>Системная подсказка<textarea id="preset-system" rows="2"></textarea></label>
+              <label>Температура<input id="preset-temperature" type="number" step="0.1" value="0.7" /></label>
+              <label>top_p<input id="preset-top-p" type="number" step="0.05" value="0.9" /></label>
+              <label>Макс. токенов<input id="preset-max" type="number" value="1024" /></label>
+              <label>Контекст<input id="preset-ctx" type="number" value="4096" /></label>
+              <button type="submit" class="ghost">Сохранить для этой модели</button>
+            </form>
+            <form id="composer">
+              <textarea id="prompt" placeholder="Сообщение"></textarea>
+              <button type="submit" id="send">Отправить</button>
+              <button type="button" id="stop" class="ghost" disabled>Стоп</button>
+              <button type="button" id="retry" class="ghost">Повторить</button>
+              <button type="button" id="export-chat" class="ghost">Скачать .md</button>
+            </form>
+            <div id="chat-msg" class="muted"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+  <script>
+    const $ = (id) => document.querySelector(id);
+    let state = {nodes: [], phase: "idle", plan: null, engine: null};
+    let capacity = null;
+    let engine = {layers: [], slots: []};
+    let models = [];
+    let modelsAdvice = [];
+    function clientId() {
+      let value = localStorage.getItem("fastagg-client");
+      if (!value) {
+        value = "ui-" + Math.random().toString(36).slice(2, 8);
+        localStorage.setItem("fastagg-client", value);
+      }
+      return value;
+    }
+    const storeKey = "fastagg-chats";
+    let chats = loadChats();
+    let current = chats[0] ? chats[0].id : null;
+
+    function loadChats() {
+      try { return JSON.parse(localStorage.getItem(storeKey) || "[]"); }
+      catch (error) { return []; }
+    }
+    function saveChats() {
+      localStorage.setItem(storeKey, JSON.stringify(chats));
+      fetch("/api/chats", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({chats})}).catch(() => {});
+    }
+    fetch("/api/chats").then((response) => response.json()).then((data) => {
+      if (data.chats && data.chats.length) {
+        chats = data.chats;
+        if (!chats.find((item) => item.id === current)) current = chats[0].id;
+        renderChats();
+      }
+    }).catch(() => {});
+    let presets = {};
+    fetch("/api/presets").then((response) => response.json()).then((data) => { presets = data.presets || {}; applyPreset(); }).catch(() => {});
+    function esc(value) {
+      return String(value ?? "").replace(/[&<>"']/g, (ch) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+    }
+    function mb(value) {
+      if (value == null) return "н/д";
+      if (value >= 1024) return (value / 1024).toFixed(1) + " ГиБ";
+      return Math.round(value) + " МиБ";
+    }
+
+    document.querySelectorAll("nav button").forEach((button) => {
+      button.addEventListener("click", () => {
+        document.querySelectorAll("nav button").forEach((item) => item.classList.remove("active"));
+        document.querySelectorAll(".panel").forEach((item) => item.classList.remove("on"));
+        button.classList.add("active");
+        $("#" + button.dataset.tab).classList.add("on");
+      });
+    });
+
+    function render() {
+      const shown = state.fastagg_version || state.version || "";
+      const active = $("#active-model");
+      if (active) {
+        const model = state.phase === "running" ? state.active_model : null;
+        active.textContent = model && model.name && model.running ? ("Модель: " + model.name + (model.ctx ? ", контекст " + model.ctx : "") + (model.cache_type && model.cache_type !== "f16" ? ", KV " + model.cache_type : "")) : "";
+      }
+      const ports = state.ports || {};
+      const net = $("#net-box");
+      if (net) {
+        const bits = [];
+        if (ports.dashboard) bits.push("дашборд " + ports.dashboard);
+        if (ports.api) bits.push("API " + (ports.api_bind || "") + ":" + ports.api);
+        if (ports.rpc) bits.push("RPC " + ports.rpc);
+        if (state.adapter) bits.push("адаптер " + state.adapter);
+        net.textContent = bits.join(" · ");
+        const warns = state.route_warnings || [];
+        if (warns.length) net.textContent += " " + warns.join(" ");
+      }
+      renderClusterUpdate();
+      renderClusterLive();
+      const queue = state.queue || {};
+      const line = $("#queue-line");
+      if (line) {
+        const mine = (queue.waiters || []).find((item) => item.client === clientId());
+        line.textContent = mine
+          ? "Вы " + mine.position + "-й в очереди. Активно " + (queue.active || 0) + "."
+          : "Очередь: активно " + (queue.active || 0) + ", ждёт " + (queue.waiting || 0) + ".";
+      }
+      const docs = $("#doc-list");
+      if (docs) docs.textContent = (state.documents || []).map((item) => item.file + " (" + item.chunks + ")").join(", ");
+      $("#header-version").textContent = shown;
+      $("#app-version").textContent = shown ? "fastagg " + shown : "";
+      const mismatches = (state.nodes || []).filter((node) => node.version_mismatch);
+      const warn = $("#version-warn");
+      warn.hidden = mismatches.length === 0;
+      warn.textContent = mismatches.map((node) => (node.name || node.node_id) + ": " + (node.version_detail || "другая версия")).join(" · ");
+      const deployBox = $("#deploy-box");
+      const deploy = state.deploy;
+      if (deployBox) {
+        if (deploy && deploy.stage && deploy.stage !== "idle") {
+          deployBox.hidden = false;
+          const pct = deploy.percent == null ? 0 : deploy.percent;
+          const nodes = (deploy.nodes || []).map((item) => esc(item.name || item.node_id) + " " + esc(item.status || "")).join(", ");
+          deployBox.innerHTML = "<div>" + esc(deploy.label || "") + (deploy.detail ? " — " + esc(deploy.detail) : "") + "</div>"
+            + "<div class='bar'><span style='width:" + pct + "%'></span></div>"
+            + (nodes ? "<div class='muted'>" + nodes + "</div>" : "");
+        }
+      }
+      const phase = $("#phase");
+      phase.textContent = state.phase + (state.error ? " — " + state.error : "");
+      phase.className = "phase " + (state.phase || "");
+      const pair = $("#pair");
+      pair.textContent = state.pairing && state.pairing.code
+        ? "Код сопряжения: " + state.pairing.code
+        : "";
+      if (capacity) {
+        $("#cards").innerHTML = [
+          ["Сырая VRAM", mb(capacity.raw_vram_mib)],
+          ["Сырая ОЗУ", mb(capacity.raw_ram_mib)],
+          ["Пригодно", mb(capacity.usable_mib)],
+          ["Узлов в плане", capacity.node_count],
+          ["Медленный канал", capacity.slowest_mbps == null ? "н/д" : capacity.slowest_mbps + " Мбит/с"]
+        ].map((item) => `<div class="card"><span class="muted">${esc(item[0])}</span><b>${esc(item[1])}</b></div>`).join("");
+        $("#notes").textContent = (capacity.notes || []).join(" ");
+        const localRows = (capacity.local || []).map((row) => `<tr>
+          <td>${esc(row.label)} <span class="muted">${row.size_mib != null ? row.size_mib + " МиБ" : ""}</span></td>
+          <td class="${row.fits ? "ok" : "bad"}">${row.fits ? "влезет" : "не влезет"}</td>
+          <td>${mb(row.need_mib)}</td>
+          <td>файл</td>
+          <td>${row.max_context || "—"}</td>
+        </tr>`).join("");
+        const rows = localRows + (capacity.recommendations || []).map((row) => `<tr>
+          <td>${esc(row.label)}</td>
+          <td class="${row.fits ? "ok" : "bad"}">${row.fits ? "влезет" : "не влезет"}</td>
+          <td>${mb(row.need_mib)}</td>
+          <td>${speedText(row)}</td>
+          <td>${row.max_context || "—"}</td>
+        </tr>`).join("");
+        $("#recs").innerHTML = `<table><thead><tr><th>Модель</th><th></th><th>Нужно</th><th>Скорость</th><th>Макс. контекст</th></tr></thead><tbody>${rows}</tbody></table>`;
+      }
+      renderPair();
+      const layers = (engine.layers && engine.layers.length) ? engine.layers : ((state.plan && state.plan.devices) || []);
+      $("#layers").innerHTML = layers.length ? "<ul>" + layers.map((device) =>
+        `<li>${esc(device.node_name)} · ${esc(device.name)} · ${device.memory_mb} МиБ · ${(device.share * 100).toFixed(1)}%</li>`
+      ).join("") + "</ul>" : "Модель не запущена.";
+      renderBench();
+      const log = state.engine && state.engine.log_tail;
+      $("#log").textContent = log && log.length ? log.join("\n") : "Процесс ещё не запускался.";
+      renderNodes();
+      renderFiles();
+      renderRecovery();
+      renderReplicas();
+      renderChats();
+    }
+
+    function renderNodes() {
+      const rows = (state.nodes || []).map((node) => {
+        const res = node.resources || {};
+        const limits = node.limits || {};
+        const reason = node.resource_error || "";
+        const gpus = (res.gpus || []).map((gpu) => `${esc(gpu.name)} ${mb(gpu.vram_free_mb)}/${mb(gpu.vram_total_mb)} ${gpu.temperature_c != null ? Math.round(gpu.temperature_c) + "°C" : ""}`).join("<br>") || (reason ? `<span class="warn">${esc(reason)}</span>` : "нет");
+        const rpc = node.rpc || {};
+        const rpcLine = rpc.running ? `<div class="muted">rpc ${node.rpc_port}${rpc.pid ? " pid " + rpc.pid : ""}</div>` : (rpc.error ? `<div class="warn">${esc(rpc.error)}</div>` : "");
+        return `<tr>
+          <td><span class="dot ${node.online ? "on" : ""}"></span>${esc(node.label || node.name)}<div class="muted">${esc(node.host)}:${node.http_port}</div>${node.version && !node.version_mismatch ? `<div class="muted">${esc(node.version)}</div>` : ""}${node.version_mismatch ? `<div class="warn">${esc(node.version_detail || "другая версия")}</div>` : ""}</td>
+          <td>${esc(res.cpu_model || "—")}<div class="muted">${res.cpu_percent != null ? Math.round(res.cpu_percent) + "% · " : ""}${mb(res.ram_available_mb)} своб.</div></td>
+          <td>${gpus}${rpcLine}</td>
+          <td>${res.temperature_c != null ? Math.round(res.temperature_c) + " °C" : "н/д"}<div class="muted">${res.battery_percent != null ? "батарея " + Math.round(res.battery_percent) + "%" : esc(res.device_class || "")}</div></td>
+          <td>${node.bandwidth_mbps != null ? node.bandwidth_mbps + " Мбит/с" : "н/д"}${node.bandwidth_mbps != null && node.bandwidth_mbps < 1000 ? `<div class="warn">медленнее 1 Гбит/с</div>` : ""}<div class="muted">${node.rtt_ms != null ? node.rtt_ms + " мс" : ""}</div></td>
+          <td>${node.availability === "unavailable" || !node.online ? "недоступен" : (limits.excluded ? "исключён" : "в расчёте")}${node.paired === false ? "<div class='warn'>не сопряжён</div>" : ""}${reason && (res.gpus || []).length ? `<div class="warn">${esc(reason)}</div>` : ""}${node.last_error && node.last_error !== reason ? `<div class="warn">${esc(node.last_error)}</div>` : ""}${node.reach && node.reach.text && node.reach.text !== node.last_error ? `<div class="warn">${esc(node.reach.text)}</div>` : ""}${node.reach && node.reach.hint ? `<div class="muted">${esc(node.reach.hint)}</div>` : ""}${node.reach && node.reach.command && !node.reach.local ? `<div class="muted">${esc(node.reach.command)}</div>` : ""}${node.reach && node.reach.local && node.reach.fix === "firewall" ? `<button type="button" class="ghost" data-firewall="${esc(node.host)}">Открыть порт</button>` : ""}${node.mac ? `<button type="button" class="ghost" data-wake="${esc(node.node_id)}">Разбудить</button>` : ""}<div class="muted">${esc(node.summary || "")}</div></td>
+          <td>
+            <button class="ghost" data-exclude="${esc(node.node_id)}" data-value="${limits.excluded ? "0" : "1"}">${limits.excluded ? "Вернуть" : "Исключить"}</button>
+            <form data-limits="${esc(node.node_id)}">
+              <input name="max_temp_c" type="number" placeholder="макс °C" value="${limits.max_temp_c ?? ""}" />
+              <input name="min_battery_percent" type="number" placeholder="мин %" value="${limits.min_battery_percent ?? ""}" />
+              <input name="memory_reserve_mb" type="number" placeholder="запас МиБ" value="${limits.memory_reserve_mb ?? ""}" />
+              <input name="memory_cap_mb" type="number" placeholder="потолок МиБ" value="${limits.memory_cap_mb ?? ""}" />
+              <button type="submit" class="ghost">Лимиты</button>
+            </form>
+            ${node.paired === false ? `<button class="ghost" data-offer="${esc(node.host)}" data-port="${node.http_port}">Сопрячь</button>` : ""}
+            ${node.source === "manual" ? `<button class="ghost" data-remove="${esc(node.node_id)}">Отключить</button>` : ""}
+          </td>
+        </tr>`;
+      }).join("");
+      $("#node-table").innerHTML = rows ? `<table><thead><tr><th>Узел</th><th>CPU / ОЗУ</th><th>GPU</th><th>Состояние</th><th>Сеть</th><th></th><th></th></tr></thead><tbody>${rows}</tbody></table>` : "<p class='muted'>Узлов нет.</p>";
+    }
+
+    function renderReplicas() {
+      const box = $("#replicas");
+      if (!box) return;
+      const rows = state.replicas || [];
+      if (!rows.length) {
+        box.textContent = "Режим одной копии на узел не выбран.";
+        return;
+      }
+      box.innerHTML = "<table><thead><tr><th>Узел</th><th>Состояние</th><th>Запросы</th><th>Копия</th></tr></thead><tbody>"
+        + rows.map((item) => `<tr><td>${esc(item.name || item.node_id)}</td><td class="${item.state === "available" ? "ok" : "bad"}">${esc(item.state)}${item.error ? " — " + esc(item.error) : ""}</td><td>${item.inflight || 0}</td><td>${item.copied ? "есть" : "копируется"}</td></tr>`).join("")
+        + "</tbody></table>";
+    }
+
+    function renderRecovery() {
+      const rows = state.recovery || [];
+      const box = $("#recovery");
+      if (!box) return;
+      const ask = rows.filter((row) => row.result === "failed" && row.hint);
+      box.innerHTML = (ask.length ? ask.map((row) => `<p class="bad">${esc(row.hint)}</p>`).join("") : "")
+        + (rows.length ? "<table><tbody>" + rows.slice().reverse().map((row) => `<tr><td>${esc(row.event)}</td><td>${esc(row.action)}</td><td>${esc(row.result)}</td><td class="muted">${esc(row.detail || "")}</td></tr>`).join("") + "</tbody></table>" : "<p class='muted'>Пока автоисправление ничего не записывало.</p>");
+    }
+
+    function adviceLine(name) {
+      const groups = (modelsAdvice || []);
+      for (const group of groups) {
+        const hit = (group.options || []).find((row) => row.name === name);
+        if (!hit) continue;
+        if (group.best === name) return `<div class="ok">квант ${esc(group.bucket)} влезает, контекст около ${group.max_context}</div>`;
+        if (!hit.fits) return `<div class="muted">${esc(hit.bucket)} в эту память не влезает</div>`;
+      }
+      return "";
+    }
+    function modelMark(item) {
+      if (!item.path) return "";
+      if (state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path === item.path) return "уже запущена";
+      if (state.phase === "error" && state.failed_model && state.failed_model.path === item.path) return "ошибка запуска";
+      return "";
+    }
+
+    function renderFiles() {
+      if (!models.length) {
+        $("#files").textContent = "В папке моделей нет GGUF или папка не задана.";
+        return;
+      }
+      $("#files").innerHTML = "<table><thead><tr><th>Файл</th><th>Размер</th><th>Нужно</th><th></th><th></th></tr></thead><tbody>" +
+        models.map((item) => `<tr>
+          <td>${esc(item.name)}${item.transfer ? `<div class="warn">${esc(item.transfer)}</div>` : ""}${adviceLine(item.name)}</td>
+          <td>${mb(item.size_mib)}</td>
+          <td>${mb(item.need_mib)}</td>
+          <td class="${item.fits ? "ok" : "bad"}">${item.fits ? "влезет" : esc(item.error || "не влезет")}</td>
+          <td>${modelMark(item)}<button class="ghost" data-start="${esc(item.path)}" data-restart="${item.path && state.phase === "running" && state.active_model && state.active_model.path === item.path ? "1" : ""}">${item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path === item.path ? "Перезапустить" : (item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path !== item.path ? "Переключиться на эту" : "Развернуть")}</button></td>
+        </tr>`).join("") + "</tbody></table>";
+    }
+
+    function renderClusterLive() {
+      const box = $("#cluster-live");
+      if (!box) return;
+      const rows = state.cluster_panel || [];
+      if (!rows.length) { box.textContent = "Узлы ещё не видны."; return; }
+      box.innerHTML = "<table><thead><tr><th>Машина</th><th>VRAM</th><th>Загрузка</th><th>°C</th><th>Роли</th></tr></thead><tbody>" + rows.map((row) => {
+        const used = (row.vram_total_mb != null && row.vram_free_mb != null) ? (row.vram_total_mb - row.vram_free_mb) : null;
+        const vram = used == null ? "н/д" : Math.round(used) + "/" + Math.round(row.vram_total_mb) + " МиБ";
+        return `<tr><td>${esc(row.name)}<div class="muted">${esc(row.host || "")}</div></td><td>${vram}</td><td>${row.utilization == null ? "н/д" : Math.round(row.utilization) + "%"}</td><td>${row.temperature_c == null ? "н/д" : Math.round(row.temperature_c)}</td><td>${esc((row.roles || []).join(", ") || "—")}</td></tr>`;
+      }).join("") + "</tbody></table>";
+    }
+    function renderClusterUpdate() {
+      const info = state.cluster_update || {};
+      const banner = $("#update-banner");
+      if (banner) {
+        const manual = info.manual || [];
+        if (info.banner || manual.length) {
+          banner.hidden = false;
+          const bits = [];
+          if (info.banner) bits.push("Версии узлов отличаются от координатора.");
+          if (manual.length) bits.push(manual.join(", ") + ": обновите вручную один раз. Поставьте маленький установщик и выберите роль «Узел».");
+          banner.textContent = bits.join(" ");
+        } else banner.hidden = true;
+      }
+      const table = $("#update-table");
+      if (table) {
+        const rows = info.rows || [];
+        table.innerHTML = rows.length ? "<table><thead><tr><th>Машина</th><th>Адрес</th><th>Версия</th><th></th></tr></thead><tbody>" + rows.map((row) => `<tr><td>${esc(row.name)}</td><td>${esc(row.host || "")}</td><td>${esc(row.version || "")}</td><td>${esc(row.detail || "")}</td></tr>`).join("") + "</tbody></table><p class='muted'>На GitHub: " + esc(info.latest || "не проверяли") + "</p>" : "Нет данных.";
+      }
+      const roll = $("#roll-updates");
+      if (roll) roll.disabled = !info.can_update;
+      const history = $("#update-history");
+      if (history) {
+        const items = info.history || [];
+        history.innerHTML = items.length ? items.map((item) => `<div>${esc(item.from || "")} → ${esc(item.to || "")}: ${(item.results || []).map((row) => esc(row.name) + " " + esc(row.result || "")).join(", ")}</div>`).join("") : "";
+      }
+    }
+
+    function renderPair() {
+      const pair = state.pairing;
+      const html = !pair ? "<p class='muted'>Ссылка сопряжения показывается на компьютере координатора.</p>"
+        : pairHtml(pair);
+      document.querySelectorAll(".pair-body").forEach((node) => { node.innerHTML = html; });
+      document.querySelectorAll("[data-copy]").forEach((button) => {
+        button.onclick = async () => {
+          const text = button.getAttribute("data-copy") || "";
+          try { await navigator.clipboard.writeText(text); button.textContent = "Скопировано"; }
+          catch (error) {
+            const box = button.parentElement && button.parentElement.querySelector("input");
+            if (box) { box.focus(); box.select(); }
+          }
+        };
+      });
+      const rotate = document.querySelector("#new-code");
+      if (rotate) rotate.onclick = async () => {
+        await fetch("/api/pair/rotate", {method: "POST"});
+        refresh();
+      };
+    }
+    function linkBlock(item) {
+      const mark = item.primary ? "основной" : "";
+      return `<div>
+        <div class="muted">${esc(item.host)} ${mark}</div>
+        <input readonly value="${esc(item.uri)}" />
+        <button type="button" class="ghost" data-copy="${esc(item.uri)}">Копировать ссылку</button>
+        <input readonly value="${esc(item.command)}" />
+        <button type="button" class="ghost" data-copy="${esc(item.command)}">Копировать команду</button>
+      </div>`;
+    }
+    function pairHtml(pair) {
+      const links = pair.links || [];
+      const main = links.find((item) => item.primary) || links[0];
+      const others = links.filter((item) => item !== main);
+      const rows = main ? linkBlock(main) : "<p class='warn'>Нет адреса локальной сети. Подключите адаптер LAN.</p>";
+      const extra = others.length ? `<details><summary>другие адреса</summary>${others.map(linkBlock).join("")}</details>` : "";
+      const qr = pair.qr_svg ? `<div class="qr">${pair.qr_svg}</div>` : "";
+      return `<p>Код: <b>${esc(pair.code)}</b></p>
+        <p class="muted">Отпечаток: ${esc(pair.fingerprint || "")}</p>
+        ${qr}
+        ${rows}
+        ${extra}
+        <button type="button" id="new-code" class="ghost">Новый код</button>`;
+    }
+
+    function speedText(row) {
+      const estimate = row.estimate_tps != null ? row.estimate_tps : row.tokens_per_second;
+      const lines = [];
+      if (estimate != null) lines.push(estimate + " оценка");
+      if (row.speed_kind === "оценка по замеру" && row.calibrated_tps != null) {
+        lines.push(row.calibrated_tps + " оценка по замеру");
+        if (row.calibration_source) lines.push(row.calibration_source);
+      }
+      return lines.join("<br>") || "—";
+    }
+    function renderBench() {
+      const bench = state.bench || {};
+      const latest = bench.latest;
+      const links = (state.links || []).map((item) =>
+        esc(item.name) + ": " + (item.bandwidth_mbps == null ? "н/д" : item.bandwidth_mbps + " Мбит/с")
+      ).join(", ");
+      let text = "Замера ещё нет. Оценка в таблице — формула, не замер.";
+      if (bench.status === "running") text = "Идёт замер. Пока он не кончится, чат его отменит.";
+      if (bench.status === "error") text = "Замер не удался: " + (bench.error || "");
+      if (latest && latest.generation_tps != null) {
+        const kind = latest.stale ? "замер устарел" : "замер";
+        const day = String(latest.measured_at || "").slice(0, 10);
+        text = kind + ": префилл " + latest.prefill_tps + " ток/с, генерация " + latest.generation_tps + " ток/с, " + day;
+      }
+      $("#speed").innerHTML = esc(text) + "<br><span class='muted'>Каналы RPC: " + (links || "ещё не измерялись") + "</span><br>"
+        + "<button type='button' id='run-bench' class='ghost'>Замерить скорость</button> "
+        + "<button type='button' id='cancel-bench' class='ghost'>Отмена</button>";
+      const run = document.querySelector("#run-bench");
+      const cancel = document.querySelector("#cancel-bench");
+      if (run) run.onclick = async () => {
+        const response = await fetch("/api/bench", {method: "POST"});
+        const data = await response.json();
+        if (!response.ok) $("#speed").insertAdjacentHTML("beforeend", "<div class='bad'>" + esc(data.detail || "") + "</div>");
+        refresh();
+      };
+      if (cancel) cancel.onclick = async () => {
+        await fetch("/api/bench/cancel", {method: "POST"});
+        refresh();
+      };
+    }
+
+    function renderChats() {
+      if (!current) {
+        const created = {id: String(Date.now()), title: "Диалог", messages: []};
+        chats = [created];
+        current = created.id;
+        saveChats();
+      }
+      $("#chat-list").innerHTML = chats.map((chat) =>
+        `<div class="chat-row"><button type="button" class="ghost" data-chat="${esc(chat.id)}">${esc(chat.title)}</button><button type="button" class="ghost" data-rename="${esc(chat.id)}">Имя</button><button type="button" class="ghost" data-delete="${esc(chat.id)}">Удалить</button></div>`
+      ).join("");
+      const chat = chats.find((item) => item.id === current);
+      paintMessages(chat);
+    }
+    function messageHtml(message, index) {
+      const body = message.role === "assistant" ? renderMarkdown(message.content || "") : esc(message.content || "");
+      const sources = (message.sources || []).map((item) => esc(item.file) + (item.page ? " стр. " + item.page : "")).join(", ");
+      const sourceLine = sources ? `<div class="stat">Источники: ${sources}</div>` : "";
+      const stats = message.stats ? `<div class="stat">${esc(statLine(message.stats))}</div>` : "";
+      return `<div class="bubble ${message.role}" data-role="${message.role}" data-len="${(message.content || "").length}"><div class="body">${body}</div>${sourceLine}${stats}<div class="msg-tools"><button type="button" class="ghost" data-copy="${index}">Копировать</button></div></div>`;
+    }
+    function paintMessages(chat) {
+      const box = $("#messages");
+      if (!box) return;
+      const messages = chat ? chat.messages : [];
+      const bubbles = box.querySelectorAll(":scope > .bubble");
+      if (bubbles.length === messages.length && messages.length) {
+        const last = messages.length - 1;
+        let stable = true;
+        for (let i = 0; i < last; i++) {
+          if (bubbles[i].dataset.len !== String((messages[i].content || "").length) || bubbles[i].dataset.role !== messages[i].role) stable = false;
+        }
+        const tail = messages[last];
+        if (stable && bubbles[last].dataset.len === String((tail.content || "").length) && bubbles[last].dataset.role === tail.role) return;
+        if (stable) {
+          const kept = box.scrollTop;
+          const node = bubbles[last];
+          const localPre = [...node.querySelectorAll("pre")].map((el) => el.scrollTop);
+          node.outerHTML = messageHtml(tail, last);
+          const fresh = box.querySelectorAll(":scope > .bubble")[last];
+          if (fresh) fresh.querySelectorAll("pre").forEach((el, i) => { if (localPre[i] != null) el.scrollTop = localPre[i]; });
+          box.scrollTop = kept;
+          return;
+        }
+      }
+      const kept = box.scrollTop;
+      const preScroll = [...box.querySelectorAll("pre")].map((el) => el.scrollTop);
+      box.innerHTML = messages.map((message, index) => messageHtml(message, index)).join("");
+      box.scrollTop = kept;
+      box.querySelectorAll("pre").forEach((el, i) => { if (preScroll[i] != null) el.scrollTop = preScroll[i]; });
+    }
+    function statLine(stats) {
+      const bits = [];
+      if (stats.tps != null) bits.push(Number(stats.tps).toFixed(1) + " ток/с");
+      if (stats.ttft_ms != null) bits.push("первый токен " + Math.round(stats.ttft_ms) + " мс");
+      if (stats.tokens != null) bits.push(stats.tokens + " токенов");
+      if (stats.mode) bits.push(stats.mode);
+      if (stats.nodes) bits.push(stats.nodes);
+      return bits.join(" · ");
+    }
+    function renderMarkdown(text) {
+      const fences = [];
+      const source = String(text || "").replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+        const token = "@@CODE" + fences.length + "@@";
+        fences.push({lang, code});
+        return token;
+      });
+      const lines = esc(source).split("\n");
+      let html = "";
+      let list = "";
+      const flush = () => { if (list) { html += "<ul>" + list + "</ul>"; list = ""; } };
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const codeMark = line.match(/^@@CODE(\d+)@@$/);
+        if (codeMark) {
+          flush();
+          const block = fences[Number(codeMark[1])];
+          html += "<div class='codebox'><div class='code-head'><span class='muted'>" + esc(block.lang || "код") + "</span><button type='button' class='ghost' data-copy-code='" + codeMark[1] + "'>Копировать</button></div><pre><code>" + highlight(block.code) + "</code></pre></div>";
+          continue;
+        }
+        if (/^\s*\|.+\|\s*$/.test(line) && /^\s*\|?\s*-+/.test(lines[i + 1] || "")) {
+          flush();
+          const head = line.split("|").filter((cell) => cell.trim());
+          i += 1;
+          let body = "";
+          while (lines[i + 1] && /^\s*\|.+\|\s*$/.test(lines[i + 1]) && !/^\s*\|?\s*-+/.test(lines[i + 1])) {
+            i += 1;
+            body += "<tr>" + lines[i].split("|").filter((cell) => cell.trim()).map((cell) => "<td>" + cell.trim() + "</td>").join("") + "</tr>";
+          }
+          html += "<table><tr>" + head.map((cell) => "<th>" + cell.trim() + "</th>").join("") + "</tr>" + body + "</table>";
+          continue;
+        }
+        const item = line.match(/^\s*(?:[-*]|\d+\.)\s+(.*)$/);
+        if (item) { list += "<li>" + item[1] + "</li>"; continue; }
+        flush();
+        const heading = line.match(/^(#{1,3})\s+(.*)$/);
+        if (heading) { html += "<h" + heading[1].length + ">" + heading[2] + "</h" + heading[1].length + ">"; continue; }
+        if (line.trim()) html += "<p>" + line + "</p>";
+      }
+      flush();
+      window.__codeBlocks = fences;
+      return html;
+    }
+    function highlight(code) {
+      return esc(code).replace(/\b(def|class|return|if|else|for|while|import|from|const|let|function|async|await)\b/g, "<span class='tok'>$1</span>");
+    }
+
+    async function refresh() {
+      const response = await fetch("/api/state");
+      state = await response.json();
+      const ctx = Number($("#ctx").value) || 4096;
+      const allow = $("#allow-cpu").checked;
+      const cap = await fetch(`/api/capacity?ctx=${ctx}&allow_cpu=${allow}`);
+      capacity = await cap.json();
+      const eng = await fetch("/api/engine");
+      engine = await eng.json();
+      const files = await fetch(`/api/models?ctx=${ctx}&allow_cpu=${allow}`);
+      const body = await files.json();
+      models = body.models || [];
+      modelsAdvice = body.advice || [];
+      if (body.directories && $("#models-dirs") && !$("#models-dirs").value) $("#models-dirs").value = body.directories.join("\n");
+      if (body.directory) {
+        $("#models-dir").textContent = "Папка: " + body.directory;
+        const input = $("#models-dir-input");
+        if (input && !input.value) input.value = body.directory;
+      }
+      render();
+    }
+
+    let pullChoices = [];
+    let pullTimer = null;
+    function fmtBytes(value) {
+      if (value == null) return "н/д";
+      return mb(value / (1024 * 1024));
+    }
+    function renderPull(job) {
+      if (!job || !job.status || job.status === "idle") {
+        $("#pull-box").innerHTML = "";
+        return;
+      }
+      const total = job.bytes_total || 0;
+      const pct = total ? Math.min(100, Math.round(100 * job.bytes_done / total)) : 0;
+      const speed = job.speed_bps ? (job.speed_bps / (1024 * 1024)).toFixed(1) + " МиБ/с" : "скорость считается";
+      const eta = job.eta_sec == null ? "" : " · ещё " + Math.max(0, Math.round(job.eta_sec)) + " с";
+      const controls = job.status === "running"
+        ? "<button type='button' id='pull-pause' class='ghost'>Пауза</button> <button type='button' id='pull-cancel' class='ghost'>Отмена</button>"
+        : job.status === "paused"
+          ? "<button type='button' id='pull-resume'>Продолжить</button> <button type='button' id='pull-cancel' class='ghost'>Отмена</button>"
+          : "";
+      $("#pull-box").innerHTML = `<div>${esc(job.name)} · ${esc(job.status)} · ${fmtBytes(job.bytes_done)} / ${fmtBytes(job.bytes_total)}${eta}</div>
+        <div class="bar"><span style="width:${pct}%"></span></div>
+        <div class="muted">${esc(speed)} · файл ${job.file_index || 0} из ${job.file_count || 0}</div>
+        ${controls}`;
+      const pause = document.querySelector("#pull-pause");
+      const resume = document.querySelector("#pull-resume");
+      const cancel = document.querySelector("#pull-cancel");
+      if (pause) pause.onclick = () => fetch("/api/models/pull/pause", {method: "POST"});
+      if (resume) resume.onclick = () => fetch("/api/models/pull/resume", {method: "POST"});
+      if (cancel) cancel.onclick = () => fetch("/api/models/pull/cancel", {method: "POST"});
+    }
+    function watchPull() {
+      if (pullTimer) return;
+      pullTimer = setInterval(async () => {
+        const response = await fetch("/api/models/pull");
+        const job = await response.json();
+        renderPull(job);
+        if (["idle", "done", "error", "cancelled"].includes(job.status)) {
+          clearInterval(pullTimer);
+          pullTimer = null;
+          if (job.status === "error") $("#pull-msg").textContent = job.error || "Скачивание не удалось";
+          if (job.status === "done") refresh();
+        }
+      }, 700);
+    }
+
+    $("#manual").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const response = await fetch("/api/nodes", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({address: $("#address").value})});
+      const data = await response.json();
+      $("#node-msg").textContent = response.ok ? "" : (data.detail || "Не подключено");
+      refresh();
+    });
+    $("#scan-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      $("#node-msg").textContent = "";
+      const response = await fetch("/api/scan", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({cidr: $("#cidr").value})});
+      const started = await response.json();
+      if (!response.ok) {
+        $("#node-msg").textContent = started.detail || "Скан не удался";
+        return;
+      }
+      const timer = setInterval(async () => {
+        const stateResponse = await fetch("/api/scan");
+        const job = await stateResponse.json();
+        const found = job.found || [];
+        const list = found.map((item) => `<div>${esc(item.name)} · ${esc(item.host)} · ${esc(item.summary || "")}
+          ${item.paired ? "" : `<button type="button" class="ghost" data-offer="${esc(item.host)}" data-port="${item.port}">Сопрячь</button>`}
+        </div>`).join("");
+        $("#scan-box").innerHTML = `Проверено ${job.probed || 0} из ${job.total || 0}. ${esc(job.reason || job.status || "")}` + list;
+        if (job.status === "done" || job.status === "error") {
+          clearInterval(timer);
+          refresh();
+        }
+      }, 500);
+    });
+    $("#scan-box").addEventListener("click", async (event) => {
+      const offer = event.target.dataset && event.target.dataset.offer;
+      if (!offer) return;
+      const response = await fetch("/api/nodes/offer", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({host: offer, port: Number(event.target.dataset.port) || 47000})
+      });
+      const data = await response.json();
+      $("#node-msg").textContent = response.ok ? ("Сопряжение: " + (data.status || "отправлено")) : (data.detail || "Не отправлено");
+    });
+    $("#node-table").addEventListener("click", async (event) => {
+      const remove = event.target.dataset && event.target.dataset.remove;
+      const wake = event.target.dataset && event.target.dataset.wake;
+      if (wake) {
+        const response = await fetch("/api/nodes/wake", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({node_id: wake})});
+        const data = await response.json();
+        $("#node-msg").textContent = data.detail || "";
+      }
+      const firewall = event.target.dataset && event.target.dataset.firewall;
+      if (firewall) {
+        const response = await fetch("/api/nodes/firewall", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({host: firewall})});
+        const data = await response.json();
+        $("#node-msg").textContent = data.detail || data.command || "";
+      }
+      const exclude = event.target.dataset && event.target.dataset.exclude;
+      const offer = event.target.dataset && event.target.dataset.offer;
+      if (offer) {
+        const response = await fetch("/api/nodes/offer", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({host: offer, port: Number(event.target.dataset.port) || 47000})
+        });
+        const data = await response.json();
+        $("#node-msg").textContent = response.ok ? ("Сопряжение: " + (data.status || "отправлено")) : (data.detail || "Не отправлено");
+      }
+      if (remove) {
+        await fetch("/api/nodes/" + encodeURIComponent(remove), {method: "DELETE"});
+        refresh();
+      }
+      if (exclude) {
+        await fetch("/api/nodes/" + encodeURIComponent(exclude) + "/limits", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({excluded: event.target.dataset.value === "1"})
+        });
+        refresh();
+      }
+    });
+    $("#node-table").addEventListener("submit", async (event) => {
+      const form = event.target;
+      if (!form.dataset || !form.dataset.limits) return;
+      event.preventDefault();
+      const payload = {excluded: false};
+      ["max_temp_c", "min_battery_percent", "memory_reserve_mb", "memory_cap_mb"].forEach((name) => {
+        const value = form.elements[name].value;
+        payload[name] = value === "" ? null : Number(value);
+      });
+      await fetch("/api/nodes/" + encodeURIComponent(form.dataset.limits) + "/limits", {
+        method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
+      });
+      refresh();
+    });
+    $("#ctx-form").addEventListener("submit", (event) => { event.preventDefault(); refresh(); });
+    const preset = $("#ctx-preset");
+    if (preset) preset.addEventListener("change", () => {
+      if (preset.value !== "custom") $("#ctx").value = preset.value;
+      const cache = $("#kv-cache");
+      const factor = !cache || cache.value === "f16" ? "полный f16" : (cache.value === "q8_0" ? "примерно вдвое меньше" : "примерно вчетверо меньше, эксперимент");
+      const hint = $("#kv-hint");
+      if (hint) hint.textContent = "Контекст " + $("#ctx").value + ". KV-кэш: " + factor + " относительно f16. Таблица ниже считает выбранный контекст.";
+      refresh();
+    });
+    const dirForm = $("#models-dir-form");
+    if (dirForm) dirForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const paths = ($("#models-dirs") && $("#models-dirs").value || $("#models-dir-input").value).split(/\n+/).map((item) => item.trim()).filter(Boolean);
+      const response = await fetch("/api/models/dirs", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({paths, download: $("#models-dir-input").value.trim()})});
+      const body = await response.json();
+      $("#file-msg").textContent = response.ok ? "" : (body.detail || "Папку сохранить не удалось");
+      if (response.ok) refresh();
+    });
+    $("#pull-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      $("#pull-msg").textContent = "";
+      const response = await fetch("/api/models/hf/inspect", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({url: $("#hf-url").value, token: $("#hf-token").value})
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        $("#pull-msg").textContent = data.detail || "Ссылку разобрать не удалось";
+        $("#hf-choices").innerHTML = "";
+        return;
+      }
+      pullChoices = data.choices || [];
+      $("#hf-choices").innerHTML = pullChoices.map((choice, index) => {
+        const size = choice.size == null ? "размер неизвестен" : mb(choice.size / (1024 * 1024));
+        return `<button type="button" class="ghost" data-choice="${index}">Скачать ${esc(choice.label)} · ${esc(size)}</button>`;
+      }).join("");
+    });
+    $("#hf-choices").addEventListener("click", async (event) => {
+      const index = event.target.dataset && event.target.dataset.choice;
+      if (index == null || index === "") return;
+      const choice = pullChoices[Number(index)];
+      if (!choice) return;
+      $("#pull-msg").textContent = "";
+      const response = await fetch("/api/models/pull", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({files: choice.files})
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        $("#pull-msg").textContent = data.detail || "Скачивание не началось";
+        return;
+      }
+      renderPull(data);
+      watchPull();
+    });
+    $("#files").addEventListener("click", async (event) => {
+      const path = event.target.dataset && event.target.dataset.start;
+      if (!path) return;
+      event.target.disabled = true;
+      const box = $("#deploy-box");
+      if (box) { box.hidden = false; box.textContent = "Запуск…"; }
+      const switching = state.active_model && state.active_model.running && state.active_model.path && state.active_model.path !== path;
+      const response = await fetch(switching ? "/api/cluster/switch" : "/api/cluster/start", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({model_path: path, ctx_size: Number($("#ctx").value) || 4096, allow_cpu: $("#allow-cpu").checked, parallel: 1, reserve_mb: 512, cache_type: ($("#kv-cache") && $("#kv-cache").value) || "f16", placement: ($("#placement") && $("#placement").value) || "auto", restart: event.target.dataset.restart === "1"})
+      });
+      const watch = setInterval(async () => {
+        try {
+          const status = await fetch("/api/cluster/status");
+          const body = await status.json();
+          state.deploy = body.deploy;
+          state.phase = body.phase;
+          state.error = body.error;
+          if ("active_model" in body) state.active_model = body.active_model;
+          if ("failed_model" in body) state.failed_model = body.failed_model;
+          const headerModel = $("#active-model");
+          if (headerModel) headerModel.textContent = state.phase === "running" && state.active_model && state.active_model.name ? ("Модель: " + state.active_model.name) : "";
+          const phase = $("#phase");
+          if (phase) phase.textContent = (body.phase || "") + (body.error ? " — " + body.error : "");
+          const deploy = body.deploy || {};
+          if (box) {
+            const pct = deploy.percent == null ? 0 : deploy.percent;
+            box.innerHTML = "<div>" + esc(deploy.label || body.phase || "") + (deploy.detail ? " — " + esc(deploy.detail) : "") + "</div><div class='bar'><span style='width:" + pct + "%'></span></div>";
+          }
+        } catch (error) { /* опрос ещё идёт */ }
+      }, 700);
+      const data = await response.json();
+      clearInterval(watch);
+      if (!response.ok) $("#file-msg").textContent = (data.detail || "Развернуть модель не удалось");
+      else $("#file-msg").textContent = "";
+      event.target.disabled = false;
+      refresh();
+    });
+
+    const updateButton = $("#update-btn");
+    if (updateButton) updateButton.addEventListener("click", async () => {
+      updateButton.disabled = true;
+      const response = await fetch("/api/update", {method: "POST"});
+      const data = await response.json();
+      $("#update-msg").textContent = response.ok ? ("Обновление: коммит " + (data.commit || "") + ". Координатор перезапускается.") : (data.detail || "Обновление отложено");
+      updateButton.disabled = false;
+    });
+    $("#new-chat").addEventListener("click", () => {
+      const created = {id: String(Date.now()), title: "Диалог", messages: []};
+      chats.unshift(created);
+      current = created.id;
+      saveChats();
+      renderChats();
+    });
+    $("#chat-list").addEventListener("click", (event) => {
+      const renameId = event.target.dataset && event.target.dataset.rename;
+      const deleteId = event.target.dataset && event.target.dataset.delete;
+      if (renameId) {
+        const chat = chats.find((item) => item.id === renameId);
+        if (!chat) return;
+        const input = document.createElement("input");
+        input.value = chat.title;
+        event.target.parentElement.replaceWith(input);
+        input.focus();
+        const commit = () => {
+          const title = input.value.trim();
+          if (title) chat.title = title;
+          saveChats();
+          renderChats();
+        };
+        input.addEventListener("keydown", (key) => {
+          if (key.key === "Enter") commit();
+          if (key.key === "Escape") renderChats();
+        });
+        input.addEventListener("blur", commit);
+        return;
+      }
+      if (deleteId) {
+        const chat = chats.find((item) => item.id === deleteId);
+        if (!chat || !confirm("Удалить диалог «" + chat.title + "»?")) return;
+        chats = chats.filter((item) => item.id !== deleteId);
+        if (current === deleteId) current = chats[0] ? chats[0].id : null;
+        saveChats();
+        renderChats();
+        return;
+      }
+      const id = event.target.dataset && event.target.dataset.chat;
+      if (!id) return;
+      current = id;
+      renderChats();
+    });
+    let chatAbort = null;
+    function activeModelName() {
+      const model = state.active_model;
+      return (model && model.name) || "local";
+    }
+    function applyPreset() {
+      const preset = presets[activeModelName()] || {};
+      if ($("#preset-system")) $("#preset-system").value = preset.system || "";
+      if ($("#preset-temperature") && preset.temperature != null) $("#preset-temperature").value = preset.temperature;
+      if ($("#preset-top-p") && preset.top_p != null) $("#preset-top-p").value = preset.top_p;
+      if ($("#preset-max") && preset.max_tokens != null) $("#preset-max").value = preset.max_tokens;
+      if ($("#preset-ctx") && preset.ctx != null) $("#preset-ctx").value = preset.ctx;
+    }
+    function servingNote() {
+      const replicas = state.replicas || [];
+      if (replicas.length) return {mode: "копия на узле", nodes: replicas.map((item) => item.name || item.host).filter(Boolean).join(", ")};
+      const devices = (state.plan && state.plan.devices) || [];
+      const names = [];
+      devices.forEach((item) => { if (names.indexOf(item.node_name) < 0) names.push(item.node_name); });
+      return {mode: names.length > 1 ? "разделение" : "один узел", nodes: names.join(", ")};
+    }
+    async function streamAnswer(chat) {
+      const preset = presets[activeModelName()] || {};
+      const messages = chat.messages.slice(0, -1).map((item) => ({role: item.role, content: item.prompt || item.content}));
+      if (preset.system) messages.unshift({role: "system", content: preset.system});
+      const body = {model: "local", messages, stream: true};
+      if (preset.temperature != null && preset.temperature !== "") body.temperature = Number(preset.temperature);
+      if (preset.top_p != null && preset.top_p !== "") body.top_p = Number(preset.top_p);
+      if (preset.max_tokens != null && preset.max_tokens !== "") body.max_tokens = Number(preset.max_tokens);
+      chatAbort = new AbortController();
+      const started = performance.now();
+      let sawToken = false;
+      const target = chat.messages[chat.messages.length - 1];
+      const place = servingNote();
+      target.stats = {mode: place.mode, nodes: place.nodes, ttft_ms: null, tps: null, tokens: null};
+      $("#stop").disabled = false;
+      const headers = {"Content-Type": "application/json", "X-Fastagg-Client": clientId()};
+      const savedKey = localStorage.getItem("fastagg-api-key");
+      if (savedKey) headers.Authorization = "Bearer " + savedKey;
+      const response = await fetch("/v1/chat/completions", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: chatAbort.signal
+      });
+      if (!response.ok || !response.body) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.detail || (data.error && data.error.message) || "Модель не отвечает");
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, {stream: true});
+        const parts = buffer.split("\n");
+        buffer = parts.pop();
+        for (const line of parts) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data:")) continue;
+          const payload = trimmed.slice(5).trim();
+          if (payload === "[DONE]") continue;
+          try {
+            const json = JSON.parse(payload);
+            const delta = json.choices && json.choices[0] && json.choices[0].delta;
+            if (delta && delta.content) {
+              if (!sawToken) { sawToken = true; target.stats.ttft_ms = performance.now() - started; }
+              target.content += delta.content;
+              target.stats.tokens = (target.stats.tokens || 0) + 1;
+            }
+            const usage = json.usage || {};
+            if (usage.completion_tokens) target.stats.tokens = usage.completion_tokens;
+            if (json.timings && json.timings.predicted_per_second) target.stats.tps = json.timings.predicted_per_second;
+          } catch (error) { /* неполный JSON */ }
+        }
+        renderChats();
+      }
+    }
+    $("#messages").addEventListener("click", async (event) => {
+      const index = event.target.dataset && event.target.dataset.copy;
+      const codeIndex = event.target.dataset && event.target.dataset.copyCode;
+      let text = "";
+      if (index != null && index !== "") {
+        const chat = chats.find((item) => item.id === current);
+        text = chat && chat.messages[Number(index)] ? chat.messages[Number(index)].content : "";
+      }
+      if (codeIndex != null && codeIndex !== "" && window.__codeBlocks) {
+        text = (window.__codeBlocks[Number(codeIndex)] || {}).code || "";
+      }
+      if (!text) return;
+      try { await navigator.clipboard.writeText(text); event.target.textContent = "Скопировано"; }
+      catch (error) { event.target.textContent = "Не скопировано"; }
+    });
+    $("#composer").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const text = $("#prompt").value.trim();
+      if (!text) return;
+      const chat = chats.find((item) => item.id === current);
+      let content = text;
+      let sources = [];
+      if ((state.documents || []).length) {
+        const looked = await fetch("/api/documents/context", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({query: text})});
+        const found = await looked.json();
+        if (!looked.ok) { $("#chat-msg").textContent = found.detail || "Документы не разобраны"; return; }
+        if (found.prompt) {
+          content = "Ответь по фрагментам и укажи файл и страницу.\n\n" + found.prompt + "\n\nВопрос: " + text;
+          sources = found.chunks || [];
+        }
+      }
+      chat.messages.push({role: "user", content: text, sources, prompt: content});
+      chat.messages.push({role: "assistant", content: ""});
+      if (chat.title === "Диалог") chat.title = text.slice(0, 32);
+      $("#prompt").value = "";
+      saveChats();
+      renderChats();
+      const send = $("#send");
+      send.disabled = true;
+      $("#chat-msg").textContent = "";
+      try {
+        await streamAnswer(chat);
+        saveChats();
+      } catch (error) {
+        if (error.name !== "AbortError") {
+          chat.messages.pop();
+          $("#chat-msg").textContent = error.message || "Модель не отвечает";
+          saveChats();
+          renderChats();
+        }
+      } finally {
+        send.disabled = false;
+        $("#stop").disabled = true;
+        chatAbort = null;
+      }
+    });
+    $("#stop").addEventListener("click", () => { if (chatAbort) chatAbort.abort(); });
+    $("#retry").addEventListener("click", async () => {
+      const chat = chats.find((item) => item.id === current);
+      if (!chat || !chat.messages.length) return;
+      if (chat.messages[chat.messages.length - 1].role === "assistant") chat.messages.pop();
+      chat.messages.push({role: "assistant", content: ""});
+      renderChats();
+      $("#send").disabled = true;
+      try { await streamAnswer(chat); saveChats(); }
+      catch (error) { if (error.name !== "AbortError") $("#chat-msg").textContent = error.message || ""; }
+      finally { $("#send").disabled = false; $("#stop").disabled = true; }
+    });
+    $("#export-chat").addEventListener("click", () => {
+      const chat = chats.find((item) => item.id === current);
+      if (!chat) return;
+      const md = "# " + chat.title + "\n\n" + chat.messages.map((item) => (item.role === "user" ? "## Вы\n\n" : "## Ответ\n\n") + (item.content || "")).join("\n\n");
+      const blob = new Blob([md], {type: "text/markdown"});
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = (chat.title || "dialog") + ".md";
+      link.click();
+    });
+    const presetForm = $("#preset-form");
+    if (presetForm) presetForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const model = activeModelName();
+      const preset = {
+        system: $("#preset-system").value,
+        temperature: $("#preset-temperature").value,
+        top_p: $("#preset-top-p").value,
+        max_tokens: $("#preset-max").value,
+        ctx: $("#preset-ctx").value
+      };
+      presets[model] = preset;
+      await fetch("/api/presets", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({model, preset})});
+      $("#chat-msg").textContent = "Настройки сохранены для " + model;
+    });
+    async function uploadDoc(file) {
+      const response = await fetch("/api/documents", {method: "POST", headers: {"X-File-Name": file.name}, body: file});
+      const data = await response.json();
+      $("#chat-msg").textContent = response.ok ? (data.file + ": " + data.chunks + " фрагментов") : (data.detail || "Файл не принят");
+      refresh();
+    }
+    const drop = $("#drop");
+    if (drop) {
+      drop.addEventListener("dragover", (event) => event.preventDefault());
+      drop.addEventListener("drop", (event) => {
+        event.preventDefault();
+        [...(event.dataTransfer.files || [])].forEach(uploadDoc);
+      });
+    }
+    const attach = $("#attach");
+    if (attach) attach.addEventListener("change", () => { [...attach.files].forEach(uploadDoc); });
+    const compare = $("#compare-modes");
+    if (compare) compare.onclick = async () => {
+      const response = await fetch("/api/bench/modes", {method: "POST"});
+      const data = await response.json();
+      const box = $("#mode-compare");
+      if (!box) return;
+      box.innerHTML = esc(data.reason || "") + "<br>Разделение: " + (data.split ? data.split.tps : "") + " ток/с, первый токен " + (data.split ? data.split.ttft_ms : "") + " мс. Копия: " + (data.replica ? data.replica.tps : "") + " ток/с, первый токен " + (data.replica ? data.replica.ttft_ms : "") + " мс. <button type='button' id='apply-mode' class='ghost'>Применить " + esc(data.apply === "replica" ? "копию" : "разделение") + "</button>";
+      const apply = document.querySelector("#apply-mode");
+      if (apply) apply.onclick = () => {
+        const select = $("#placement");
+        if (select) select.value = data.apply === "replica" ? "replica" : "split";
+        box.insertAdjacentHTML("beforeend", "<div>Режим выбран. Нажмите «Развернуть».</div>");
+      };
+    };
+    function renderKeys(keys) {
+      const box = $("#key-list");
+      if (!box) return;
+      box.innerHTML = (keys || []).map((item) => `<div>${esc(item.name)} ${esc(item.prefix)}… <button type="button" class="ghost" data-revoke="${esc(item.id)}">Отозвать</button></div>`).join("");
+    }
+    function showExample() {
+      const box = $("#api-example");
+      if (!box) return;
+      const key = localStorage.getItem("fastagg-api-key") || "КЛЮЧ";
+      const root = location.origin;
+      box.textContent = "POST " + root + "/v1/chat/completions\nAuthorization: Bearer " + key + "\n\nPOST " + root + "/v1/embeddings\nGET " + root + "/v1/models";
+    }
+    const keyForm = $("#key-form");
+    if (keyForm) keyForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const response = await fetch("/api/keys", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name: $("#key-name").value})});
+      const data = await response.json();
+      if (data.key) {
+        localStorage.setItem("fastagg-api-key", data.key);
+        $("#key-once").textContent = "Ключ: " + data.key;
+        showExample();
+      }
+      const list = await fetch("/api/keys");
+      renderKeys((await list.json()).keys);
+    });
+    const keyList = $("#key-list");
+    if (keyList) keyList.addEventListener("click", async (event) => {
+      const id = event.target.dataset && event.target.dataset.revoke;
+      if (!id) return;
+      const response = await fetch("/api/keys/" + encodeURIComponent(id), {method: "DELETE"});
+      renderKeys((await response.json()).keys);
+    });
+    fetch("/api/keys").then((response) => response.json()).then((data) => renderKeys(data.keys)).catch(() => {});
+    showExample();
+    const diagnostics = $("#diagnostics");
+    if (diagnostics) diagnostics.onclick = () => { window.location.href = "/api/diagnostics"; };
+
+    function renderIntegration(info) {
+      if (!info) return;
+      const scheme = "ht" + "tp";
+      const port = info.api_port || 11435;
+      const hostUrl = scheme + "://127.0.0.1:" + port;
+      const wslUrl = scheme + "://host.docker.internal:" + port;
+      const lines = [
+        "OLLAMA_HOST=" + hostUrl,
+        "OLLAMA_MODEL=fastagg",
+        "EMBEDDING_URL=" + hostUrl + "/v1/embeddings",
+        "RERANK_URL=" + hostUrl + "/v1/rerank",
+        "FASTAGG_TOKEN="
+      ];
+      const roleLine = (title, role) => title + ": " + (role && role.available ? "да, узел " + (role.node_id || "") : "нет") + (role && role.replacing ? " (перенос)" : "");
+      $("#api-box").innerHTML = "<p>Хост: " + esc(hostUrl) + "</p><p>Из контейнера WSL: " + esc(wslUrl) + "</p>"
+        + "<pre>" + esc(lines.join("\n")) + "</pre>"
+        + "<p>" + esc(roleLine("Модель", info.llm)) + "</p>"
+        + "<p>" + esc(roleLine("Эмбеддинги", info.embedding)) + "</p>"
+        + "<p>" + esc(roleLine("Реранкер", info.reranker)) + "</p>"
+        + "<p class='muted'>Очередь: активно " + ((info.queue || {}).active || 0) + ", ждёт " + ((info.queue || {}).waiting || 0) + "</p>"
+        + "<button type='button' class='ghost' id='copy-env'>Копировать env</button>";
+      const button = document.querySelector("#copy-env");
+      if (button) button.onclick = async () => { try { await navigator.clipboard.writeText(lines.join("\n")); } catch (error) {} };
+    }
+    function renderRag(info) {
+      if (!info) return;
+      const path = $("#rag-path");
+      const distro = $("#rag-distro");
+      if (path && document.activeElement !== path) path.value = info.path || "";
+      if (distro && document.activeElement !== distro) distro.value = info.distro || "";
+      const cluster = $("#rag-cluster");
+      const auto = $("#rag-auto");
+      if (cluster) cluster.checked = !!info.enabled;
+      if (auto) auto.checked = !!info.autostart;
+      const backend = info.backend === "cluster" ? "кластер fastagg" : (info.backend === "local" ? "локальный Ollama" : "не выбран");
+      const status = $("#rag-status");
+      if (status) status.textContent = "Путь в WSL: " + (info.wsl_path || "") + ". Модель RAG: " + backend + ".";
+      const log = $("#rag-log");
+      if (log) log.textContent = (info.log || []).join("\n");
+    }
+    async function ragPost(url, body) {
+      const response = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body || {})});
+      const payload = await response.json();
+      if (!response.ok) {
+        const log = $("#rag-log");
+        if (log) log.textContent = payload.detail || "Не удалось выполнить действие";
+        return;
+      }
+      renderRag(payload);
+    }
+    const ragForm = $("#rag-form");
+    if (ragForm) ragForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      ragPost("/api/rag", {path: $("#rag-path").value.trim(), distro: $("#rag-distro").value.trim(), autostart: $("#rag-auto").checked});
+    });
+    const ragCluster = $("#rag-cluster");
+    if (ragCluster) ragCluster.addEventListener("change", () => ragPost("/api/rag/cluster", {enabled: ragCluster.checked}));
+    const ragUp = $("#rag-up");
+    if (ragUp) ragUp.onclick = () => ragPost("/api/rag/up", {profile: "core"});
+    const ragDown = $("#rag-down");
+    if (ragDown) ragDown.onclick = () => ragPost("/api/rag/down", {profile: "core"});
+    const ragLocal = $("#rag-local");
+    if (ragLocal) ragLocal.onclick = () => ragPost("/api/rag/local", {});
+    fetch("/api/rag").then((response) => response.json()).then((info) => {
+      renderRag(info);
+      const banner = $("#rag-banner");
+      const docker = $("#rag-docker");
+      if (docker && info.docker_url) docker.textContent = info.docker_url;
+      if (banner && info.detected) {
+        banner.hidden = false;
+        banner.innerHTML = "Обнаружен RAG — развернуть нужные модели. Для Docker: " + esc(info.docker_url || "") + " <button type='button' id='rag-prepare'>Развернуть</button>";
+        const button = $("#rag-prepare");
+        if (button) button.onclick = () => ragPost("/api/rag/prepare", {});
+      }
+    }).catch(() => {});
+    async function prepareRole(role) {
+      const box = $("#role-job");
+      if (box) box.textContent = "Запрос роли…";
+      const response = await fetch("/api/roles/prepare", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({role})});
+      const data = await response.json();
+      if (box) box.textContent = data.detail || data.status || JSON.stringify(data);
+    }
+    const roleEmbed = $("#role-embed");
+    if (roleEmbed) roleEmbed.onclick = () => prepareRole("embedding");
+    const roleRerank = $("#role-rerank");
+    if (roleRerank) roleRerank.onclick = () => prepareRole("rerank");
+    const programUpdate = $("#program-update");
+    if (programUpdate) programUpdate.onclick = async () => {
+      const box = $("#role-job");
+      const response = await fetch("/api/program/update", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({url: ""})});
+      const data = await response.json();
+      if (box) box.textContent = data.detail || data.status || (data.detail);
+    };
+    const checkUpdates = $("#check-updates");
+    if (checkUpdates) checkUpdates.onclick = async () => {
+      const response = await fetch("/api/updates/check", {method: "POST"});
+      state.cluster_update = await response.json();
+      renderClusterUpdate();
+    };
+    const rollUpdates = $("#roll-updates");
+    if (rollUpdates) rollUpdates.onclick = async () => {
+      const response = await fetch("/api/updates/roll", {method: "POST"});
+      const data = await response.json();
+      const history = $("#update-history");
+      if (history) history.textContent = data.detail || data.status || "";
+      refresh();
+    };
+    const adapterForm = $("#adapter-form");
+    if (adapterForm) adapterForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      await fetch("/api/adapter", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ip: $("#adapter-ip").value.trim()})});
+      refresh();
+    });
+    fetch("/api/integration").then((response) => response.json()).then(renderIntegration).catch(() => {});
+
+    refresh();
+    setInterval(refresh, 2000);
+    fetch("/api/models/pull").then((response) => response.json()).then((job) => {
+      renderPull(job);
+      if (job.status === "running" || job.status === "paused") watchPull();
+    }).catch(() => {});
+  </script>
+  <footer id="app-version" class="muted"></footer>
+</body>
+</html>

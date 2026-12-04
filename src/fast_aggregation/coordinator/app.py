@@ -1,0 +1,819 @@
+"""HTTP координатора: дашборд, реестр и прокси OpenAI API к llama-server."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
+
+from fast_aggregation.constants import DEFAULT_VRAM_RESERVE_MB
+from fast_aggregation.coordinator.service import CoordinatorService
+from fast_aggregation.discovery.udp import DiscoveryService
+from fast_aggregation.errors import FastAggError
+from fast_aggregation.node.app import AuxStartBody, AuxStopBody, RpcStartBody
+
+_INDEX = Path(__file__).resolve().parent.parent / "web" / "index.html"
+
+
+class ManualNodeBody(BaseModel):
+    address: str = Field(min_length=1)
+
+
+class RolePrepareBody(BaseModel):
+    role: str = Field(min_length=1)
+
+
+class AdapterBody(BaseModel):
+    ip: str = Field(min_length=1)
+
+
+class ProgramUpdateBody(BaseModel):
+    url: str = ""
+
+
+class StartBody(BaseModel):
+    model_path: str | None = None
+    hf_repo: str | None = None
+    ctx_size: int | None = None
+    parallel: int = 1
+    allow_cpu: bool = False
+    reserve_mb: int = DEFAULT_VRAM_RESERVE_MB
+    cache_type: str = "f16"
+    placement: str = "auto"
+    slot_save_path: str = ""
+    restart: bool = False
+
+
+class PairBody(BaseModel):
+    code: str = Field(min_length=1)
+    node_id: str = ""
+    name: str = ""
+    advertise_host: str = ""
+    http_port: int = 0
+    rpc_port: int = 0
+    cert_pem: str = ""
+
+
+class LimitsBody(BaseModel):
+    excluded: bool = False
+    max_temp_c: float | None = None
+    min_battery_percent: float | None = None
+    memory_reserve_mb: int | None = None
+    memory_cap_mb: int | None = None
+
+
+class ModelQuery(BaseModel):
+    path: str
+    ctx_size: int = 4096
+    allow_cpu: bool = False
+    reserve_mb: int = DEFAULT_VRAM_RESERVE_MB
+
+
+class ScanBody(BaseModel):
+    cidr: str = Field(min_length=1)
+    port: int = 47000
+
+
+class HfInspectBody(BaseModel):
+    url: str = Field(min_length=1)
+    token: str = ""
+
+
+class HfTokenBody(BaseModel):
+    token: str = ""
+
+
+class ModelsDirBody(BaseModel):
+    path: str = Field(min_length=1)
+
+
+class ModelFoldersBody(BaseModel):
+    paths: list[str] = Field(default_factory=list)
+    download: str = ""
+
+
+class RagSettingsBody(BaseModel):
+    path: str = ""
+    distro: str = "Ubuntu-24.04"
+    autostart: bool = False
+
+
+class RagToggleBody(BaseModel):
+    enabled: bool = False
+
+
+class RagProfileBody(BaseModel):
+    profile: str = "core"
+
+
+class HfPullBody(BaseModel):
+    files: list[dict]
+
+
+class OfferBody(BaseModel):
+    host: str = Field(min_length=1)
+    port: int = 47000
+
+
+class PlanQuery(BaseModel):
+    allow_cpu: bool = False
+    reserve_mb: int = DEFAULT_VRAM_RESERVE_MB
+    model_path: str | None = None
+    hf_repo: str | None = None
+    ctx_size: int | None = None
+    parallel: int = 1
+
+
+def create_coordinator_app(
+    service: CoordinatorService,
+    discovery: DiscoveryService | None = None,
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        service.start_background()
+        if discovery is not None:
+            discovery.start()
+        try:
+            yield
+        finally:
+            if discovery is not None:
+                discovery.stop()
+            service.shutdown()
+
+    app = FastAPI(title="fastagg coordinator", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/", response_class=HTMLResponse)
+    def dashboard() -> str:
+        return _INDEX.read_text(encoding="utf-8")
+
+    @app.get("/favicon.ico")
+    def favicon() -> Response:
+        return Response(status_code=204)
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok", "phase": service.phase}
+
+    @app.get("/api/state")
+    def state(request: Request) -> dict:
+        host = request.client.host if request.client else ""
+        return service.state(reveal_pair=host in {"127.0.0.1", "::1"})
+
+    @app.post("/api/pair")
+    def pair(body: PairBody) -> dict:
+        if not service.pair_code_ok(body.code):
+            raise HTTPException(status_code=401, detail="Неверный код сопряжения")
+        if body.cert_pem:
+            _remember_node_cert(service, body.node_id or body.name or "node", body.cert_pem)
+        if body.node_id and body.advertise_host and body.http_port:
+            service.registry.upsert_details(
+                body.node_id,
+                name=body.name or body.node_id,
+                host=body.advertise_host,
+                http_port=body.http_port,
+                rpc_port=body.rpc_port,
+                manual=True,
+            )
+        return {"token": service.token, "fingerprint": service.fingerprint}
+
+    @app.get("/api/pair/qr.svg")
+    def pair_qr(request: Request, host: str = "") -> Response:
+        client = request.client.host if request.client else ""
+        if client not in {"127.0.0.1", "::1", "testclient"}:
+            raise HTTPException(status_code=403, detail="QR сопряжения доступен только с этого компьютера")
+        view = service.state(reveal_pair=True).get("pairing") or {}
+        svg = view.get("qr_svg")
+        if not svg:
+            raise HTTPException(status_code=404, detail="Сопряжение выключено")
+        return Response(content=svg, media_type="image/svg+xml")
+
+    @app.post("/api/pair/rotate")
+    def rotate_pair(request: Request) -> dict:
+        host = request.client.host if request.client else ""
+        if host not in {"127.0.0.1", "::1"}:
+            raise HTTPException(status_code=403, detail="Новый код можно выпустить только на этом компьютере")
+        return service.rotate_pairing_code() or {}
+
+    @app.get("/api/capacity")
+    def capacity(ctx: int = 4096, allow_cpu: bool = False, reserve_mb: int = DEFAULT_VRAM_RESERVE_MB) -> dict:
+        return service.capacity_report(allow_cpu=allow_cpu, reserve_mb=reserve_mb, ctx=max(0, ctx))
+
+    @app.post("/api/models/dir")
+    def save_models_dir(body: ModelsDirBody) -> dict:
+        try:
+            return service.set_models_dir(body.path)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/models/dirs")
+    def save_model_dirs(body: ModelFoldersBody) -> dict:
+        try:
+            return service.set_model_folders(body.paths, body.download)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/rag")
+    def rag_state() -> dict:
+        return service.rag_state()
+
+    @app.post("/api/rag/prepare")
+    def rag_prepare() -> dict:
+        try:
+            return service.prepare_rag()
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/roles/prepare")
+    def role_prepare(body: RolePrepareBody) -> dict:
+        try:
+            return service.prepare_role(body.role)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/adapter")
+    def set_adapter(body: AdapterBody) -> dict:
+        try:
+            return service.set_adapter(body.ip)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/program/update")
+    def program_update(body: ProgramUpdateBody) -> dict:
+        try:
+            return service.begin_program_update(body.url)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _installer_auth(request: Request) -> None:
+        if service.token and request.headers.get("authorization") != f"Bearer {service.token}":
+            raise HTTPException(status_code=401, detail="Нужен токен кластера")
+
+    @app.get("/updates/setup.exe")
+    @app.get("/v1/updates/installer")
+    def serve_setup(request: Request) -> FileResponse:
+        _installer_auth(request)
+        path = service.installer_file()
+        if path is None:
+            raise HTTPException(status_code=404, detail="Установщик ещё не лежит в папке updates")
+        return FileResponse(path, filename=path.name)
+
+    @app.get("/api/chats")
+    def chats_get() -> dict:
+        return {"chats": service.chats_view()}
+
+    @app.post("/api/chats")
+    def chats_save(body: dict) -> dict:
+        chats = body.get("chats") if isinstance(body, dict) else None
+        if not isinstance(chats, list):
+            raise HTTPException(status_code=400, detail="Нужен список диалогов")
+        return service.save_chats(chats)
+
+    @app.get("/api/presets")
+    def presets_get() -> dict:
+        return {"presets": service.presets_view()}
+
+    @app.post("/api/presets")
+    def presets_save(body: dict) -> dict:
+        try:
+            return service.save_preset(str(body.get("model") or ""), body.get("preset") if isinstance(body.get("preset"), dict) else {})
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/documents")
+    async def documents_upload(request: Request) -> dict:
+        name = request.headers.get("x-file-name") or "file.txt"
+        data = await request.body()
+        if not data:
+            raise HTTPException(status_code=400, detail="Нужен файл")
+        try:
+            return service.ingest_document(name, data)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/documents/context")
+    def documents_context(body: dict) -> dict:
+        try:
+            return service.document_context(str(body.get("query") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/keys")
+    def keys_list() -> dict:
+        return {"keys": service.api_keys_view()}
+
+    @app.post("/api/keys")
+    def keys_create(body: dict) -> dict:
+        return service.create_api_key(str(body.get("name") or ""))
+
+    @app.delete("/api/keys/{key_id}")
+    def keys_revoke(key_id: str) -> dict:
+        return service.revoke_api_key(key_id)
+
+    @app.post("/api/bench/modes")
+    def bench_modes() -> dict:
+        return service.compare_placement_modes()
+
+    @app.post("/api/nodes/wake")
+    def wake(body: dict) -> dict:
+        try:
+            return service.wake_node(str(body.get("node_id") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/diagnostics")
+    def diagnostics() -> Response:
+        payload = service.diagnostics_zip()
+        return Response(content=payload, media_type="application/zip", headers={"Content-Disposition": "attachment; filename=fastagg-diagnostics.zip"})
+
+    @app.post("/api/nodes/firewall")
+    def firewall(body: dict) -> dict:
+        try:
+            return service.fix_firewall(str(body.get("host") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/updates/check")
+    def updates_check() -> dict:
+        return service.check_cluster_updates()
+
+    @app.post("/api/updates/roll")
+    def updates_roll() -> dict:
+        try:
+            return service.start_cluster_rollout()
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/rag")
+    def rag_save(body: RagSettingsBody) -> dict:
+        return service.save_rag_settings(body.path, body.distro, body.autostart)
+
+    @app.post("/api/rag/cluster")
+    def rag_cluster(body: RagToggleBody) -> dict:
+        try:
+            return service.rag_set_cluster(body.enabled)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/rag/up")
+    def rag_up(body: RagProfileBody) -> dict:
+        try:
+            return service.rag_compose(body.profile, down=False)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/rag/local")
+    def rag_local() -> dict:
+        try:
+            return service.rag_use_local()
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/rag/down")
+    def rag_down(body: RagProfileBody) -> dict:
+        try:
+            return service.rag_compose(body.profile, down=True)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/models")
+    def models(ctx: int = 4096, allow_cpu: bool = False, reserve_mb: int = DEFAULT_VRAM_RESERVE_MB) -> dict:
+        rows = service.list_local_models(ctx, allow_cpu, reserve_mb)
+        usable = sum(int(device.get("memory_mb") or 0) for device in ((service.plan.to_dict() if service.plan else {}).get("devices") or []))
+        if not usable:
+            for node in service.registry.public_nodes():
+                for gpu in ((node.get("resources") or {}).get("gpus") or []):
+                    usable += int(gpu.get("vram_total_mb") or 0)
+        return {
+            "directory": str(service.models_dir) if service.models_dir else None,
+            "directories": [str(folder) for folder in service.model_folders()],
+            "models": rows,
+            "advice": service.quant_advice([{"name": row.get("name"), "size_mib": row.get("size_mib")} for row in rows], usable, ctx),
+        }
+
+    @app.get("/api/models/hf/token")
+    def hf_token_state() -> dict:
+        from fast_aggregation.models_pull import load_token
+
+        return {"saved": bool(load_token(service.data_dir))}
+
+    @app.post("/api/models/hf/token")
+    def hf_token_save(body: HfTokenBody) -> dict:
+        from fast_aggregation.models_pull import save_token
+
+        save_token(service.data_dir, body.token)
+        return {"saved": bool(body.token.strip())}
+
+    @app.post("/api/models/hf/inspect")
+    def hf_inspect(body: HfInspectBody) -> dict:
+        from fast_aggregation.models_pull import save_token
+
+        if body.token.strip():
+            save_token(service.data_dir, body.token)
+        try:
+            return service.model_puller().inspect(body.url)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/models/pull")
+    def hf_pull(body: HfPullBody) -> dict:
+        from fast_aggregation.models_pull import files_from_payload
+
+        try:
+            files = files_from_payload(body.files)
+            return service.model_puller().start(files)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/models/pull")
+    def hf_pull_state() -> dict:
+        puller = getattr(service, "_model_puller", None)
+        if puller is None:
+            return {"status": "idle", "directory": str(service.models_dir) if service.models_dir else None}
+        return puller.view()
+
+    @app.post("/api/models/pull/pause")
+    def hf_pause() -> dict:
+        return service.model_puller().pause()
+
+    @app.post("/api/models/pull/resume")
+    def hf_resume() -> dict:
+        return service.model_puller().resume()
+
+    @app.post("/api/models/pull/cancel")
+    def hf_cancel() -> dict:
+        return service.model_puller().cancel()
+
+    @app.post("/api/models/preview")
+    def preview_model(body: ModelQuery) -> dict:
+        return service.describe_model(body.path, ctx=body.ctx_size, allow_cpu=body.allow_cpu, reserve_mb=body.reserve_mb)
+
+    @app.post("/api/nodes/{node_id}/limits")
+    def limits(node_id: str, body: LimitsBody) -> dict:
+        try:
+            saved = service.set_limits(node_id, body.model_dump())
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return saved
+
+    @app.get("/api/engine")
+    def engine() -> dict:
+        return service.engine_snapshot()
+
+    @app.get("/runtime/{asset_name}")
+    def runtime_asset(asset_name: str, request: Request) -> FileResponse:
+        if service.token:
+            if request.headers.get("authorization") != f"Bearer {service.token}":
+                raise HTTPException(status_code=401, detail="Нужен токен кластера")
+        from fast_aggregation.runtime.downloads import find_staged_archive
+
+        found = find_staged_archive(service.data_dir / "runtimes", asset_name)
+        if found is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Сборка не подготовлена на координаторе. Импортируйте архив локально.",
+            )
+        return FileResponse(found, filename=asset_name)
+
+    @app.post("/api/scan")
+    def scan(body: ScanBody) -> dict:
+        try:
+            return service.begin_scan(body.cidr, body.port)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/scan")
+    def scan_state() -> dict:
+        return service.scan_view()
+
+    @app.post("/api/nodes/offer")
+    def offer_node(body: OfferBody) -> dict:
+        try:
+            return service.push_offer(body.host, body.port)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/plan")
+    def plan(body: PlanQuery) -> dict:
+        try:
+            placement = service.preview_plan(allow_cpu=body.allow_cpu, reserve_mb=body.reserve_mb)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "plan": placement.to_dict(),
+            "command": service.command_preview(
+                placement,
+                model_path=body.model_path,
+                hf_repo=body.hf_repo,
+                ctx_size=body.ctx_size,
+                parallel=body.parallel,
+            ),
+        }
+
+    @app.post("/api/nodes")
+    def add_node(body: ManualNodeBody) -> dict:
+        try:
+            return service.add_manual(body.address)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/nodes/{node_id}")
+    def delete_node(node_id: str) -> dict[str, bool]:
+        try:
+            service.remove_node(node_id)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True}
+
+    @app.get("/api/cluster/status")
+    def cluster_status() -> dict:
+        return service.deploy_view()
+
+    @app.post("/api/cluster/start")
+    def start_cluster(body: StartBody) -> dict:
+        try:
+            return service.start_cluster(
+                model_path=_blank(body.model_path),
+                hf_repo=_blank(body.hf_repo),
+                ctx_size=body.ctx_size,
+                parallel=body.parallel,
+                allow_cpu=body.allow_cpu,
+                reserve_mb=body.reserve_mb,
+                cache_type=body.cache_type or "f16",
+                placement=body.placement or "auto",
+                slot_save_path=body.slot_save_path or None,
+                restart=bool(body.restart),
+            )
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/cluster/switch")
+    def switch_model(body: StartBody) -> dict:
+        if not body.model_path:
+            raise HTTPException(status_code=400, detail="Нужен путь к GGUF")
+        try:
+            return service.switch_model(body.model_path)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/cluster/stop")
+    def stop_cluster() -> dict:
+        return service.stop_cluster()
+
+    if service.node is not None:
+        node = service.node
+
+        @app.get("/v1/node")
+        def local_node() -> dict:
+            node.refresh_resources()
+            described = node.describe()
+            service.apply_payload(described, manual=False)
+            return described
+
+        @app.post("/v1/rpc/start")
+        def local_rpc_start(body: RpcStartBody) -> dict:
+            try:
+                result = node.start_rpc(body.release, body.backend, body.cache)
+            except FastAggError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            service.publish_local()
+            return result
+
+        @app.post("/v1/rpc/stop")
+        def local_rpc_stop() -> dict:
+            result = node.stop_rpc()
+            service.publish_local()
+            return result
+
+        @app.post("/v1/aux/start")
+        def local_aux_start(body: AuxStartBody) -> dict:
+            try:
+                return node.start_aux(body.role, body.model_path, body.port, body.extra_args)
+            except FastAggError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        @app.post("/v1/aux/stop")
+        def local_aux_stop(body: AuxStopBody) -> dict:
+            return node.stop_aux(body.role)
+
+        @app.post("/v1/models/status")
+        def local_model_status(body: dict) -> dict:
+            return node.model_status(str(body.get("name") or ""), int(body.get("size") or 0), str(body.get("sha256") or ""))
+
+        @app.post("/v1/models/upload")
+        async def local_model_upload(request: Request) -> dict:
+            name = request.headers.get("x-file-name") or "model.gguf"
+            sha = request.headers.get("x-sha256") or ""
+            partial = node.open_model_partial(name)
+            try:
+                with partial.open("wb") as handle:
+                    async for chunk in request.stream():
+                        handle.write(chunk)
+                return node.finish_model_upload(name, partial, sha)
+            except FastAggError as exc:
+                partial.unlink(missing_ok=True)
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        @app.post("/v1/replica/start")
+        def local_replica_start(body: dict) -> dict:
+            try:
+                return node.start_replica(str(body.get("model_path") or ""), int(body.get("port") or 0))
+            except FastAggError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+    async def proxy_openai(path: str, request: Request) -> StreamingResponse:
+        if not service.authorize_api(request.headers.get("authorization")):
+            raise HTTPException(status_code=401, detail="Нужен ключ API. Создайте его на странице «Интеграции / API».")
+        if path == "models" and request.method == "GET":
+            return JSONResponse(service.openai_models())
+        if path == "embeddings" and request.method == "POST":
+            try:
+                payload = await request.json()
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Нужен JSON") from exc
+            raw = payload.get("input") if isinstance(payload, dict) else None
+            texts = [raw] if isinstance(raw, str) else [str(item) for item in raw or []]
+            try:
+                vectors = service._embed_texts(texts)
+            except Exception as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            return JSONResponse(
+                {
+                    "object": "list",
+                    "data": [{"object": "embedding", "index": index, "embedding": vector} for index, vector in enumerate(vectors)],
+                }
+            )
+        if service.phase != "running":
+            raise HTTPException(
+                status_code=503,
+                detail="Кластер не запущен. На вкладке «Модели» выберите локальный GGUF и нажмите «Запустить».",
+            )
+        queue = service.generation_queue()
+        service.tune_queue()
+        client_name = (request.headers.get("x-fastagg-client") or "браузер")[:40]
+        chat_post = request.method in {"POST", "PUT", "PATCH"} and path in {"chat/completions", "completions"}
+        replica_id = None
+        needs_slot = chat_post
+        if needs_slot and not queue.acquire(client_name):
+            raise HTTPException(status_code=429, detail=queue.full_message(), headers={"Retry-After": "2"})
+        if needs_slot:
+            service.note_chat(True)
+        if service.uses_replicas():
+            replica = service.acquire_replica()
+            if replica is None:
+                if needs_slot:
+                    service.note_chat(False)
+                    queue.release(client_name)
+                raise HTTPException(status_code=503, detail="Нет доступной реплики. Узел недоступен или копия модели не готова.")
+            replica_id = str(replica["node_id"])
+            url = f"http://{replica['host']}:{replica['port']}/v1/{path}"
+        else:
+            url = f"http://127.0.0.1:{service.engine_port}/v1/{path}"
+        body = await request.body()
+        if path in {"chat/completions", "completions"} and body:
+            body = _with_prompt_cache(body)
+        headers = {
+            key: value
+            for key, value in request.headers.items()
+            if key.lower() not in {"host", "content-length", "connection"}
+        }
+        client = httpx.AsyncClient(timeout=None)
+        try:
+            upstream = await client.send(
+                client.build_request(
+                    request.method,
+                    url,
+                    content=body,
+                    headers=headers,
+                    params=request.query_params,
+                ),
+                stream=True,
+            )
+        except httpx.HTTPError as exc:
+            await client.aclose()
+            if replica_id:
+                service.fail_replica(replica_id, "недоступен")
+                nxt = service.acquire_replica()
+                if nxt is None:
+                    if needs_slot:
+                        service.note_chat(False)
+                        queue.release(client_name)
+                    raise HTTPException(status_code=503, detail=f"Реплика недоступна: {exc}") from exc
+                replica_id = str(nxt["node_id"])
+                url = f"http://{nxt['host']}:{nxt['port']}/v1/{path}"
+                client = httpx.AsyncClient(timeout=None)
+                try:
+                    upstream = await client.send(
+                        client.build_request(request.method, url, content=body, headers=headers, params=request.query_params),
+                        stream=True,
+                    )
+                except httpx.HTTPError as again:
+                    await client.aclose()
+                    service.fail_replica(replica_id, "недоступен")
+                    if needs_slot:
+                        service.note_chat(False)
+                        queue.release(client_name)
+                    raise HTTPException(status_code=503, detail=f"Реплики недоступны: {again}") from again
+            else:
+                if needs_slot:
+                    service.note_chat(False)
+                    queue.release(client_name)
+                raise HTTPException(status_code=502, detail=f"llama-server недоступен: {exc}") from exc
+
+        async def chunks() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in upstream.aiter_raw():
+                    if await request.is_disconnected():
+                        break
+                    yield chunk
+            finally:
+                await upstream.aclose()
+                await client.aclose()
+                if replica_id:
+                    service.release_replica(replica_id)
+                if needs_slot:
+                    service.note_chat(False)
+                    queue.release(client_name)
+
+        media = upstream.headers.get("content-type")
+        return StreamingResponse(chunks(), status_code=upstream.status_code, media_type=media)
+
+    @app.post("/api/bench")
+    def start_bench() -> dict:
+        try:
+            return service.start_bench(manual=True)
+        except FastAggError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/bench")
+    def bench_state() -> dict:
+        return service.bench_view()
+
+    @app.post("/api/bench/cancel")
+    def cancel_bench() -> dict:
+        return service.cancel_bench()
+
+    @app.post("/api/update")
+    def update_sources() -> dict:
+        try:
+            report = service.begin_update()
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if report.get("restart"):
+            import threading
+
+            threading.Timer(0.4, service.restart_process).start()
+        return report
+
+    @app.get("/api/integration")
+    def integration() -> dict:
+        return service.integration_view()
+
+    return app
+
+
+def _remember_node_cert(service: CoordinatorService, node_id: str, pem: str) -> None:
+    if "BEGIN CERTIFICATE" not in pem:
+        raise HTTPException(status_code=400, detail="Сертификат узла должен быть в PEM")
+    bundle = getattr(service, "trusted_bundle", None)
+    if bundle is None:
+        return
+    path = service.data_dir / "trusted" / f"{node_id}.pem"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(pem, encoding="utf-8")
+    existing = Path(bundle).read_text(encoding="utf-8") if Path(bundle).is_file() else ""
+    if pem.strip() not in existing:
+        with Path(bundle).open("a", encoding="utf-8") as handle:
+            handle.write("\n" + pem.strip() + "\n")
+
+
+def _with_prompt_cache(body: bytes) -> bytes:
+    import json
+
+    try:
+        payload = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return body
+    if not isinstance(payload, dict):
+        return body
+    payload.setdefault("cache_prompt", True)
+    return json.dumps(payload).encode("utf-8")
+
+
+def _blank(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None

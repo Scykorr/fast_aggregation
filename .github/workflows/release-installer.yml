@@ -1,0 +1,42 @@
+name: Release small installer
+
+# Не запускается на обычный push и pull request.
+# Только тег v* или ручной workflow_dispatch. Своего установщика этот workflow
+# не собирает: номер GITHUB_RUN_NUMBER здесь давал b1 и b2 вместо утверждённой
+# сборки Windows installer того же коммита.
+on:
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: "Предварительный выпуск"
+        type: boolean
+        default: true
+  push:
+    tags: ["v*"]
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Take the approved small installer for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/pick_installer.py --sha "${{ github.sha }}" --tag "${{ github.ref_name }}" --out dist/release
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ github.event_name != 'workflow_dispatch' || inputs.prerelease }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: |
+            dist/release/*

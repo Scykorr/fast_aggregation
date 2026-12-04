@@ -1,0 +1,3492 @@
+"""Оркестрация: опрос узлов, план памяти, запуск RPC и llama-server."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import platform
+import re
+import sys
+import threading
+import time
+import urllib.parse
+from collections.abc import Callable
+from pathlib import Path
+
+import httpx
+
+from fast_aggregation.cluster.catalog import recommend, summarize_capacity
+from fast_aggregation.cluster.fit import assert_fits, estimate_need
+from fast_aggregation.cluster.health import shed_reasons
+from fast_aggregation.cluster.planner import plan_placement
+from fast_aggregation.cluster.registry import NodeRegistry
+from fast_aggregation.constants import COORDINATOR_PORT, DEFAULT_LLAMA_RELEASE, ENGINE_PORT, NODE_HTTP_PORT
+from fast_aggregation.version import full_version, product_version
+from fast_aggregation.coordinator.client import HttpNodeClient, NodeClient
+from fast_aggregation.discovery.scan import hosts_in_cidr, scan_tcp
+from fast_aggregation.errors import FastAggError, PlacementError, RuntimeError_
+from fast_aggregation.models import NodeLimits, PlacementPlan, limits_from_dict, resources_from_dict
+from fast_aggregation.node.service import NodeService
+from fast_aggregation.resources.probe import normalize_arch
+from fast_aggregation.runtime.commands import llama_server_argv, preview_command
+from fast_aggregation.runtime.downloads import ensure_runtime, executable, missing_runtime_message, required_runtime_names
+from fast_aggregation.runtime.processes import ManagedProcess, reap_orphaned_servers
+from fast_aggregation.runtime.releases import engine_backend
+
+log = logging.getLogger("fast_aggregation")
+
+ProcessFactory = Callable[[list[str], Path | None, Path], ManagedProcess]
+HealthCheck = Callable[[], bool]
+
+
+class CoordinatorService:
+    def __init__(
+        self,
+        *,
+        registry: NodeRegistry,
+        data_dir: Path,
+        release: str = DEFAULT_LLAMA_RELEASE,
+        engine_port: int = ENGINE_PORT,
+        node: NodeService | None = None,
+        client: NodeClient | None = None,
+        background: bool = True,
+        process_factory: ProcessFactory | None = None,
+        health_check: HealthCheck | None = None,
+        runtime_fetcher: Callable[[str, str, str, str], Path] | None = None,
+        poll_interval: float = 3.0,
+        token: str = "",
+        pairing_code: str = "",
+        fingerprint: str = "",
+    ) -> None:
+        self.registry = registry
+        self.data_dir = data_dir
+        self.release = release
+        self.engine_port = engine_port
+        self.node = node
+        self.client = client or HttpNodeClient(token=token)
+        self.background = background
+        self._process_factory = process_factory or _default_process
+        self._health_check = health_check
+        self._runtime_fetcher = runtime_fetcher
+        self.poll_interval = poll_interval
+        self.token = token
+        self.pairing_code = pairing_code
+        self.fingerprint = fingerprint
+        self.phase = "idle"
+        self.error: str | None = None
+        self.deploy = {"stage": "idle", "label": "", "detail": "", "percent": None, "nodes": []}
+        self.plan: PlacementPlan | None = None
+        self.engine: ManagedProcess | None = None
+        self._started_remote: list[tuple[str, int, str]] = []
+        self._started_aux: list[tuple[str, int, str]] = []
+        self._reap_orphans()
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._launch: dict | None = None
+        self._restarts = 0
+        self._degrade_not_before = 0.0
+        self._poll_ticks = 0
+        self._pair_fails = 0
+        self._pair_locked_until = 0.0
+        self.public_host = "127.0.0.1"
+        self.public_port = COORDINATOR_PORT
+        self.trusted_bundle: Path | None = None
+        self.models_dir: Path | None = None
+        self.allow_download = False
+
+    def _reap_orphans(self) -> None:
+        try:
+            reap_orphaned_servers(self.data_dir / "runtimes")
+        except Exception:
+            log.exception("Проверка осиротевших процессов llama.cpp не выполнена")
+
+    def start_background(self) -> None:
+        self.publish_local()
+        self._load_persisted_roles()
+        if not self.background or self._thread is not None:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._poll_loop, name="fa-poll", daemon=True)
+        self._thread.start()
+        self._schedule_restore()
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None
+        restore = getattr(self, "_restore_thread", None)
+        if restore is not None:
+            restore.join(timeout=2)
+            self._restore_thread = None
+        try:
+            self.stop_cluster()
+        except FastAggError:
+            pass
+        if self.node is not None:
+            self.node.stop_rpc()
+
+    def publish_local(self) -> None:
+        if self.node is None:
+            return
+        described = self.node.describe()
+        self.apply_payload(described, manual=False)
+
+    def apply_payload(self, payload: dict, *, manual: bool) -> None:
+        resources = None
+        if isinstance(payload.get("resources"), dict):
+            resources = resources_from_dict(payload["resources"])
+        rpc = payload.get("rpc") if isinstance(payload.get("rpc"), dict) else {}
+        node_id = str(payload.get("node_id") or "")
+        if not node_id:
+            raise FastAggError("Ответ узла не содержит node_id")
+        self.registry.upsert_details(
+            node_id,
+            name=str(payload.get("name") or node_id),
+            host=str(payload.get("advertise_host") or payload.get("host") or ""),
+            http_port=int(payload.get("http_port") or 0),
+            rpc_port=int(payload.get("rpc_port") or 0),
+            resources=resources,
+            preferred_backend=str(payload.get("preferred_backend") or "auto"),
+            rpc_running=bool(rpc.get("running")),
+            rpc_backend=rpc.get("backend"),
+            rpc_error=rpc.get("error") or "",
+            rpc_pid=int(rpc["pid"]) if rpc.get("pid") else 0,
+            resource_error=str(payload.get("probe_error") or ""),
+            manual=manual,
+            paired=bool(payload["paired"]) if "paired" in payload else None,
+            summary=str(payload.get("summary") or "") or None,
+            version=str(payload["version"]) if payload.get("version") else None,
+            mac=str(payload.get("mac") or "") or None,
+        )
+
+    def add_manual(self, address: str) -> dict:
+        host, port = parse_address(address)
+        payload = self.client.fetch(host, port)
+        payload["advertise_host"] = host
+        payload["http_port"] = port
+        self.apply_payload(payload, manual=True)
+        node_id = str(payload.get("node_id"))
+        tracked = self.registry.get(node_id)
+        if tracked is None:
+            raise FastAggError("Узел не попал в реестр")
+        return tracked.to_public(time.time(), self.registry.ttl)
+
+    def remove_node(self, node_id: str) -> None:
+        if self.node is not None and node_id == self.node.settings.node_id:
+            raise FastAggError("Локальный узел координатора остаётся в списке, пока координатор запущен")
+        if not self.registry.remove(node_id):
+            raise FastAggError("Узел не найден")
+
+    def preview_plan(self, *, allow_cpu: bool, reserve_mb: int, need_mb: float | None = None) -> PlacementPlan:
+        return plan_placement(
+            self._nodes_after_aux(),
+            allow_cpu=allow_cpu,
+            reserve_mb=reserve_mb,
+            need_mb=need_mb,
+        )
+
+    def generation_queue(self):
+        from fast_aggregation.api.queue import GenerationQueue
+
+        queue = getattr(self, "_gen_queue", None)
+        if queue is None:
+            queue = GenerationQueue()
+            self._gen_queue = queue
+        return queue
+
+    def tune_queue(self) -> None:
+        queue = self.generation_queue()
+        if self.uses_replicas():
+            replicas = getattr(self, "_replicas", []) or []
+            ready = [item for item in replicas if item.get("state") == "available"]
+            queue.limit = max(1, len(ready) or len(replicas) or 1)
+        else:
+            queue.limit = 1
+
+    def _nodes_after_aux(self):
+        from dataclasses import replace
+
+        from fast_aggregation.cluster.roles import reserve_mb, reserve_ram_mb
+
+        nodes = self.registry.cluster_nodes()
+        roles = getattr(self, "_roles", {}) or {}
+        vram_reserved = reserve_mb(roles)
+        ram_reserved = reserve_ram_mb(roles)
+        if not vram_reserved and not ram_reserved:
+            return nodes
+        adjusted = []
+        for node in nodes:
+            vram_take = vram_reserved.get(node.node_id, 0)
+            ram_take = ram_reserved.get(node.node_id, 0)
+            resources = node.resources
+            if (vram_take <= 0 and ram_take <= 0) or resources is None:
+                adjusted.append(node)
+                continue
+            left = vram_take
+            gpus = []
+            for gpu in resources.gpus:
+                free = gpu.vram_free_mb or 0
+                used = min(free, left)
+                gpus.append(replace(gpu, vram_free_mb=free - used))
+                left -= used
+            ram = max(0, resources.ram_available_mb - ram_take)
+            adjusted.append(replace(node, resources=replace(resources, gpus=gpus, ram_available_mb=ram)))
+        return adjusted
+
+    def _route_warnings(self) -> list[str]:
+        from fast_aggregation.bindpick import egress_ip, lan_adapters, route_warning
+
+        adapters = lan_adapters()
+        warnings = []
+        for node in self.registry.cluster_nodes():
+            if not node.host or node.host.startswith("127."):
+                continue
+            text = route_warning(node.host, adapters, egress_ip(node.host))
+            if text:
+                warnings.append(text)
+        return warnings
+
+    def _local_rpc_host(self) -> str:
+        if self.node is None:
+            return "127.0.0.1"
+        host = self.node.settings.bind_host
+        return host if host and host != "0.0.0.0" else "127.0.0.1"
+
+    def set_models_dir(self, path: str) -> dict:
+        from fast_aggregation.instance import read_state, write_state
+
+        folder = Path(path).expanduser()
+        if not str(folder).strip():
+            raise FastAggError("Укажите папку моделей")
+        folder.mkdir(parents=True, exist_ok=True)
+        self.models_dir = folder
+        state = read_state(self.data_dir)
+        state["models_dir"] = str(folder)
+        write_state(self.data_dir, state)
+        return {"directory": str(folder)}
+
+    def rag_state(self) -> dict:
+        from fast_aggregation.instance import read_state
+        from fast_aggregation.ragstack import windows_to_wsl
+
+        saved = read_state(self.data_dir)
+        path = str(saved.get("rag_path") or r"D:\RAG 5060")
+        return {
+            "path": path,
+            "wsl_path": windows_to_wsl(path),
+            "distro": str(saved.get("rag_distro") or "Ubuntu-24.04"),
+            "autostart": bool(saved.get("rag_autostart")),
+            "enabled": bool(saved.get("rag_cluster")),
+            "backend": str(getattr(self, "_rag_backend", "") or saved.get("rag_backend") or ""),
+            "health": str(getattr(self, "_rag_health", "") or ""),
+            "log": list(getattr(self, "_rag_log", []) or saved.get("rag_log") or []),
+            "detected": self._rag_detected(),
+            "docker_url": f"http://host.docker.internal:{int(getattr(self, 'api_port', 11435) or 11435)}",
+            "listen_url": "http://127.0.0.1:28080",
+        }
+
+    def _rag_detected(self) -> bool:
+        from fast_aggregation.instance import read_state
+
+        saved = read_state(self.data_dir)
+        saved_path = Path(str(saved.get("rag_path") or r"D:\RAG 5060"))
+        if (saved_path / "docker-compose.yml").is_file() or (saved_path / "docker-compose.fastagg.yml").is_file():
+            return True
+        import httpx
+
+        try:
+            response = httpx.get("http://127.0.0.1:28080/", timeout=0.6, trust_env=False)
+        except (httpx.HTTPError, OSError):
+            return False
+        return response.status_code < 500
+
+    def prepare_rag(self) -> dict:
+        """Один щелчок: чат, если его нет, плюс эмбеддинг и реранкер."""
+
+        notes = [f"Для Docker: {self.rag_state()['docker_url']}"]
+        if self.phase != "running":
+            chat = self._first_chat_model()
+            if chat is not None:
+                try:
+                    self.start_cluster(
+                        model_path=str(chat),
+                        hf_repo=None,
+                        ctx_size=4096,
+                        parallel=1,
+                        allow_cpu=False,
+                        reserve_mb=512,
+                    )
+                    notes.append(f"Запущен {chat.name}")
+                except FastAggError as exc:
+                    notes.append(str(exc))
+            else:
+                notes.append("Чат-модели в папках нет")
+        for role in ("embedding", "rerank"):
+            try:
+                spec = self.prepare_role(role)
+                notes.append(f"{role}: {spec.get('detail') or spec.get('status')}")
+            except FastAggError as exc:
+                notes.append(f"{role}: {exc}")
+        self._rag_note(" ".join(notes))
+        state = self.rag_state()
+        state["notes"] = notes
+        return state
+
+    def prepare_role(self, role: str) -> dict:
+        from fast_aggregation.cluster.modelfolders import find_gguf
+        from fast_aggregation.cluster.roles import SUGGESTED_ROLES
+
+        if role not in SUGGESTED_ROLES:
+            raise FastAggError("Роль должна быть embedding или rerank")
+        spec = SUGGESTED_ROLES[role]
+        found = find_gguf(self.model_folders(), str(spec["gguf"]))
+        if found is None:
+            job = self.start_role_download(role)
+            return {"role": role, "status": "downloading", "detail": job.get("detail") or "Скачивание", "job": job}
+        return self.assign_role(role, None, str(found))
+
+    def start_role_download(self, role: str) -> dict:
+        from fast_aggregation.cluster.roles import SUGGESTED_ROLES
+
+        spec = SUGGESTED_ROLES[role]
+        dest_dir = self.models_dir or (self.data_dir / "models")
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / str(spec["gguf"])
+        job = {"role": role, "file": dest.name, "done": 0, "total": 0, "status": "running", "detail": "Скачивание"}
+        self._role_job = job
+
+        def work() -> None:
+            from fast_aggregation.cluster.fetchfile import download_resume
+
+            try:
+                def progress(done: int, total: int) -> None:
+                    job["done"] = done
+                    job["total"] = total
+                    job["detail"] = f"{done // (1024 * 1024)} МиБ"
+
+                download_resume(str(spec["url"]), dest, on_progress=progress)
+                assigned = self.assign_role(role, None, str(dest))
+                job["status"] = "done"
+                job["detail"] = assigned.get("node_label") or "назначено"
+            except Exception as exc:
+                job["status"] = "error"
+                job["detail"] = str(exc)
+
+        threading.Thread(target=work, name="fa-role-download", daemon=True).start()
+        return job
+
+    def _first_chat_model(self) -> Path | None:
+        from fast_aggregation.cluster.roles import SUGGESTED_ROLES
+
+        skip = {str(item["gguf"]).lower() for item in SUGGESTED_ROLES.values()}
+        files: list[Path] = []
+        for folder in self.model_folders():
+            if not folder.is_dir():
+                continue
+            files.extend(path for path in folder.rglob("*.gguf") if path.is_file() and path.name.lower() not in skip)
+        if not files:
+            return None
+        files.sort(key=lambda path: path.stat().st_size)
+        return files[0]
+
+    def set_adapter(self, ip: str) -> dict:
+        from fast_aggregation.bindpick import lan_adapters, pick_lan_adapter
+        from fast_aggregation.instance import read_state, write_state
+
+        chosen = pick_lan_adapter(lan_adapters(), ip)
+        if chosen is None:
+            raise FastAggError("Такой сетевой интерфейс не найден")
+        self.public_host = chosen.ip
+        self.adapter_name = chosen.name
+        self.adapter_manual = True
+        if self.node is not None:
+            self.node.settings.advertise_host = chosen.ip
+            self.node.settings.bind_host = chosen.ip
+        state = read_state(self.data_dir)
+        state["adapter_ip"] = chosen.ip
+        state["adapter_name"] = chosen.name
+        write_state(self.data_dir, state)
+        return {"adapter": chosen.name, "ip": chosen.ip, "manual": True}
+
+    def reconcile_adapter(self) -> None:
+        if getattr(self, "adapter_manual", False) or self.phase == "running":
+            return
+        from fast_aggregation.bindpick import choose_fastest_for_nodes, lan_adapters
+
+        ips = [node.host for node in self.registry.cluster_nodes() if node.host and not node.host.startswith("127.")]
+        if not ips:
+            return
+        chosen = choose_fastest_for_nodes(lan_adapters(), ips)
+        if chosen is None or chosen.ip == getattr(self, "public_host", ""):
+            return
+        self.public_host = chosen.ip
+        self.adapter_name = chosen.name
+        if self.node is not None:
+            self.node.settings.advertise_host = chosen.ip
+            self.node.settings.bind_host = chosen.ip
+
+    def program_update_status(self) -> dict:
+        from fast_aggregation.cluster.program_update import choose_update_source, local_installer
+
+        folder = self.data_dir / "updates"
+        local = local_installer(folder)
+        lan = ""
+        if getattr(self, "public_host", "") and local is not None:
+            lan = f"http://{self.public_host}:{getattr(self, 'public_port', 47080)}/updates/setup.exe"
+        plan = choose_update_source(local=local, lan_url="", github_url="", online=False)
+        plan["job"] = getattr(self, "_update_job", None)
+        plan["lan_url"] = lan
+        return plan
+
+    def begin_program_update(self, url: str = "") -> dict:
+        from fast_aggregation.cluster.program_update import choose_update_source, local_installer, silent_install_argv
+
+        folder = self.data_dir / "updates"
+        folder.mkdir(parents=True, exist_ok=True)
+        local = local_installer(folder)
+        source = choose_update_source(
+            local=None if url else local,
+            lan_url=url,
+            github_url="",
+            online=False,
+        )
+        if source["source"] == "none" and not url:
+            from fast_aggregation.cluster.program_update import github_small_installer_url
+            from fast_aggregation.recovery import internet_open
+
+            if internet_open(timeout=1.5):
+                found = github_small_installer_url()
+                if found:
+                    source = {"source": "github", "url": found, "path": ""}
+        if source["source"] == "none":
+            raise FastAggError(source.get("detail") or "Установщик не найден")
+        job = {"status": "running", "detail": source["source"], "source": source}
+        self._update_job = job
+
+        def work() -> None:
+            try:
+                installer = Path(source["path"]) if source.get("path") else folder / "fastagg-setup.exe"
+                if source.get("url"):
+                    from fast_aggregation.cluster.fetchfile import download_resume
+
+                    download_resume(source["url"], installer)
+                if not installer.is_file():
+                    raise FastAggError("Файл установщика не появился")
+                import subprocess
+
+                subprocess.Popen(silent_install_argv(installer))
+                job["status"] = "done"
+                job["detail"] = "Установщик запущен. Программа перезапустится после установки."
+            except Exception as exc:
+                job["status"] = "error"
+                job["detail"] = str(exc)
+
+        threading.Thread(target=work, name="fa-setup-update", daemon=True).start()
+        return job
+
+    def _reach_reason(self, host: str, port: int, http_error: str) -> dict:
+        from fast_aggregation.cluster.reach import explain_unreachable
+
+        probe = getattr(self, "_reach_probe", None)
+        if probe is not None:
+            ping_ok, tcp = probe(host, port)
+        else:
+            from fast_aggregation.cluster.reach import probe_host
+
+            ping_ok, tcp = probe_host(host, port)
+        mismatch = False
+        tracked = next((item for item in self.registry.cluster_nodes() if item.host == host), None)
+        if tracked is not None and tracked.resources is not None:
+            from fast_aggregation.version import versions_differ
+
+            node = self.registry.get(tracked.node_id)
+            if node is not None:
+                mismatch = versions_differ(node.version)
+        reason = explain_unreachable(ping_ok=ping_ok, tcp=tcp, http_error=http_error, version_mismatch=mismatch)
+        if reason.get("code") == "firewall":
+            from fast_aggregation.cluster.reach import firewall_command
+            from fast_aggregation.netinfo import local_ipv4_addresses
+
+            reason["command"] = firewall_command()
+            reason["local"] = host in set(local_ipv4_addresses())
+        return reason
+
+    def fix_firewall(self, host: str) -> dict:
+        from fast_aggregation.cluster.reach import firewall_command
+        from fast_aggregation.netinfo import local_ipv4_addresses
+
+        if host not in set(local_ipv4_addresses()):
+            return {"applied": False, "command": firewall_command(), "detail": "Это чужой компьютер. Команду нужно выполнить на нём."}
+        import subprocess
+
+        command = firewall_command()
+        completed = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=15)
+        if completed.returncode != 0:
+            raise FastAggError(completed.stderr.strip() or completed.stdout.strip() or "Не удалось добавить правило")
+        return {"applied": True, "command": command, "detail": "Правило брандмауэра добавлено"}
+
+    def chats_view(self) -> list:
+        import json
+
+        path = self.data_dir / "chats.json"
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        return data if isinstance(data, list) else []
+
+    def save_chats(self, chats: list) -> dict:
+        import json
+
+        path = self.data_dir / "chats.json"
+        path.write_text(json.dumps(chats, ensure_ascii=False), encoding="utf-8")
+        return {"saved": len(chats)}
+
+    def presets_view(self) -> dict:
+        import json
+
+        path = self.data_dir / "presets.json"
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def save_preset(self, model: str, preset: dict) -> dict:
+        import json
+
+        name = (model or "").strip()
+        if not name:
+            raise FastAggError("Нужно имя модели")
+        stored = self.presets_view()
+        stored[name] = {
+            "system": str(preset.get("system") or ""),
+            "temperature": preset.get("temperature"),
+            "top_p": preset.get("top_p"),
+            "max_tokens": preset.get("max_tokens"),
+            "ctx": preset.get("ctx"),
+        }
+        (self.data_dir / "presets.json").write_text(json.dumps(stored, ensure_ascii=False), encoding="utf-8")
+        return stored[name]
+
+    def cluster_panel(self) -> list[dict]:
+        roles = getattr(self, "_roles", {}) or {}
+        by_node: dict[str, list[str]] = {}
+        for spec in roles.values():
+            label = str(spec.get("node_label") or spec.get("node") or "")
+            role = str(spec.get("role") or "")
+            if label and role:
+                by_node.setdefault(label, []).append(role)
+        mode = "реплики" if self.uses_replicas() else ("разделение" if self.plan and len({d.node_id for d in self.plan.devices}) > 1 else "один узел")
+        if self.plan is not None:
+            for device in self.plan.devices:
+                by_node.setdefault(device.node_name, [])
+                if "llm" not in by_node[device.node_name]:
+                    by_node[device.node_name].append("llm:" + mode)
+        names = {"embedding": "эмбеддинги", "rerank": "ранжирование"}
+        rows = []
+        for node in self.registry.public_nodes():
+            res = node.get("resources") or {}
+            gpus = res.get("gpus") or []
+            gpu = gpus[0] if gpus else {}
+            label = str(node.get("label") or node.get("name") or node.get("host"))
+            raw: list[str] = []
+            for key in (str(node.get("name") or ""), label):
+                for item in by_node.get(key, []):
+                    if item not in raw:
+                        raw.append(item)
+            roles = []
+            for item in raw:
+                if item.startswith("llm:"):
+                    roles.append("LLM, " + item.split(":", 1)[1])
+                else:
+                    roles.append(names.get(item, item))
+            rows.append(
+                {
+                    "name": label,
+                    "host": node.get("host"),
+                    "online": node.get("online"),
+                    "vram_free_mb": gpu.get("vram_free_mb"),
+                    "vram_total_mb": gpu.get("vram_total_mb"),
+                    "utilization": gpu.get("utilization"),
+                    "temperature_c": gpu.get("temperature_c"),
+                    "roles": roles,
+                    "reach": node.get("reach"),
+                    "last_error": node.get("last_error"),
+                }
+            )
+        return rows
+
+    def diagnostics_zip(self) -> bytes:
+        import io
+        import json
+        import zipfile
+
+        from fast_aggregation.cluster.diagnostics import redact
+
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("coordinator/state.json", redact(json.dumps(self.cluster_update_view(), ensure_ascii=False, default=str)))
+            logs = self.data_dir / "logs"
+            if logs.is_dir():
+                for path in logs.glob("*.log"):
+                    try:
+                        archive.writestr("coordinator/logs/" + path.name, redact(path.read_text(encoding="utf-8", errors="replace")[-20000:]))
+                    except OSError:
+                        continue
+            for name in ("coordinator.json", "roles.json", "membership.json", "node.json", "limits.json"):
+                file = self.data_dir / name
+                if file.is_file():
+                    archive.writestr("coordinator/" + name, redact(file.read_text(encoding="utf-8", errors="replace")))
+            for node in self.registry.public_nodes():
+                label = str(node.get("host") or node.get("name") or "node")
+                archive.writestr(
+                    f"nodes/{label}.json",
+                    redact(json.dumps({"name": node.get("label") or node.get("name"), "host": node.get("host"), "version": node.get("version"), "last_error": node.get("last_error"), "reach": node.get("reach"), "rpc": node.get("rpc")}, ensure_ascii=False)),
+                )
+        return buffer.getvalue()
+
+    def documents_view(self) -> list[dict]:
+        rows = []
+        for item in self._doc_store():
+            rows.append({"file": item.get("file"), "chunks": len(item.get("chunks") or [])})
+        return rows
+
+    def ingest_document(self, name: str, data: bytes) -> dict:
+        from fast_aggregation.cluster.documents import chunk_document, extract_text
+
+        safe = Path(name).name
+        suffix = safe.lower().rsplit(".", 1)[-1]
+        if suffix not in {"pdf", "txt", "md", "docx"}:
+            raise FastAggError("Нужен файл PDF, TXT, MD или DOCX")
+        pages = extract_text(safe, data)
+        chunks = chunk_document(safe, pages)
+        if not chunks:
+            raise FastAggError("В файле нет текста")
+        vectors = self._embed_texts([chunk["text"] for chunk in chunks])
+        if len(vectors) != len(chunks):
+            raise FastAggError("Эмбеддинг вернул не все фрагменты")
+        store = [item for item in self._doc_store() if item.get("file") != safe]
+        store.append({"file": safe, "chunks": chunks, "vectors": vectors})
+        self._write_docs(store)
+        return {"file": safe, "pages": len(pages), "chunks": len(chunks)}
+
+    def document_context(self, query: str, k: int = 4) -> dict:
+        from fast_aggregation.cluster.documents import apply_rerank, citation_block, top_chunks
+
+        chunks: list[dict] = []
+        vectors: list[list[float]] = []
+        for item in self._doc_store():
+            chunks.extend(item.get("chunks") or [])
+            vectors.extend(item.get("vectors") or [])
+        if not chunks:
+            return {"chunks": [], "prompt": ""}
+        query_vector = self._embed_texts([query])[0]
+        picked = top_chunks(query_vector, chunks, vectors, k=8)
+        hook = getattr(self, "_reranker", None)
+        if hook is not None:
+            picked = apply_rerank(picked, hook(query, [row["text"] for row in picked]))
+        else:
+            try:
+                from fast_aggregation.api.bridge import _proxy_role
+
+                picked = apply_rerank(picked, _proxy_role(self, "rerank", {"query": query, "documents": [row["text"] for row in picked]}, "rerank"))
+            except Exception:
+                pass
+        top = picked[: max(1, k)]
+        public = [
+            {"file": row.get("file"), "page": row.get("page"), "text": row.get("text"), "score": row.get("score")}
+            for row in top
+        ]
+        return {"chunks": public, "prompt": citation_block(public)}
+
+    def _doc_store(self) -> list:
+        import json
+
+        cached = getattr(self, "_documents", None)
+        if isinstance(cached, list):
+            return cached
+        path = self.data_dir / "documents.json"
+        if not path.is_file():
+            self._documents = []
+            return self._documents
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = []
+        self._documents = data if isinstance(data, list) else []
+        return self._documents
+
+    def _write_docs(self, store: list) -> None:
+        import json
+
+        self._documents = store
+        (self.data_dir / "documents.json").write_text(json.dumps(store, ensure_ascii=False), encoding="utf-8")
+
+    def _embed_texts(self, texts: list[str]) -> list[list[float]]:
+        hook = getattr(self, "_embedder", None)
+        if hook is not None:
+            return hook(texts)
+        from fast_aggregation.api.bridge import _proxy_role
+
+        return _proxy_role(self, "embedding", {"input": texts}, "embeddings")
+
+    def api_keys_view(self) -> list[dict]:
+        from fast_aggregation.cluster.apikeys import public_key
+
+        return [public_key(item) for item in self._load_api_keys()]
+
+    def create_api_key(self, name: str) -> dict:
+        from fast_aggregation.cluster.apikeys import new_key, public_key
+
+        raw, record = new_key(name)
+        rows = self._load_api_keys()
+        rows.append(record)
+        self._write_api_keys(rows)
+        shown = public_key(record)
+        shown["key"] = raw
+        return shown
+
+    def revoke_api_key(self, key_id: str) -> dict:
+        rows = [item for item in self._load_api_keys() if item.get("id") != key_id]
+        self._write_api_keys(rows)
+        return {"keys": self.api_keys_view()}
+
+    def authorize_api(self, header: str | None) -> bool:
+        from fast_aggregation.cluster.apikeys import match_key
+
+        keys = self._load_api_keys()
+        if not keys:
+            return True
+        if not header or not header.lower().startswith("bearer "):
+            return False
+        token = header.split(" ", 1)[1].strip()
+        if self.token and token == self.token:
+            return True
+        return match_key(keys, token) is not None
+
+    def _load_api_keys(self) -> list[dict]:
+        import json
+
+        path = self.data_dir / "api-keys.json"
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        return data if isinstance(data, list) else []
+
+    def _write_api_keys(self, rows: list) -> None:
+        import json
+
+        (self.data_dir / "api-keys.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def openai_models(self) -> dict:
+        active = self.active_model() or {}
+        name = str(active.get("name") or "local")
+        return {"object": "list", "data": [{"id": name, "object": "model", "owned_by": "fastagg"}]}
+
+    def compare_placement_modes(self) -> dict:
+        from fast_aggregation.cluster.modebench import compare_modes
+
+        nodes = self.registry.public_nodes()
+        speeds = [float(node["bandwidth_mbps"]) for node in nodes if node.get("bandwidth_mbps")]
+        link = min(speeds) if speeds else None
+        devices = self.plan.devices if self.plan is not None else []
+        node_ids = {device.node_id for device in devices}
+        biggest = 0
+        per_node: dict[str, int] = {}
+        for device in devices:
+            per_node[device.node_id] = per_node.get(device.node_id, 0) + int(device.memory_mb or 0)
+            biggest = max(biggest, per_node[device.node_id])
+        model = self.active_model() or {}
+        need = float(model.get("need_mib") or 0)
+        replica_possible = bool(biggest and (not need or biggest >= need)) or len(node_ids) <= 1
+        bench = self.bench_view() if hasattr(self, "bench_view") else {}
+        latest = bench.get("latest") if isinstance(bench, dict) and isinstance(bench.get("latest"), dict) else {}
+        result_row = latest.get("result") if isinstance(latest.get("result"), dict) else latest
+        single = float(result_row.get("generation_tps") or result_row.get("tokens_per_second") or 25)
+        ttft = float(result_row.get("ttft_ms") or 400)
+        result = compare_modes(
+            single_tps=single,
+            single_ttft_ms=ttft,
+            link_mbps=link,
+            embd=4096,
+            nodes=max(1, len(node_ids) or len(nodes) or 1),
+            replica_possible=replica_possible,
+        )
+        self._mode_compare = result
+        return result
+
+    def quant_advice(self, models: list[dict], usable_mib: int, ctx: int = 4096) -> list[dict]:
+        from fast_aggregation.cluster.quants import suggest_quants
+
+        return suggest_quants(models, usable_mib, ctx=ctx)
+
+    def wake_node(self, node_id: str, automatic: bool = False) -> dict:
+        tracked = self.registry.get(node_id)
+        if tracked is None:
+            if automatic:
+                return {"sent": False, "detail": ""}
+            raise FastAggError("Узел не найден")
+        if not tracked.mac:
+            if automatic:
+                return {"sent": False, "detail": ""}
+            raise FastAggError("MAC этого компьютера ещё не известен. Он запоминается, когда узел отвечает в первый раз.")
+        import time
+
+        stamps = getattr(self, "_wol_at", None)
+        if not isinstance(stamps, dict):
+            stamps = {}
+            self._wol_at = stamps
+        now = time.time()
+        if automatic and now - float(stamps.get(node_id) or 0) < 30:
+            return {"sent": False, "detail": "Пакет уже отправлялся недавно"}
+        from fast_aggregation.cluster.wol import send_magic
+
+        send_magic(tracked.mac)
+        stamps[node_id] = now
+        return {"sent": True, "mac": tracked.mac, "detail": f"Пакет пробуждения отправлен на {tracked.name}"}
+
+    def installer_file(self) -> Path | None:
+        from fast_aggregation.cluster.program_update import local_installer
+
+        return local_installer(self.data_dir / "updates")
+
+    def cluster_update_view(self) -> dict:
+        from fast_aggregation.cluster.rollout import MANUAL, cluster_rows, versions_need_attention
+        from fast_aggregation.version import full_version, versions_differ
+
+        version = full_version()
+        own = self.node.settings.node_id if self.node is not None else ""
+        remote = [node for node in self.registry.public_nodes() if node.get("node_id") != own]
+        rows = cluster_rows(
+            getattr(self, "public_host", "") and (getattr(self, "adapter_name", "") or "координатор") or "координатор",
+            str(getattr(self, "public_host", "") or ""),
+            version,
+            remote,
+        )
+        # Имя координатора — имя машины, не UUID.
+        import platform
+
+        rows[0]["name"] = platform.node() or "координатор"
+        latest = getattr(self, "_latest_release", None) or {}
+        latest_version = str(latest.get("version") or "")
+        differ = any(versions_differ(row.get("version"), version) for row in rows if row.get("role") == "node")
+        manual = [row["name"] for row in rows if row.get("action") == "manual"]
+        return {
+            "coordinator_version": version,
+            "latest": latest_version,
+            "latest_source": latest.get("source") or "",
+            "rows": rows,
+            "can_update": versions_need_attention(rows, latest_version, version),
+            "banner": differ,
+            "manual": manual,
+            "manual_text": MANUAL if manual else "",
+            "history": self._update_history(),
+            "job": getattr(self, "_rollout_job", None),
+        }
+
+    def _update_history(self) -> list:
+        import json
+
+        path = self.data_dir / "update-history.json"
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        return data if isinstance(data, list) else []
+
+    def _save_update_history(self, entry: dict) -> None:
+        import json
+
+        rows = self._update_history()
+        rows.append(entry)
+        path = self.data_dir / "update-history.json"
+        path.write_text(json.dumps(rows[-30:], ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def check_cluster_updates(self) -> dict:
+        from fast_aggregation.cluster.program_update import github_latest, local_installer
+        from fast_aggregation.cluster.rollout import version_from_installer_name
+        from fast_aggregation.recovery import internet_open
+        from fast_aggregation.version import version_is_newer
+
+        local = local_installer(self.data_dir / "updates")
+        found = {"version": "", "url": "", "sha256": "", "source": "none"}
+        if local is not None:
+            found = {
+                "version": version_from_installer_name(local.name),
+                "url": "",
+                "sha256": "",
+                "source": "file",
+                "path": str(local),
+            }
+        if internet_open(timeout=1.5):
+            remote = github_latest()
+            if remote.get("version") and version_is_newer(remote["version"], found["version"] or "0"):
+                found = {**remote, "source": "github"}
+        self._latest_release = found
+        return self.cluster_update_view()
+
+    def start_cluster_rollout(self) -> dict:
+        if getattr(self, "_rollout_job", None) and self._rollout_job.get("status") == "running":
+            return self._rollout_job
+        view = self.cluster_update_view()
+        if not view["can_update"] and not (self._latest_release or {}).get("version"):
+            raise FastAggError("Новой версии нет")
+        job = {"status": "running", "detail": "Подготовка", "results": []}
+        self._rollout_job = job
+
+        def work() -> None:
+            from fast_aggregation.cluster.fetchfile import download_resume
+            from fast_aggregation.cluster.program_update import local_installer, silent_install_argv
+            from fast_aggregation.cluster.rollout import backup_machine, file_sha256, run_rollout, verify_sha256
+
+            folder = self.data_dir / "updates"
+            folder.mkdir(parents=True, exist_ok=True)
+            try:
+                latest = getattr(self, "_latest_release", None) or {}
+                installer = local_installer(folder)
+                target = str(latest.get("version") or view["coordinator_version"])
+                if latest.get("source") == "github" and latest.get("url"):
+                    name = latest["url"].rstrip("/").rsplit("/", 1)[-1] or "fastagg-setup.exe"
+                    installer = folder / name
+                    download_resume(latest["url"], installer)
+                    if latest.get("sha256"):
+                        verify_sha256(installer, latest["sha256"])
+                if installer is None or not installer.is_file():
+                    raise FastAggError("Установщик не найден. Положите его в папку updates или проверьте выпуск.")
+                digest = file_sha256(installer)
+                url = f"http://{self.public_host}:{getattr(self, 'public_port', 47080)}/v1/updates/installer"
+                token = self.token
+
+                def backup(name: str) -> None:
+                    if name == "coordinator":
+                        backup_machine(self.data_dir, self.data_dir / "backup" / "before-update")
+
+                def install_remote(row: dict) -> None:
+                    method = getattr(self.client, "install_program", None)
+                    if method is None:
+                        raise FastAggError("Клиент узла не умеет обновление")
+                    tracked = self.registry.get(str(row.get("node_id") or ""))
+                    if tracked is None:
+                        raise FastAggError(f"Узел {row.get('name')} не найден")
+                    method(tracked.host, tracked.http_port, {"url": url, "sha256": digest})
+
+                def wait_remote(row: dict) -> bool:
+                    waiter = getattr(self, "_update_wait", None)
+                    if waiter is not None:
+                        return bool(waiter(row))
+                    import time
+
+                    from fast_aggregation.version import version_parts
+
+                    deadline = time.monotonic() + float(getattr(self, "update_node_timeout", 600))
+                    wanted = version_parts(target)
+                    while time.monotonic() < deadline:
+                        tracked = self.registry.get(str(row.get("node_id") or ""))
+                        if tracked is not None and version_parts(tracked.version) >= wanted:
+                            return True
+                        time.sleep(2)
+                    return False
+
+                def rollback_remote(row: dict) -> None:
+                    method = getattr(self.client, "rollback_program", None)
+                    if method is None:
+                        raise FastAggError("Откат недоступен")
+                    tracked = self.registry.get(str(row.get("node_id") or ""))
+                    if tracked is None:
+                        raise FastAggError(f"Узел {row.get('name')} не найден для отката")
+                    method(tracked.host, tracked.http_port)
+
+                def install_local() -> None:
+                    import subprocess
+
+                    subprocess.Popen(silent_install_argv(installer))
+
+                results = run_rollout(
+                    rows=view["rows"],
+                    target=target,
+                    backup=backup,
+                    install_remote=install_remote,
+                    wait_remote=wait_remote,
+                    rollback_remote=rollback_remote,
+                    install_local=install_local,
+                )
+                import time as time_mod
+
+                self._save_update_history(
+                    {
+                        "time": time_mod.strftime("%Y-%m-%d %H:%M"),
+                        "from": view["coordinator_version"],
+                        "to": target,
+                        "results": results,
+                    }
+                )
+                job["status"] = "done" if all(item.get("result") in {"updated", "manual"} for item in results) else "stopped"
+                job["results"] = results
+                job["detail"] = "Готово" if job["status"] == "done" else "Остановлено на узле"
+                try:
+                    self.restore_once()
+                except Exception:
+                    log.exception("Повторный запуск модели после обновления не удался")
+            except Exception as exc:
+                job["status"] = "error"
+                job["detail"] = str(exc)
+
+        threading.Thread(target=work, name="fa-rollout", daemon=True).start()
+        return job
+
+    def save_rag_settings(self, path: str, distro: str, autostart: bool) -> dict:
+        from fast_aggregation.instance import read_state, write_state
+
+        state = read_state(self.data_dir)
+        state["rag_path"] = path.strip() or r"D:\RAG 5060"
+        state["rag_distro"] = distro.strip() or "Ubuntu-24.04"
+        state["rag_autostart"] = bool(autostart)
+        write_state(self.data_dir, state)
+        return self.rag_state()
+
+    def _rag_note(self, text: str) -> None:
+        from fast_aggregation.instance import read_state, write_state
+
+        log = list(getattr(self, "_rag_log", []))
+        log.append(text)
+        self._rag_log = log[-12:]
+        state = read_state(self.data_dir)
+        state["rag_log"] = self._rag_log
+        if getattr(self, "_rag_backend", ""):
+            state["rag_backend"] = self._rag_backend
+        write_state(self.data_dir, state)
+
+    def _rag_project(self) -> Path:
+        path = Path(self.rag_state()["path"])
+        if not path.is_dir():
+            raise FastAggError(f"Папка RAG не найдена: {path}")
+        return path
+
+    def _kit_compose(self) -> Path:
+        bundled = Path(__file__).resolve().parents[3] / "integrations" / "rag5060" / "docker-compose.fastagg.yml"
+        beside = Path(sys.executable).resolve().parent / "docker-compose.fastagg.yml" if getattr(sys, "frozen", False) else bundled
+        return beside if beside.is_file() else bundled
+
+    def rag_set_cluster(self, enabled: bool) -> dict:
+        from fast_aggregation.instance import read_state, write_state
+        from fast_aggregation.ragstack import cluster_env, disable_cluster, enable_cluster, ensure_compose
+
+        project = self._rag_project()
+        env_path = project / ".env"
+        if enabled:
+            note = ensure_compose(project, self._kit_compose())
+            token = ""
+            updates = cluster_env(getattr(self, "api_bind", "127.0.0.1"), int(getattr(self, "api_port", 11435) or 11435), token)
+            backup = enable_cluster(env_path, updates)
+            self._rag_backend = "cluster"
+            self._rag_note(f"Кластер включён. Копия .env: {backup.name}. {note}")
+        else:
+            disable_cluster(env_path)
+            self._rag_backend = "local"
+            self._rag_note("Прежние значения .env возвращены. Локальный Ollama снова в настройках.")
+        state = read_state(self.data_dir)
+        state["rag_cluster"] = bool(enabled)
+        state["rag_backend"] = self._rag_backend
+        write_state(self.data_dir, state)
+        return self.rag_state()
+
+    def rag_compose(self, profile: str, *, down: bool = False) -> dict:
+        import subprocess
+
+        from fast_aggregation.ragstack import compose_shell
+
+        project = self._rag_project()
+        view = self.rag_state()
+        script = compose_shell(view["wsl_path"], profile, down=down)
+        try:
+            completed = subprocess.run(
+                ["wsl", "-d", view["distro"], "--", "bash", "-lc", script],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+        except FileNotFoundError as exc:
+            raise FastAggError("Команда wsl не найдена. Нужен WSL2 с установленным дистрибутивом.") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise FastAggError("docker compose в WSL не ответил за 180 секунд.") from exc
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout or "").strip()
+            raise FastAggError(detail or f"docker compose завершился с кодом {completed.returncode}")
+        self._rag_backend = "local" if profile == "ollama" and not down else ("cluster" if profile == "core" and not down else self.rag_state()["backend"])
+        action = "остановлен" if down else "запущен"
+        self._rag_note(f"Профиль {profile} {action}.")
+        return self.rag_state()
+
+    def rag_use_local(self) -> dict:
+        try:
+            self.rag_set_cluster(False)
+        except FastAggError as exc:
+            self._rag_note(str(exc))
+        return self.rag_compose("ollama", down=False)
+
+    def integration_view(self) -> dict:
+        roles = getattr(self, "_roles", {}) or {}
+        ctx = int((self._launch or {}).get("ctx_size") or 4096)
+        model = ""
+        if self._launch and self._launch.get("model_path"):
+            model = Path(str(self._launch["model_path"])).name
+        return {
+            "api_port": getattr(self, "api_port", 11435),
+            "api_bind": getattr(self, "api_bind", "127.0.0.1"),
+            "effective_ctx": ctx,
+            "llm": self._llm_public(model, ctx),
+            "embedding": _role_public(roles.get("embedding")),
+            "reranker": _role_public(roles.get("rerank")),
+            "replicas": self.replicas_view(),
+            "queue": self.generation_queue().snapshot(),
+            "failover_tries": 3,
+            "failover_budget_sec": 90,
+            "ports": {
+                "dashboard": self.public_port,
+                "api": getattr(self, "api_port", 11435),
+                "api_bind": getattr(self, "api_bind", "127.0.0.1"),
+                "rpc": getattr(self, "rpc_port", None),
+                "discovery": getattr(self, "discovery_port", None),
+            },
+            "adapter": getattr(self, "adapter_name", ""),
+        }
+
+    def pair_code_ok(self, code: str) -> bool:
+        if not self.pairing_code:
+            return False
+        if time.time() < self._pair_locked_until:
+            return False
+        offered = code.strip().upper()
+        expected = self.pairing_code.upper()
+        if len(offered) != len(expected):
+            self._pair_fails += 1
+            return False
+        if hmac.compare_digest(expected, offered):
+            self._pair_fails = 0
+            return True
+        self._pair_fails += 1
+        if self._pair_fails >= 5:
+            self._pair_locked_until = time.time() + 30
+            self._pair_fails = 0
+        return False
+
+    def discover_subnet(self, cidr: str, port: int = NODE_HTTP_PORT) -> list[str]:
+        job = self.begin_scan(cidr, port)
+        return [item["host"] for item in job.get("found") or []]
+
+    def begin_scan(self, cidr: str, port: int = NODE_HTTP_PORT) -> dict:
+        import logging
+
+        from fast_aggregation.discovery.scan import explain_scan, scan_hosts
+
+        current = getattr(self, "_scan_job", None)
+        if current and current.get("status") == "running":
+            return current
+        hosts = hosts_in_cidr(cidr)
+        job: dict = {
+            "status": "running",
+            "probed": 0,
+            "total": len(hosts),
+            "found": [],
+            "reason": "",
+            "log": [],
+            "port": port,
+        }
+        self._scan_job = job
+        log = logging.getLogger("fast_aggregation.scan")
+
+        def progress(done: int, _total: int, result) -> None:
+            job["probed"] = done
+            line = f"{result.host}: {result.state}"
+            if result.detail:
+                line += " — " + result.detail
+            job["log"] = (job["log"] + [line])[-40:]
+            log.info(line)
+            if result.state == "hello" and result.hello:
+                self._ingest_hello(result.host, port, result.hello)
+                job["found"].append(
+                    {
+                        "host": result.host,
+                        "port": port,
+                        "name": result.hello.get("name") or result.host,
+                        "summary": result.hello.get("summary") or "",
+                        "paired": bool(result.hello.get("paired")),
+                        "node_id": result.hello.get("node_id") or "",
+                    }
+                )
+
+        def work() -> None:
+            try:
+                results = scan_hosts(hosts, port, on_progress=progress)
+                job["reason"] = explain_scan(results)
+                job["status"] = "done"
+                log.info(job["reason"])
+            except FastAggError as exc:
+                job["status"] = "error"
+                job["reason"] = str(exc)
+                log.info("scan error: %s", exc)
+
+        threading.Thread(target=work, name="fa-scan", daemon=True).start()
+        return job
+
+    def scan_view(self) -> dict:
+        job = getattr(self, "_scan_job", None)
+        if not job:
+            return {"status": "idle", "probed": 0, "total": 0, "found": [], "reason": "", "log": []}
+        return job
+
+    def _ingest_hello(self, host: str, port: int, hello: dict) -> None:
+        payload = dict(hello)
+        payload["advertise_host"] = host
+        payload["http_port"] = port
+        try:
+            self.apply_payload(payload, manual=True)
+        except FastAggError:
+            return
+
+    def push_offer(self, host: str, port: int) -> dict:
+        if not self.pairing_code or not self.fingerprint:
+            raise FastAggError("На этом координаторе нет кода сопряжения")
+        scheme = "https"
+        payload = {
+            "coordinator": f"{scheme}://{self.public_host}:{self.public_port}",
+            "code": self.pairing_code,
+            "fingerprint": self.fingerprint,
+        }
+        errors: list[str] = []
+        for candidate in ("https", "http"):
+            try:
+                response = httpx.post(
+                    f"{candidate}://{host}:{port}/v1/pair/offer",
+                    json=payload,
+                    timeout=3,
+                    verify=False,
+                )
+            except httpx.HTTPError as exc:
+                errors.append(str(exc))
+                continue
+            if response.status_code >= 400:
+                errors.append(response.text.strip() or str(response.status_code))
+                continue
+            try:
+                body = response.json()
+            except ValueError:
+                body = {"status": "sent"}
+            body["host"] = host
+            return body
+        raise FastAggError("Узел не принял предложение. " + "; ".join(errors))
+
+    def pairing_card(self) -> dict | None:
+        if not self.pairing_code:
+            return None
+        from fast_aggregation.netinfo import interface_addresses, select_lan_addresses
+        from fast_aggregation.security.token import join_uri
+
+        rows = select_lan_addresses(interface_addresses(), primary_ip=str(self.public_host or ""))
+        if not rows and self.public_host and not str(self.public_host).startswith("127."):
+            rows = [{"ip": self.public_host, "name": "", "primary": True}]
+        links = []
+        primary_uri = ""
+        for row in rows:
+            uri = join_uri(row["ip"], self.public_port, self.pairing_code, self.fingerprint)
+            if row.get("primary") and not primary_uri:
+                primary_uri = uri
+            links.append(
+                {
+                    "host": row["ip"],
+                    "name": row.get("name") or "",
+                    "primary": bool(row.get("primary")),
+                    "uri": uri,
+                    "command": f'fastagg join --url "{uri}"',
+                }
+            )
+        qr_svg = pairing_qr_svg(primary_uri) if primary_uri else ""
+        return {
+            "code": self.pairing_code,
+            "fingerprint": self.fingerprint,
+            "port": self.public_port,
+            "links": links,
+            "qr_svg": qr_svg,
+        }
+
+    def rotate_pairing_code(self) -> dict:
+        from fast_aggregation.security.token import new_code
+
+        code = new_code()
+        path = self.data_dir / "pairing_code"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(code, encoding="utf-8")
+        self.pairing_code = code
+        return self.pairing_card() or {}
+
+    def command_preview(
+        self,
+        plan: PlacementPlan,
+        *,
+        model_path: str | None,
+        hf_repo: str | None,
+        ctx_size: int | None,
+        parallel: int,
+    ) -> str | None:
+        if not model_path and not hf_repo:
+            return None
+        binary = "llama-server.exe" if platform.system() == "Windows" else "llama-server"
+        try:
+            argv = llama_server_argv(
+                Path(binary),
+                plan,
+                model_path=model_path,
+                hf_repo=hf_repo,
+                port=self.engine_port,
+                ctx_size=ctx_size,
+                parallel=parallel,
+                local_node_id=self.node.settings.node_id if self.node else None,
+                local_rpc_host=self._local_rpc_host(),
+            )
+        except ValueError:
+            return None
+        return preview_command(argv)
+
+    def start_cluster(
+        self,
+        *,
+        model_path: str | None,
+        hf_repo: str | None,
+        ctx_size: int | None,
+        parallel: int,
+        allow_cpu: bool,
+        reserve_mb: int,
+        cache_type: str = "f16",
+        cache_reuse: int = 256,
+        slot_save_path: str | None = None,
+        placement: str = "auto",
+        restart: bool = False,
+    ) -> dict:
+        with self._lock:
+            if self.phase in {"starting", "stopping"}:
+                raise FastAggError("Кластер уже меняет состояние")
+            active = self.active_model()
+            same = bool(model_path and active and active.get("path") == model_path)
+            if self.phase == "running" and not (same and restart):
+                if same:
+                    raise FastAggError("Модель уже запущена. Нажмите «Перезапустить», чтобы поднять её заново.")
+                raise FastAggError("Кластер уже запущен. Сначала остановите его.")
+            self.phase = "starting"
+            self.error = None
+            self._started_remote = []
+            self._set_deploy("check", "Проверка сборки", 0)
+            try:
+                self._validate_model(model_path, hf_repo)
+                if self.node is not None:
+                    self.node.refresh_resources()
+                    self.publish_local()
+                need = estimate_need(model_path, ctx_size=ctx_size, parallel=parallel)
+                if same and restart and need is not None and self.node is not None:
+                    from fast_aggregation.recovery import credit_gpu_free
+
+                    credit_gpu_free(self.node.resources, int(need.weight_mb))
+                    self.publish_local()
+                plan = self.preview_plan(
+                    allow_cpu=allow_cpu,
+                    reserve_mb=reserve_mb,
+                    need_mb=need.total_mb if need else None,
+                )
+                mode = (placement or "auto").strip().lower()
+                if mode not in {"auto", "single", "split", "replica"}:
+                    mode = "auto"
+                if mode == "replica":
+                    plan.warnings.append("Режим реплик: на каждом подходящем узле будет своя копия модели.")
+                elif mode != "split":
+                    from fast_aggregation.cluster.planner import narrow_to_one
+
+                    single = narrow_to_one(plan, need.total_mb if need else None)
+                    if single is not None:
+                        plan = single
+                    elif mode == "single":
+                        raise PlacementError(
+                            "Модель не помещается на один узел. Выберите режим «Разделить между узлами»."
+                        )
+                credit = 0.0
+                if same and restart and need is not None:
+                    from fast_aggregation.recovery import releasable_weight_mb
+
+                    credit = releasable_weight_mb(True, need.weight_mb)
+                    assert_fits(plan, need, credit_mb=credit)
+                    self._stop_unlocked(keep_launch=True)
+                    if self.node is not None:
+                        self.node.refresh_resources()
+                        self.publish_local()
+                        if need is not None:
+                            from fast_aggregation.recovery import credit_gpu_free
+
+                            credit_gpu_free(self.node.resources, int(need.weight_mb))
+                    plan = self.preview_plan(
+                        allow_cpu=allow_cpu,
+                        reserve_mb=reserve_mb,
+                        need_mb=need.total_mb if need else None,
+                    )
+                note = assert_fits(plan, need, breakdown=self._memory_breakdown(reserve_mb))
+                if note:
+                    plan.warnings.append(note)
+                self.plan = plan
+                if len({device.node_id for device in plan.devices}) == 1 and mode != "split":
+                    self._assign_side_roles(plan.devices[0].node_id)
+                self._launch = {
+                    "model_path": model_path,
+                    "hf_repo": hf_repo,
+                    "ctx_size": ctx_size,
+                    "parallel": parallel,
+                    "allow_cpu": allow_cpu,
+                    "reserve_mb": reserve_mb,
+                    "cache_type": cache_type or "f16",
+                    "cache_reuse": cache_reuse or 256,
+                    "slot_save_path": slot_save_path or "",
+                    "placement": placement or "auto",
+                }
+                self._persisted_llm = dict(self._launch)
+                self._save_persisted()
+                if mode == "replica":
+                    self._activate_replicas(str(model_path), need, int(ctx_size or 4096))
+                    self.phase = "running"
+                    self._set_deploy("ready", "Реплики готовы", 100)
+                    return self.state()
+                self._set_deploy("rpc", "Запуск RPC на узлах", 0, nodes=[])
+                self._start_workers(plan)
+                self._set_deploy("unpack", "Распаковка сборки", 0)
+                binary = self._ensure_engine_binary()
+                argv = llama_server_argv(
+                    binary,
+                    plan,
+                    model_path=model_path,
+                    hf_repo=hf_repo,
+                    port=self.engine_port,
+                    ctx_size=ctx_size,
+                    parallel=parallel,
+                    local_node_id=self.node.settings.node_id if self.node else None,
+                    local_rpc_host=self._local_rpc_host(),
+                    cache_type=str(self._launch.get("cache_type") or "f16"),
+                    cache_reuse=int(self._launch.get("cache_reuse") or 256),
+                    slot_save_path=self._launch.get("slot_save_path") or None,
+                )
+                log_path = self.data_dir / "logs" / "llama-server.log"
+                process = self._process_factory(argv, binary.parent, log_path)
+                self.engine = process
+                process.start()
+                self._set_deploy("load", "Передача весов на узлы", 0)
+                if not self._wait_until_healthy():
+                    tail = "\n".join(process.tail(40))
+                    code = process.exit_code()
+                    reason = getattr(self, "_load_reason", "") or "нет ответа /health"
+                    code_text = f" Код выхода: {code}." if code not in (None, 0) else ""
+                    raise RuntimeError_(
+                        f"llama-server не ответил на /health. Причина: {reason}.{code_text} {tail}".rstrip()
+                    )
+                self.phase = "running"
+                self._set_deploy("ready", "Готово", 100)
+                self.schedule_bench()
+                return self.state()
+            except Exception as exc:
+                self.error = str(exc)
+                self.phase = "error"
+                stage = str(self.deploy.get("label") or "запуск")
+                self._set_deploy("error", stage, self.deploy.get("percent"), detail=str(exc))
+                log.info("Запуск не удался, останавливаю процессы этого развёртывания")
+                self._stop_processes(force=True)
+                self._reap_orphans()
+                if isinstance(exc, FastAggError):
+                    raise
+                raise RuntimeError_(str(exc)) from exc
+
+    def active_model(self) -> dict | None:
+        if self.phase != "running":
+            return None
+        launch = self._launch or {}
+        path = str(launch.get("model_path") or "")
+        if not path and not launch.get("hf_repo"):
+            return None
+        name = Path(path).name if path else str(launch.get("hf_repo"))
+        return {
+            "name": name,
+            "path": path,
+            "ctx": launch.get("ctx_size"),
+            "cache_type": launch.get("cache_type") or "f16",
+            "placement": launch.get("placement") or "auto",
+            "running": True,
+        }
+
+    def failed_model(self) -> dict | None:
+        if self.phase != "error":
+            return None
+        launch = self._launch or {}
+        path = str(launch.get("model_path") or "")
+        repo = str(launch.get("hf_repo") or "")
+        if not path and not repo:
+            return None
+        return {"name": Path(path).name if path else repo, "path": path}
+
+    def switch_model(self, model_path: str) -> dict:
+        previous = (self.active_model() or {}).get("name") or "текущей"
+        launch = dict(self._launch or {})
+        if self.phase == "running":
+            self.stop_cluster(keep_launch=True)
+        target = Path(model_path).name
+        self._set_deploy("switch", f"Переключение с {previous} на {target}", 0)
+        return self.start_cluster(
+            model_path=model_path,
+            hf_repo=None,
+            ctx_size=launch.get("ctx_size"),
+            parallel=int(launch.get("parallel") or 1),
+            allow_cpu=bool(launch.get("allow_cpu")),
+            reserve_mb=int(launch.get("reserve_mb") or 512),
+            cache_type=str(launch.get("cache_type") or "f16"),
+            cache_reuse=int(launch.get("cache_reuse") or 256),
+            slot_save_path=launch.get("slot_save_path") or None,
+            placement=str(launch.get("placement") or "auto"),
+        )
+
+    def stop_cluster(self, *, keep_launch: bool = False) -> dict:
+        with self._lock:
+            self._stop_unlocked(keep_launch=keep_launch)
+            return self.state()
+
+    def _stop_unlocked(self, *, keep_launch: bool = False) -> None:
+        self.phase = "stopping"
+        run = getattr(self, "_bench", None)
+        if run is not None:
+            run.cancel()
+        self._stop_processes()
+        self.phase = "idle"
+        self.plan = None
+        self.error = None
+        if not keep_launch:
+            self._launch = None
+            self._persisted_llm = None
+            self._llm_restore_error = None
+            self._llm_restore_give_up = False
+            self._restarts = 0
+            self._save_persisted()
+
+    def state(self, *, reveal_pair: bool = False) -> dict:
+        engine = None
+        if self.engine is not None:
+            engine = {
+                "running": self.engine.running(),
+                "pid": self.engine.pid(),
+                "port": self.engine_port,
+                "args": list(self.engine.args),
+                "log_tail": self.engine.tail(80),
+            }
+        plan = self.plan.to_dict() if self.plan else None
+        return {
+            "phase": self.phase,
+            "error": self.error,
+            "deploy": dict(self.deploy),
+            "active_model": self.active_model(),
+            "failed_model": self.failed_model(),
+            "replicas": self.replicas_view(),
+            "participate": self.node is not None,
+            "release": self.release,
+            "engine_port": self.engine_port,
+            "local_node_id": self.node.settings.node_id if self.node else None,
+            "plan": plan,
+            "nodes": self.registry.public_nodes(),
+            "engine": engine,
+            "pairing": self._pairing_view() if reveal_pair else None,
+            "bench": self.bench_view(),
+            "version": product_version(),
+            "fastagg_version": full_version(),
+            "ports": self.integration_view()["ports"],
+            "adapter": getattr(self, "adapter_name", ""),
+            "adapter_ip": getattr(self, "public_host", ""),
+            "role_job": getattr(self, "_role_job", None),
+            "program_update": self.program_update_status(),
+            "cluster_update": self.cluster_update_view(),
+            "cluster_panel": self.cluster_panel(),
+            "mode_compare": getattr(self, "_mode_compare", None),
+            "documents": self.documents_view(),
+            "route_warnings": self._route_warnings(),
+            "recovery": self.recovery_view(),
+            "commit": self.source_commit(),
+            "links": [
+                {
+                    "node_id": node.get("node_id"),
+                    "name": node.get("name"),
+                    "bandwidth_mbps": node.get("bandwidth_mbps"),
+                    "rtt_ms": node.get("rtt_ms"),
+                }
+                for node in self.registry.public_nodes()
+            ],
+        }
+
+    def set_limits(self, node_id: str, raw: dict) -> dict:
+        tracked = self.registry.get(node_id)
+        if tracked is None:
+            raise FastAggError("Узел не найден")
+        limits = limits_from_dict(raw) or NodeLimits()
+        self.registry.upsert_details(node_id, limits=limits, seen=False)
+        self._save_limits()
+        updated = self.registry.get(node_id)
+        return updated.limits.to_dict() if updated and updated.limits else {}
+
+    def capacity_report(self, *, allow_cpu: bool, reserve_mb: int, ctx: int) -> dict:
+        try:
+            plan = self.preview_plan(allow_cpu=allow_cpu, reserve_mb=reserve_mb)
+            plan_dict = plan.to_dict()
+            error = None
+        except FastAggError as exc:
+            plan = None
+            plan_dict = None
+            error = str(exc)
+        capacity = summarize_capacity(plan, self.registry.cluster_nodes())
+        from fast_aggregation.cluster.bench import annotate_speeds, load_history, mark_stale
+
+        signature = self.cluster_signature()
+        history = mark_stale(load_history(self.data_dir / "bench.json"), signature)
+        recommendations = annotate_speeds(recommend(capacity, ctx=ctx), history, signature)
+        return {
+            "raw_vram_mib": capacity.raw_vram_mib,
+            "raw_ram_mib": capacity.raw_ram_mib,
+            "usable_mib": capacity.usable_mib,
+            "node_count": capacity.node_count,
+            "slowest_mbps": capacity.slowest_mbps,
+            "compute_class": capacity.compute_class,
+            "notes": list(capacity.notes),
+            "plan": plan_dict,
+            "plan_error": error,
+            "recommendations": recommendations,
+            "local": self._local_fit_rows(ctx, allow_cpu, reserve_mb),
+            "bench": self.bench_view(),
+        }
+
+    def model_folders(self) -> list[Path]:
+        from fast_aggregation.cluster.modelfolders import candidate_dirs
+
+        folders = list(getattr(self, "model_dirs", None) or [])
+        if self.models_dir is not None:
+            folders.append(self.models_dir)
+        extras = [Path(item) for item in getattr(self, "extra_model_dirs", []) or []]
+        unique: list[Path] = []
+        for folder in candidate_dirs(self.data_dir, folders, extras):
+            if folder not in unique:
+                unique.append(folder)
+        return unique
+
+    def set_model_folders(self, paths: list[str], download: str = "") -> dict:
+        from fast_aggregation.instance import read_state, write_state
+
+        folders = []
+        for raw in paths:
+            text = str(raw).strip()
+            if not text:
+                continue
+            folder = Path(text).expanduser()
+            folder.mkdir(parents=True, exist_ok=True)
+            folders.append(folder)
+        if not folders:
+            raise FastAggError("Укажите хотя бы одну папку моделей")
+        target = Path(download).expanduser() if download else folders[0]
+        if target not in folders:
+            target.mkdir(parents=True, exist_ok=True)
+            folders.append(target)
+        self.model_dirs = folders
+        self.models_dir = target
+        state = read_state(self.data_dir)
+        state["models_dirs"] = [str(folder) for folder in folders]
+        state["models_dir"] = str(target)
+        write_state(self.data_dir, state)
+        return {"directories": state["models_dirs"], "download": str(target)}
+
+    def _local_fit_rows(self, ctx: int, allow_cpu: bool, reserve_mb: int) -> list[dict]:
+        rows = []
+        for item in self.list_local_models(ctx, allow_cpu, reserve_mb):
+            rows.append(
+                {
+                    "label": item.get("name") or "GGUF",
+                    "fits": bool(item.get("fits")),
+                    "need_mib": item.get("need_mib"),
+                    "max_context": ctx if item.get("fits") else 0,
+                    "tokens_per_second": None,
+                    "local": True,
+                    "size_mib": item.get("size_mib"),
+                }
+            )
+        return rows
+
+    def list_local_models(self, ctx: int, allow_cpu: bool, reserve_mb: int) -> list[dict]:
+        folders = [folder for folder in self.model_folders() if folder.is_dir()]
+        if not folders:
+            return []
+        from fast_aggregation.cluster.fit import ModelNeed, assert_fits
+        from fast_aggregation.models_pull import group_local_gguf
+
+        rows = []
+        files = []
+        for folder in folders:
+            files.extend(
+                path
+                for path in folder.rglob("*.gguf")
+                if path.is_file() and not path.name.endswith(".partial") and not path.name.endswith(".bad")
+            )
+        files.sort()
+        for parts in group_local_gguf(files):
+            primary = parts[0]
+            try:
+                row = self.describe_model(str(primary), ctx=ctx, allow_cpu=allow_cpu, reserve_mb=reserve_mb)
+            except (MemoryError, OSError, ValueError) as exc:
+                log.error("Файл модели не разобран: %s: %s", primary, exc)
+                rows.append(_unreadable_model(primary, exc))
+                continue
+            total = sum(path.stat().st_size for path in parts)
+            row["parts"] = [path.name for path in parts]
+            row["size_mib"] = round(total / (1024 * 1024), 1)
+            if len(parts) > 1 and row.get("kv_mib") is not None:
+                weight_mb = total / (1024 * 1024)
+                kv_mb = float(row["kv_mib"] or 0)
+                need = ModelNeed(weight_mb, kv_mb, weight_mb + kv_mb, row.get("note") or "")
+                try:
+                    plan = self.preview_plan(allow_cpu=allow_cpu, reserve_mb=reserve_mb, need_mb=need.total_mb)
+                    row["note"] = assert_fits(plan, need)
+                    row["fits"] = True
+                    row["error"] = None
+                    row["plan"] = plan.to_dict()
+                except FastAggError as exc:
+                    row["fits"] = False
+                    row["error"] = str(exc)
+                row["weight_mib"] = round(weight_mb, 1)
+                row["need_mib"] = round(need.total_mb, 1)
+            rows.append(row)
+        return rows
+
+    def describe_model(self, path: str, *, ctx: int, allow_cpu: bool, reserve_mb: int) -> dict:
+        file = Path(path)
+        try:
+            need = estimate_need(str(file), ctx_size=ctx, parallel=1) if file.is_file() else None
+        except (MemoryError, OSError, ValueError) as exc:
+            log.error("Файл модели не разобран: %s: %s", file, exc)
+            return _unreadable_model(file, exc)
+        from fast_aggregation.cluster.roles import cpu_aux_filename
+
+        breakdown = self._memory_breakdown(reserve_mb, ram=cpu_aux_filename(file.name))
+        transfer = ""
+        try:
+            if cpu_aux_filename(file.name):
+                plan = self._ram_plan()
+            else:
+                plan = self.preview_plan(
+                    allow_cpu=allow_cpu,
+                    reserve_mb=reserve_mb,
+                    need_mb=need.total_mb if need else None,
+                )
+            note = assert_fits(plan, need, breakdown=breakdown)
+            if need is not None and plan.devices:
+                transfer = self._transfer_note(plan, need.weight_mb)
+                if transfer:
+                    note = ((note + " ") if note else "") + transfer
+                    plan.warnings.append(transfer)
+            fits = True
+            error = None
+            placement = plan.to_dict()
+        except FastAggError as exc:
+            fits = False
+            error = str(exc) if breakdown in str(exc) else f"{exc} {breakdown}".strip()
+            note = None
+            placement = None
+        return {
+            "path": str(file),
+            "name": file.name,
+            "size_mib": round(file.stat().st_size / (1024 * 1024), 1) if file.is_file() else None,
+            "need_mib": round(need.total_mb, 1) if need else None,
+            "weight_mib": round(need.weight_mb, 1) if need else None,
+            "kv_mib": round(need.kv_mb, 1) if need else None,
+            "note": note,
+            "transfer": transfer if need is not None else "",
+            "fits": fits,
+            "error": error,
+            "plan": placement,
+        }
+
+    def _memory_breakdown(self, reserve_mb: int, *, ram: bool = False) -> str:
+        from fast_aggregation.cluster.fit import fit_breakdown
+        from fast_aggregation.cluster.roles import role_is_starting, role_on_cpu
+
+        nvidia_free = 0
+        ram_free = 0
+        roles = getattr(self, "_roles", {}) or {}
+        for node in self.registry.cluster_nodes():
+            resources = node.resources
+            if resources is None:
+                continue
+            ram_free += int(resources.ram_available_mb or 0)
+            for gpu in resources.gpus:
+                if gpu.vendor == "nvidia" and gpu.source == "nvidia-smi" and gpu.vram_free_mb:
+                    nvidia_free += int(gpu.vram_free_mb)
+        if ram:
+            holds = [
+                (f"{spec.get('role')} запускается на CPU", int(spec.get("need_mb") or 0))
+                for spec in roles.values()
+                if role_on_cpu(spec) and role_is_starting(spec)
+            ]
+            take = sum(amount for _name, amount in holds)
+            usable = max(0, ram_free - take)
+            return fit_breakdown(
+                nvidia_free_mb=ram_free,
+                reserve_mb=0,
+                holds=holds,
+                usable_mb=usable,
+                source="ОЗУ",
+            )
+        holds = [
+            (f"{spec.get('role')} запускается на GPU", int(spec.get("need_mb") or 0))
+            for spec in roles.values()
+            if not role_on_cpu(spec) and role_is_starting(spec)
+        ]
+        usable = max(0, nvidia_free - max(0, reserve_mb) - sum(amount for _name, amount in holds))
+        return fit_breakdown(
+            nvidia_free_mb=nvidia_free,
+            reserve_mb=max(0, reserve_mb),
+            holds=holds,
+            usable_mb=usable,
+        )
+
+    def _ram_plan(self):
+        from fast_aggregation.cluster.roles import reserve_ram_mb
+        from fast_aggregation.models import PlannedDevice, PlacementPlan
+
+        reserved = reserve_ram_mb(getattr(self, "_roles", {}) or {})
+        devices = []
+        for node in self.registry.cluster_nodes():
+            if node.resources is None or not node.online:
+                continue
+            memory = max(0, int(node.resources.ram_available_mb or 0) - int(reserved.get(node.node_id, 0)))
+            devices.append(
+                PlannedDevice(
+                    node_id=node.node_id,
+                    node_name=node.name,
+                    host=node.host,
+                    rpc_port=node.rpc_port,
+                    http_port=node.http_port,
+                    device_index=0,
+                    backend="cpu",
+                    name="ОЗУ",
+                    kind="cpu",
+                    memory_mb=memory,
+                    share=1.0,
+                )
+            )
+        return PlacementPlan(devices)
+
+    def engine_snapshot(self) -> dict:
+        layers = self.plan.to_dict()["devices"] if self.plan else []
+        if self.phase != "running":
+            return {"running": False, "slots": [], "layers": layers}
+        try:
+            response = httpx.get(f"http://127.0.0.1:{self.engine_port}/slots", timeout=1.5)
+            slots = response.json() if response.status_code == 200 else []
+        except (httpx.HTTPError, ValueError):
+            slots = []
+        return {"running": True, "slots": slots if isinstance(slots, list) else [], "layers": layers}
+
+    def _save_limits(self) -> None:
+        import json
+
+        payload = {}
+        for node in self.registry.public_nodes():
+            if node.get("limits"):
+                payload[node["node_id"]] = node["limits"]
+        path = self.data_dir / "node-limits.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def load_limits(self) -> None:
+        import json
+
+        path = self.data_dir / "node-limits.json"
+        if not path.is_file():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(payload, dict):
+            return
+        for node_id, raw in payload.items():
+            if isinstance(raw, dict) and self.registry.get(str(node_id)):
+                limits = limits_from_dict(raw)
+                if limits:
+                    self.registry.upsert_details(str(node_id), limits=limits, seen=False)
+
+    def _pairing_view(self) -> dict | None:
+        return self.pairing_card()
+
+    def _assign_side_roles(self, keep: str) -> None:
+        roles = getattr(self, "_roles", {}) or {}
+        for role in ("embedding", "rerank"):
+            current = roles.get(role) or {}
+            if current.get("model_path") and current.get("node_id"):
+                continue
+            try:
+                spec = self.assign_role(role)
+            except FastAggError:
+                continue
+            if spec.get("node_id") == keep:
+                continue
+
+    def _set_deploy(self, stage: str, label: str, percent, detail: str = "", nodes: list | None = None) -> None:
+        current = dict(getattr(self, "deploy", {}) or {})
+        current.update(
+            {
+                "stage": stage,
+                "label": label,
+                "detail": detail,
+                "percent": percent,
+                "nodes": list(current.get("nodes") or []) if nodes is None else nodes,
+            }
+        )
+        self.deploy = current
+
+    def deploy_view(self) -> dict:
+        return {
+            "phase": self.phase,
+            "error": self.error,
+            "deploy": dict(self.deploy),
+            "active_model": self.active_model(),
+            "failed_model": self.failed_model(),
+        }
+
+    def replicas_view(self) -> list[dict]:
+        from fast_aggregation.cluster.replicas import replica_public
+
+        return [replica_public(item) for item in getattr(self, "_replicas", []) or []]
+
+    def uses_replicas(self) -> bool:
+        return bool(getattr(self, "_replicas", None)) and (self._launch or {}).get("placement") == "replica"
+
+    def acquire_replica(self) -> dict | None:
+        from fast_aggregation.cluster.replicas import pick_replica
+
+        online = {node.node_id for node in self.registry.cluster_nodes() if node.online}
+        if self.node is not None:
+            online.add(self.node.settings.node_id)
+        picked = pick_replica(getattr(self, "_replicas", []) or [], online)
+        if picked is None:
+            return None
+        picked["inflight"] = int(picked.get("inflight") or 0) + 1
+        return picked
+
+    def _sync_replica_link(self, node_id: str, online: bool) -> None:
+        from fast_aggregation.cluster.replicas import note_replica_link
+
+        note_replica_link(getattr(self, "_replicas", []) or [], node_id, online)
+
+    def release_replica(self, node_id: str) -> None:
+        for item in getattr(self, "_replicas", []) or []:
+            if item.get("node_id") == node_id:
+                item["inflight"] = max(0, int(item.get("inflight") or 0) - 1)
+
+    def fail_replica(self, node_id: str, message: str) -> None:
+        for item in getattr(self, "_replicas", []) or []:
+            if item.get("node_id") == node_id and item.get("state") == "available":
+                item["state"] = "unavailable"
+                item["error"] = message or "недоступен"
+                item["inflight"] = max(0, int(item.get("inflight") or 0) - 1)
+
+    def _activate_replicas(self, model_path: str, need, ctx_size: int) -> None:
+        from fast_aggregation.cluster.replicas import file_sha256, should_copy
+
+        path = Path(model_path)
+        size = path.stat().st_size
+        digest = file_sha256(path)
+        need_mb = need.total_mb if need is not None else 0
+        chosen = []
+        for node in self.registry.cluster_nodes():
+            if not node.online:
+                continue
+            free = _node_free_mb(node)
+            if need_mb and free < need_mb:
+                continue
+            chosen.append(node)
+        if not chosen:
+            raise PlacementError("Модель не помещается ни на один узел целиком. Выберите «Разделить между узлами».")
+        self._replicas = []
+        for index, node in enumerate(chosen):
+            port = self.engine_port if self.node is not None and node.node_id == self.node.settings.node_id else 18110 + index
+            item = {
+                "node_id": node.node_id,
+                "name": node.name,
+                "host": "127.0.0.1" if self.node is not None and node.node_id == self.node.settings.node_id else node.host,
+                "port": port,
+                "state": "copying",
+                "error": None,
+                "model": path.name,
+                "model_path": str(path),
+                "inflight": 0,
+                "copied": False,
+                "bytes_done": 0,
+                "bytes_total": size,
+                "sha256": digest,
+            }
+            self._replicas.append(item)
+            self._set_deploy("copy", f"Копия модели на {node.name}", 0)
+            remote_path = self._place_replica_file(node, path, size, digest, item)
+            item["model_path"] = remote_path
+            item["copied"] = True
+            item["bytes_done"] = size
+            self._start_one_replica(node, remote_path, port)
+            item["state"] = "available"
+            item["error"] = None
+        self._set_deploy("ready", "Реплики готовы", 100, nodes=[
+            {"node_id": item["node_id"], "name": item["name"], "status": item["state"]} for item in self._replicas
+        ])
+
+    def _place_replica_file(self, node, path: Path, size: int, digest: str, item: dict) -> str:
+        from fast_aggregation.cluster.replicas import should_copy
+
+        if self.node is not None and node.node_id == self.node.settings.node_id:
+            item["bytes_done"] = size
+            return str(path)
+        payload = {"name": path.name, "size": size, "sha256": digest}
+        status = self.client.model_status(node.host, node.http_port, payload)
+        if not should_copy(size, digest, status.get("size"), status.get("sha256")) or status.get("present"):
+            item["bytes_done"] = size
+            self._set_deploy("copy", f"Файл уже есть на {node.name}", 100)
+            return str(status.get("path") or path.name)
+
+        def on_progress(done: int, total: int) -> None:
+            item["bytes_done"] = done
+            item["bytes_total"] = total
+            percent = int(100 * done / total) if total else 0
+            self._set_deploy("copy", f"Копирование на {node.name}", percent)
+
+        saved = self.client.upload_model(node.host, node.http_port, path, digest, on_progress)
+        return str(saved.get("path") or path.name)
+
+    def _start_one_replica(self, node, model_path: str, port: int) -> None:
+        starter = getattr(self, "replica_starter", None)
+        if starter is not None:
+            starter(node.node_id, node.host, port, model_path)
+            return
+        if self.node is not None and node.node_id == self.node.settings.node_id:
+            self.node.start_replica(model_path, port)
+            return
+        self.client.start_replica(node.host, node.http_port, {"model_path": model_path, "port": port})
+
+    def _start_workers(self, plan: PlacementPlan) -> None:
+        launched: set[str] = set()
+        nodes = []
+        total = len({device.node_id for device in plan.devices}) or 1
+        for device in plan.devices:
+            if device.node_id in launched:
+                continue
+            launched.add(device.node_id)
+            nodes.append({"node_id": device.node_id, "name": device.node_name, "status": "starting"})
+            self._set_deploy("rpc", "Запуск RPC на узлах", int(100 * (len(nodes) - 1) / total), nodes=nodes)
+            if self.node is not None and device.node_id == self.node.settings.node_id:
+                self.node.start_rpc(self.release, device.backend)
+                nodes[-1]["status"] = "up"
+                self._set_deploy("rpc", "Запуск RPC на узлах", int(100 * len(nodes) / total), nodes=nodes)
+                self.publish_local()
+                continue
+            tracked = self.registry.get(device.node_id)
+            if tracked is None or not tracked.host or not tracked.http_port:
+                raise FastAggError(f"Узел {device.node_name} не имеет HTTP-адреса")
+            self._started_remote.append((tracked.host, tracked.http_port, device.node_id))
+            self.client.start_rpc(
+                tracked.host,
+                tracked.http_port,
+                {"release": self.release, "backend": device.backend, "cache": True},
+            )
+            nodes[-1]["status"] = "up"
+            self._set_deploy("rpc", "Запуск RPC на узлах", int(100 * len(nodes) / total), nodes=nodes)
+            self.registry.upsert_details(
+                device.node_id,
+                rpc_running=True,
+                rpc_backend=device.backend,
+                rpc_error="",
+                seen=False,
+            )
+
+    def _ensure_engine_binary(self) -> Path:
+        system = self.node.resources.os_name if self.node else platform.system()
+        arch = self.node.resources.arch if self.node else normalize_arch(platform.machine())
+        backend = engine_backend(system)
+        cache = self.data_dir / "runtimes"
+        if self._runtime_fetcher is not None:
+            folder = self._runtime_fetcher(self.release, system, arch, backend)
+        else:
+            try:
+                folder = ensure_runtime(
+                    self.release,
+                    system,
+                    arch,
+                    backend,
+                    cache,
+                    role="server",
+                    allow_download=self.allow_download,
+                )
+            except RuntimeError_ as exc:
+                if "Для этой машины нужны архивы" not in str(exc):
+                    raise
+                raise RuntimeError_(missing_runtime_message(cache, self.release, self._machine_runtime_rows())) from exc
+        return executable(folder, system, "server")
+
+    def _machine_runtime_rows(self) -> list[tuple[str, str]]:
+        system = self.node.resources.os_name if self.node is not None else platform.system()
+        arch = self.node.resources.arch if self.node is not None else normalize_arch(platform.machine())
+        rpc_backend = None
+        cuda_build = None
+        if self.node is not None:
+            rpc_backend = self.node.rpc_backend or self.node.settings.preferred_backend
+            cuda_build = self.node.cuda_build_used or self.node.settings.cuda_build
+            if (rpc_backend or "").strip().lower() in {"", "auto"}:
+                from fast_aggregation.cluster.planner import choose_backend
+
+                try:
+                    rpc_backend = choose_backend(self.node.resources, rpc_backend or "auto", system)
+                except FastAggError:
+                    rpc_backend = None
+            if (rpc_backend or "").strip().lower() == "cuda" and not cuda_build:
+                cuda_build = self.node._resolve_cuda_build("cuda")
+        return required_runtime_names(
+            self.release,
+            system,
+            arch,
+            include_server=True,
+            rpc_backend=rpc_backend,
+            cuda_build=cuda_build,
+        )
+
+    def _transfer_note(self, plan: PlacementPlan, weight_mb: float) -> str:
+        from fast_aggregation.cluster.loadwait import slow_link_text
+
+        local = self.node.settings.node_id if self.node is not None else None
+        speeds = {node.node_id: node.bandwidth_mbps for node in self.registry.cluster_nodes()}
+        return slow_link_text(plan, weight_mb, local, speeds)
+
+    def _transfer_budget(self) -> tuple[float, float | None]:
+        launch = self._launch or {}
+        path = str(launch.get("model_path") or "")
+        weight = 0.0
+        if path:
+            try:
+                weight = Path(path).stat().st_size
+            except OSError:
+                weight = 0.0
+        plan = self.plan
+        local = self.node.settings.node_id if self.node is not None else None
+        remote_share = 1.0
+        slowest: float | None = None
+        if plan is not None and plan.devices:
+            remote_share = sum(device.share for device in plan.devices if device.node_id != local)
+            speeds = []
+            for device in plan.devices:
+                if device.node_id == local:
+                    continue
+                tracked = self.registry.get(device.node_id)
+                if tracked is not None and tracked.bandwidth_mbps:
+                    speeds.append(float(tracked.bandwidth_mbps))
+            if speeds:
+                slowest = min(speeds)
+        return weight * max(0.0, remote_share), slowest
+
+    def _load_sample(self) -> dict:
+        engine = self.engine
+        lines = engine.tail(400) if engine is not None else []
+        io_bytes = 0
+        net_sent = 0
+        pid = engine.pid() if engine is not None else None
+        if pid:
+            try:
+                import psutil
+
+                counters = psutil.Process(pid).io_counters()
+                io_bytes = int(getattr(counters, "write_bytes", 0) or 0) + int(getattr(counters, "read_bytes", 0) or 0)
+            except (ImportError, OSError, AttributeError):
+                io_bytes = 0
+        try:
+            import psutil
+
+            net = psutil.net_io_counters()
+            net_sent = int(getattr(net, "bytes_sent", 0) or 0)
+        except (ImportError, OSError, AttributeError):
+            net_sent = 0
+        return {
+            "log_lines": len(lines),
+            "io_bytes": io_bytes,
+            "net_sent": net_sent,
+            "vram_free_mb": self._remote_vram_free(),
+        }
+
+    def _remote_vram_free(self) -> int | None:
+        plan = self.plan
+        if plan is None:
+            return None
+        local = self.node.settings.node_id if self.node is not None else None
+        total = 0
+        seen = False
+        for device in plan.devices:
+            if device.node_id == local or device.node_id in {item.node_id for item in plan.devices[: plan.devices.index(device)]}:
+                continue
+            tracked = self.registry.get(device.node_id)
+            if tracked is None or not tracked.host:
+                continue
+            scheme = "http"
+            remembered = getattr(self.client, "_schemes", None)
+            if isinstance(remembered, dict):
+                scheme = remembered.get((tracked.host, tracked.http_port), "http")
+            try:
+                response = httpx.get(
+                    f"{scheme}://{tracked.host}:{tracked.http_port}/health",
+                    timeout=1.5,
+                    verify=False,
+                    trust_env=False,
+                )
+                body = response.json()
+            except (httpx.HTTPError, OSError, ValueError):
+                continue
+            resources = body.get("resources") if isinstance(body, dict) else None
+            if not isinstance(resources, dict):
+                continue
+            for gpu in resources.get("gpus") or []:
+                if isinstance(gpu, dict) and gpu.get("vram_free_mb") is not None:
+                    total += int(gpu["vram_free_mb"])
+                    seen = True
+        return total if seen else None
+
+    def _report_load(self, tick: dict) -> None:
+        weight, mbps = self._transfer_budget()
+        current = tick.get("sample") or {}
+        previous = tick.get("previous") or {}
+        sent = 0
+        for key in ("io_bytes", "net_sent"):
+            delta = int(current.get(key) or 0) - int(previous.get(key) or 0)
+            if delta > sent:
+                sent = delta
+        # Накопленная отправка хранится между тиками.
+        sent_total = int(getattr(self, "_load_sent", 0))
+        if sent > 0:
+            sent_total += sent
+        self._load_sent = sent_total
+        elapsed = max(float(tick.get("elapsed") or 0), 0.001)
+        speed = sent_total / elapsed
+        speed_mib = speed / (1024 * 1024)
+        target = weight if weight > 0 else 0
+        percent = None
+        if target > 0 and sent_total > 0:
+            percent = min(99, int(sent_total / target * 100))
+        remaining = max(0.0, target - sent_total)
+        eta = ""
+        if speed > 0 and remaining > 0:
+            from fast_aggregation.cluster.loadwait import format_duration
+
+            eta = ", ещё около " + format_duration(remaining / speed)
+        speed_text = f"{speed_mib:.1f} МиБ/с" if sent_total else "скорость ещё не видна"
+        detail = f"отправлено {sent_total / (1024 * 1024):.0f} МиБ"
+        if target:
+            detail += f" из {target / (1024 * 1024):.0f}"
+        detail += f", {speed_text}{eta}"
+        if mbps:
+            detail += f", канал {mbps:.0f} Мбит/с"
+        nodes = []
+        plan = self.plan
+        if plan is not None:
+            local = self.node.settings.node_id if self.node is not None else None
+            seen: set[str] = set()
+            for device in plan.devices:
+                if device.node_id in seen:
+                    continue
+                seen.add(device.node_id)
+                share = sum(item.share for item in plan.devices if item.node_id == device.node_id)
+                piece = sent_total * share
+                goal = weight * share
+                if device.node_id == local:
+                    status = "локально"
+                else:
+                    status = f"{piece / (1024 * 1024):.0f}"
+                    if goal:
+                        status += f"/{goal / (1024 * 1024):.0f} МиБ"
+                    else:
+                        status += " МиБ"
+                nodes.append({"node_id": device.node_id, "name": device.node_name, "status": status})
+        self._set_deploy("load", "Передача весов на узлы", percent, detail=detail, nodes=nodes)
+
+    def _wait_until_healthy(self) -> bool:
+        if self._health_check is not None:
+            self._load_reason = "проверка готовности не прошла"
+            return bool(self._health_check())
+        from fast_aggregation.cluster.loadwait import LoadPolicy, watch_load
+
+        self._load_sent = 0
+        weight, mbps = self._transfer_budget()
+        url = f"http://127.0.0.1:{self.engine_port}/health"
+
+        def healthy() -> bool:
+            try:
+                response = httpx.get(url, timeout=2, trust_env=False)
+            except httpx.HTTPError:
+                return False
+            return response.status_code == 200
+
+        def alive() -> bool:
+            engine = self.engine
+            return engine is not None and engine.running()
+
+        def code() -> int | None:
+            engine = self.engine
+            return None if engine is None else engine.exit_code()
+
+        import os
+
+        stall = os.environ.get("FASTAGG_LOAD_STALL_SEC", "").strip()
+        minimum = os.environ.get("FASTAGG_LOAD_MIN_SEC", "").strip()
+        policy = LoadPolicy(
+            stall_sec=float(stall) if stall else float(getattr(self, "load_stall_sec", 300) or 300),
+            min_cap_sec=float(minimum) if minimum else float(getattr(self, "load_min_cap_sec", 600) or 600),
+        )
+        outcome = watch_load(
+            alive=alive,
+            exit_code=code,
+            healthy=healthy,
+            sample=self._load_sample,
+            clock=time.monotonic,
+            sleep=time.sleep,
+            policy=policy,
+            weight_bytes=weight,
+            mbps=mbps,
+            on_tick=self._report_load,
+        )
+        self._load_reason = outcome.reason
+        return outcome.status == "ready"
+
+    def _stop_processes(self, *, force: bool = False) -> None:
+        if self.engine is not None:
+            _halt(self.engine, force=force)
+            self.engine = None
+        if self.node is not None:
+            try:
+                self.node.stop_rpc(force=force)
+            except Exception:
+                log.exception("Не удалось остановить локальный RPC")
+            for role in list(getattr(self.node, "_aux", {}) or {}):
+                try:
+                    self.node.stop_aux(role, force=force)
+                except Exception:
+                    log.exception("Не удалось остановить локальную роль %s", role)
+            self.publish_local()
+        for host, port, node_id in reversed(self._started_remote):
+            try:
+                self.client.stop_rpc(host, port)
+                self.registry.upsert_details(node_id, rpc_running=False, rpc_backend="", seen=False)
+            except FastAggError as exc:
+                self.registry.mark_error(node_id, str(exc))
+        self._started_remote = []
+        for host, port, role in reversed(self._started_aux):
+            method = getattr(self.client, "stop_aux", None)
+            if method is None or not role:
+                continue
+            try:
+                method(host, port, {"role": role})
+            except FastAggError as exc:
+                log.warning("Не удалось остановить роль %s на %s:%s: %s", role, host, port, exc)
+        self._started_aux = []
+
+    def note_chat(self, active: bool) -> None:
+        current = getattr(self, "_chat_active", 0)
+        if active:
+            self._chat_active = current + 1
+            run = getattr(self, "_bench", None)
+            if run is not None and run.status == "running":
+                run.cancel()
+        else:
+            self._chat_active = max(0, current - 1)
+
+    def cluster_signature(self) -> str:
+        from fast_aggregation.cluster.bench import cluster_signature
+
+        if self.plan is None:
+            return cluster_signature([], [])
+        nodes = [(device.node_id, device.backend) for device in self.plan.devices]
+        return cluster_signature(nodes, list(self.plan.tensor_split))
+
+    def bench_view(self) -> dict:
+        from fast_aggregation.cluster.bench import load_history, mark_stale
+
+        run = getattr(self, "_bench", None)
+        signature = self.cluster_signature()
+        history = mark_stale(load_history(self.data_dir / "bench.json"), signature)
+        current = history[0] if history else None
+        payload = run.view() if run is not None else {"status": "idle", "error": None, "result": None}
+        payload["latest"] = current
+        payload["history"] = history[:8]
+        return payload
+
+    def start_bench(self, *, manual: bool = True) -> dict:
+        from fast_aggregation.cluster.bench import BenchRun, bench_key, file_fingerprint, find_cached, load_history, mark_stale, quant_from_name, save_history
+
+        if getattr(self, "_chat_active", 0) or self.generation_queue().busy:
+            raise FastAggError("Сейчас идёт ответ в чате. Замер начнётся, когда чат освободится.")
+        if self.phase != "running":
+            raise FastAggError("Кластер не запущен.")
+        launch = self._launch or {}
+        model_path = launch.get("model_path") or ""
+        path = Path(model_path) if model_path else None
+        name = path.name if path else str(launch.get("hf_repo") or "model")
+        file_fp = file_fingerprint(path) if path and path.is_file() else "nofile"
+        quant = quant_from_name(name)
+        ctx = int(launch.get("ctx_size") or 0)
+        signature = self.cluster_signature()
+        key = bench_key(file_fp, quant, ctx, signature)
+        history = mark_stale(load_history(self.data_dir / "bench.json"), signature)
+        cached = find_cached(history, key, signature)
+        if cached and not manual:
+            return {"status": "cached", "result": cached, "latest": cached, "history": history[:8]}
+        weight_mib = int(path.stat().st_size / (1024 * 1024)) if path and path.is_file() else 0
+        layers = 32
+        if path and path.is_file():
+            from fast_aggregation.cluster.fit import read_gguf_metadata
+
+            layers = int(read_gguf_metadata(path).get("block_count") or 32)
+
+        def on_done(parsed: dict) -> dict:
+            from datetime import datetime, timezone
+
+            record = {
+                "key": key,
+                "model_name": name,
+                "file_fp": file_fp,
+                "quant": quant,
+                "ctx": ctx,
+                "signature": signature,
+                "weight_mib": weight_mib,
+                "layers": layers,
+                "measured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "stale": False,
+                **parsed,
+            }
+            rows = [record] + [item for item in load_history(self.data_dir / "bench.json") if item.get("key") != key]
+            save_history(self.data_dir / "bench.json", rows)
+            return record
+
+        run = getattr(self, "_bench", None)
+        if run is None:
+            run = BenchRun()
+            self._bench = run
+        run.start(f"http://127.0.0.1:{self.engine_port}", on_done)
+        return run.view()
+
+    def cancel_bench(self) -> dict:
+        run = getattr(self, "_bench", None)
+        if run is not None:
+            run.cancel()
+        return self.bench_view()
+
+    def _llm_public(self, model: str, ctx: int) -> dict:
+        node = None
+        if self.plan is not None and self.plan.devices:
+            node = self.plan.devices[0].node_id
+        elif self.node is not None:
+            node = self.node.settings.node_id
+        persisted = getattr(self, "_persisted_llm", None) or {}
+        if not model and persisted.get("model_path"):
+            model = Path(str(persisted["model_path"])).name
+        elif not model and persisted.get("hf_repo"):
+            model = str(persisted["hf_repo"])
+        if self.phase == "running":
+            state, error = "available", None
+        elif self.phase == "starting":
+            state, error = "starting", None
+        elif self.phase == "error":
+            state, error = "failed", self.error
+        elif persisted:
+            state, error = "assigned", getattr(self, "_llm_restore_error", None)
+        else:
+            state, error = "assigned", None
+            model = model or None
+        if error == "":
+            error = None
+        return {
+            "state": state,
+            "error": error,
+            "model": model or None,
+            "node": node,
+            "available": state == "available",
+            "effective_ctx": ctx,
+            "replacing": False,
+        }
+
+    def _roles_path(self) -> Path:
+        return self.data_dir / "roles.json"
+
+    def _save_persisted(self) -> None:
+        llm = getattr(self, "_persisted_llm", None)
+        if llm is None and self._launch and (self._launch.get("model_path") or self._launch.get("hf_repo")):
+            llm = dict(self._launch)
+        roles = getattr(self, "_roles", {}) or {}
+        payload = {"llm": llm, "embedding": _persisted_role(roles.get("embedding")), "rerank": _persisted_role(roles.get("rerank"))}
+        path = self._roles_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(path)
+
+    def _load_persisted_roles(self) -> None:
+        path = self._roles_path()
+        if not path.is_file():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            log.exception("Не удалось прочитать %s", path)
+            return
+        if not isinstance(payload, dict):
+            return
+        llm = payload.get("llm")
+        if isinstance(llm, dict) and (llm.get("model_path") or llm.get("hf_repo")):
+            self._persisted_llm = llm
+        from fast_aggregation.cluster.roles import SUGGESTED_ROLES
+
+        roles = getattr(self, "_roles", None)
+        if roles is None:
+            roles = {}
+            self._roles = roles
+        for key in ("embedding", "rerank"):
+            raw = payload.get(key)
+            if not isinstance(raw, dict) or not raw.get("node_id"):
+                continue
+            spec = dict(SUGGESTED_ROLES.get(key) or {})
+            spec.update(raw)
+            spec["status"] = "assigned"
+            spec["state"] = "assigned"
+            spec["error"] = None
+            spec["replacing"] = False
+            spec["tries"] = 0
+            spec.setdefault("detail", "Роль восстановлена, ждём узел")
+            roles[key] = spec
+
+    def _schedule_restore(self) -> None:
+        if getattr(self, "_restore_thread", None) is not None:
+            return
+        thread = threading.Thread(target=self._restore_loop, name="fa-restore", daemon=True)
+        self._restore_thread = thread
+        thread.start()
+
+    def _restore_loop(self) -> None:
+        while not self._stop.wait(2):
+            try:
+                self.restore_once()
+            except Exception:
+                log.exception("Не удалось восстановить роли")
+            if self._roles_settled():
+                return
+
+    def _roles_settled(self) -> bool:
+        if getattr(self, "_persisted_llm", None) and self.phase != "running" and not getattr(self, "_llm_restore_give_up", False):
+            return False
+        for spec in (getattr(self, "_roles", {}) or {}).values():
+            if spec.get("status") in {"assigned", "starting"}:
+                return False
+        return True
+
+    def restore_once(self) -> None:
+        """Поднимает сохранённые роли. Пока узлов нет, LLM остаётся assigned и попытка повторяется."""
+
+        self.publish_local()
+        llm = getattr(self, "_persisted_llm", None)
+        if llm and self.phase in {"idle", "error"} and not getattr(self, "_llm_restore_give_up", False):
+            if not self.registry.cluster_nodes():
+                self._llm_restore_error = "Ждём появления узла"
+            else:
+                self._llm_restore_error = None
+                try:
+                    self.start_cluster(
+                        model_path=llm.get("model_path"),
+                        hf_repo=llm.get("hf_repo"),
+                        ctx_size=llm.get("ctx_size"),
+                        parallel=int(llm.get("parallel") or 1),
+                        allow_cpu=bool(llm.get("allow_cpu")),
+                        reserve_mb=int(llm.get("reserve_mb") or 512),
+                        cache_type=str(llm.get("cache_type") or "f16"),
+                        cache_reuse=int(llm.get("cache_reuse") or 256),
+                        slot_save_path=llm.get("slot_save_path") or None,
+                        placement=str(llm.get("placement") or "auto"),
+                    )
+                except FastAggError as exc:
+                    self._llm_restore_error = str(exc)
+                    if "не найден" in str(exc):
+                        self._llm_restore_give_up = True
+                    log.info("Повторный запуск модели не удался: %s", exc)
+        self.reconcile_aux()
+
+    def assign_role(self, role: str, node_id: str | None = None, model_path: str = "") -> dict:
+        from fast_aggregation.cluster.identity import resolve_node
+        from fast_aggregation.cluster.modelfolders import find_gguf
+        from fast_aggregation.cluster.roles import SUGGESTED_ROLES
+
+        if role not in SUGGESTED_ROLES:
+            raise FastAggError("Роль должна быть embedding или rerank")
+        spec = dict(SUGGESTED_ROLES[role])
+        if not model_path or not Path(model_path).is_file():
+            found = find_gguf(self.model_folders(), model_path or str(spec.get("gguf") or ""))
+            if found is not None:
+                model_path = str(found)
+        tracked = None
+        if node_id:
+            tracked = self.registry.get(node_id) or resolve_node(self.registry.cluster_nodes(), node_id)
+            if tracked is None:
+                raise FastAggError("Узел не найден по имени или адресу")
+        else:
+            tracked = self._best_aux_node(spec, model_path)
+            if tracked is None:
+                raise FastAggError("Нет узла со свободной памятью для роли")
+        spec["node_id"] = tracked.node_id
+        spec["host"] = tracked.host if tracked else ""
+        spec["status"] = "assigned"
+        spec["state"] = "assigned"
+        spec["error"] = None
+        spec["replacing"] = False
+        spec["tries"] = 0
+        if model_path:
+            spec["model_path"] = model_path
+            spec["detail"] = "Узел выбран, llama-server запустится при следующем опросе"
+        else:
+            spec["detail"] = "Узел выбран. Укажите model_path к GGUF на этом узле, затем роль поднимется при опросе."
+        roles = getattr(self, "_roles", None)
+        if roles is None:
+            roles = {}
+            self._roles = roles
+        spec["model"] = Path(model_path).name if model_path else spec.get("gguf")
+        spec["node"] = tracked.node_id
+        spec["node_label"] = f"{tracked.name} · {tracked.host}" if tracked.host else tracked.name
+        if model_path and tracked is not None:
+            self._apply_aux_placement(spec, tracked)
+        roles[role] = spec
+        self._save_persisted()
+        return spec
+
+    def reconcile_aux(self) -> None:
+        """Если узел роли пропал, до трёх раз переносит llama-server на другой узел."""
+
+        roles = getattr(self, "_roles", None) or {}
+        if not roles:
+            return
+        nodes = {item.node_id: item for item in self.registry.cluster_nodes()}
+        for spec in roles.values():
+            node = nodes.get(str(spec.get("node_id") or ""))
+            online = bool(node and node.online)
+            status = spec.get("status") or "down"
+            if status in {"down", "failed"}:
+                continue
+            if online and status == "up":
+                if not self._local_aux_running(spec):
+                    spec["status"] = "assigned"
+                    spec["state"] = "assigned"
+                    spec["error"] = "llama-server роли остановился, поднимаю снова"
+                    spec["detail"] = spec["error"]
+                    self._try_launch_assigned(spec, node)
+                    continue
+                spec["tries"] = 0
+                spec["replacing"] = False
+                spec["state"] = "available"
+                spec["error"] = None
+                continue
+            if not online and status in {"assigned", "starting"}:
+                spec["status"] = "assigned"
+                spec["state"] = "assigned"
+                spec["replacing"] = False
+                if not spec.get("error"):
+                    spec["detail"] = "Ждём появления узла"
+                continue
+            if online and status in {"assigned", "starting"}:
+                retry_after = float(spec.get("retry_after") or 0)
+                if retry_after and time.monotonic() < retry_after:
+                    continue
+                self._try_launch_assigned(spec, node)
+                continue
+            self._failover_role(spec, nodes)
+
+    def _best_aux_node(self, spec: dict, model_path: str):
+        best = None
+        best_rank: tuple | None = None
+        for node in self.registry.cluster_nodes():
+            if not node.online:
+                continue
+            placement, nvidia = self._placement_on(spec, node, model_path)
+            ram = int(node.resources.ram_available_mb or 0) if node.resources else 0
+            rank = (1 if placement.device == "gpu" else 0, nvidia if placement.device == "gpu" else 0, ram)
+            if best_rank is None or rank > best_rank:
+                best_rank = rank
+                best = node
+        return best
+
+    def _placement_on(self, spec: dict, node, model_path: str):
+        from fast_aggregation.cluster.aux_runtime import choose_aux_placement, context_of_file, measure_aux
+        from fast_aggregation.cluster.roles import other_role_vram_mb
+
+        ctx = context_of_file(model_path)
+        weight, kv, scratch = measure_aux(model_path, ctx)
+        nvidia = 0
+        if node is not None and node.resources is not None:
+            for gpu in node.resources.gpus:
+                if gpu.vendor == "nvidia" and gpu.source == "nvidia-smi" and gpu.vram_free_mb:
+                    nvidia = max(nvidia, int(gpu.vram_free_mb))
+        other = other_role_vram_mb(
+            getattr(self, "_roles", {}) or {},
+            node.node_id if node is not None else "",
+            str(spec.get("role") or ""),
+        )
+        placement = choose_aux_placement(
+            ctx=ctx,
+            weight_mb=weight,
+            kv_mb=kv,
+            scratch=scratch,
+            nvidia_free_mb=nvidia,
+            reserve_mb=512,
+            other_roles_mb=other,
+        )
+        return placement, nvidia
+
+    def _apply_aux_placement(self, spec: dict, node) -> None:
+        from fast_aggregation.cluster.aux_runtime import apply_placement
+
+        placement, _nvidia = self._placement_on(spec, node, str(spec.get("model_path") or ""))
+        apply_placement(spec, placement)
+
+    def _apply_cpu_fallback(self, spec: dict, message: str) -> None:
+        from fast_aggregation.cluster.aux_runtime import AuxPlacement, apply_placement
+
+        ctx = int(spec.get("n_ctx") or 2048)
+        apply_placement(
+            spec,
+            AuxPlacement("cpu", 0, ctx, int(spec.get("need_mb") or 1), f"откат на CPU: {message}"),
+        )
+        spec["error"] = f"GPU не поднялся: {message}"
+
+    def _try_launch_assigned(self, spec: dict, node) -> None:
+        if not spec.get("model_path"):
+            spec["detail"] = "Узел выбран. Укажите model_path к GGUF на этом узле."
+            return
+        self._apply_aux_placement(spec, node)
+        spec["replacing"] = True
+        spec["status"] = "starting"
+        spec["state"] = "starting"
+        gpu = spec.get("device") == "gpu"
+        try:
+            self._launch_aux(node.host, node.http_port, spec)
+        except FastAggError as exc:
+            if gpu and _gpu_runtime_failure(str(exc)):
+                self._note_recovery(
+                    "роль на GPU",
+                    str(spec.get("role") or ""),
+                    "failed",
+                    str(exc),
+                    hint="GPU не поднялся, роль переводится на CPU. LLM не останавливается.",
+                )
+                self._apply_cpu_fallback(spec, str(exc))
+                try:
+                    self._launch_aux(node.host, node.http_port, spec)
+                except FastAggError as again:
+                    exc = again
+                else:
+                    spec["status"] = "up"
+                    spec["state"] = "available"
+                    spec["replacing"] = False
+                    spec["tries"] = 0
+                    spec.pop("retry_after", None)
+                    spec["detail"] = spec.get("placement_reason") or "роль на CPU после отката с GPU"
+                    local = self.node.settings.node_id if self.node is not None else ""
+                    if local and str(spec.get("node_id") or "") == local:
+                        spec["host"] = "127.0.0.1"
+                    self._save_persisted()
+                    return
+            message = str(exc)
+            spec["replacing"] = False
+            spec["error"] = message
+            spec["detail"] = message
+            log.warning("Роль %s не запущена: %s", spec.get("role"), message)
+            # 4xx и ошибка сертификата — без ретраев, пока параметры не сменят.
+            if _certificate_error(message) or _client_http_error(message):
+                spec["status"] = "failed"
+                spec["state"] = "failed"
+                spec.pop("retry_after", None)
+                self._save_persisted()
+                return
+            tries = int(spec.get("tries") or 0) + 1
+            spec["tries"] = tries
+            from fast_aggregation.recovery import backoff_seconds
+
+            if tries >= 3:
+                spec["status"] = "failed"
+                spec["state"] = "failed"
+                spec.pop("retry_after", None)
+                self._save_persisted()
+                return
+            spec["status"] = "assigned"
+            spec["state"] = "assigned"
+            spec["retry_after"] = time.monotonic() + backoff_seconds(tries)
+            self._save_persisted()
+            return
+        spec["status"] = "up"
+        spec["state"] = "available"
+        spec["error"] = None
+        spec["replacing"] = False
+        spec["tries"] = 0
+        spec.pop("retry_after", None)
+        spec["detail"] = "llama-server роли запущен"
+        # Свой узел слушает aux на 127.0.0.1 — так же ходим в /v1/embeddings.
+        local = self.node.settings.node_id if self.node is not None else ""
+        if local and str(spec.get("node_id") or "") == local:
+            spec["host"] = "127.0.0.1"
+        self._save_persisted()
+
+    def _local_aux_running(self, spec: dict) -> bool:
+        """Для своего узла проверяем, что ManagedProcess роли ещё жив."""
+
+        if self.node is None:
+            return True
+        if str(spec.get("node_id") or "") != self.node.settings.node_id:
+            return True
+        role = str(spec.get("role") or "")
+        item = (getattr(self.node, "_aux", {}) or {}).get(role)
+        process = item.get("process") if isinstance(item, dict) else None
+        return bool(process is not None and process.running())
+
+    def _failover_role(self, spec: dict, nodes: dict) -> None:
+        from fast_aggregation.api.bridge import candidates_for
+        from fast_aggregation.cluster.roles import place_auxiliary, role_on_cpu
+
+        tries = int(spec.get("tries") or 0) + 1
+        spec["tries"] = tries
+        spec["replacing"] = True
+        spec["status"] = "replacing"
+        if tries > 3:
+            spec["status"] = "failed"
+            spec["state"] = "failed"
+            spec["replacing"] = False
+            spec["error"] = "Узел роли недоступен, исчерпаны 3 попытки переноса"
+            spec["detail"] = spec["error"]
+            self._save_persisted()
+            return
+        previous = str(spec.get("node_id") or "")
+        alive = {item.node_id for item in nodes.values() if item.online and item.node_id != previous}
+        memory = "cpu" if role_on_cpu(spec) else "vram"
+        pool = [item for item in candidates_for(self, device=memory) if item.node_id in alive]
+        picked = place_auxiliary(pool, int(spec.get("need_mb") or 0))
+        if picked is None:
+            spec["detail"] = f"попытка {tries} из 3: нет узла со свободной памятью"
+            if tries >= 3:
+                spec["status"] = "down"
+                spec["state"] = "failed"
+                spec["error"] = spec["detail"]
+                spec["replacing"] = False
+            return
+        target = nodes[picked.node_id]
+        try:
+            self._launch_aux(target.host, target.http_port, spec)
+        except FastAggError as exc:
+            message = str(exc)
+            spec["detail"] = f"попытка {tries} из 3: {message}"
+            spec["error"] = spec["detail"]
+            if _certificate_error(message):
+                spec["status"] = "failed"
+                spec["state"] = "failed"
+                spec["replacing"] = False
+                return
+            if tries >= 3:
+                spec["status"] = "down"
+                spec["state"] = "failed"
+                spec["replacing"] = False
+            return
+        spec["node_id"] = picked.node_id
+        spec["host"] = target.host
+        spec["node"] = picked.node_id
+        spec["status"] = "up"
+        spec["state"] = "available"
+        spec["error"] = None
+        spec["replacing"] = False
+        spec["tries"] = 0
+        spec["detail"] = "роль перенесена"
+        local = self.node.settings.node_id if self.node is not None else ""
+        if local and picked.node_id == local:
+            spec["host"] = "127.0.0.1"
+        self._save_persisted()
+
+    def _control_endpoint(self, node_id: str, host: str, port: int) -> tuple[str, int]:
+        """Свой узел координатора обслуживается по loopback, не по LAN-IP."""
+
+        local = self.node.settings.node_id if self.node is not None else ""
+        if local and node_id == local:
+            return "127.0.0.1", int(port)
+        return host, int(port)
+
+    def _launch_aux(self, host: str, http_port: int, spec: dict) -> None:
+        model = str(spec.get("model_path") or "")
+        if not model:
+            raise FastAggError("На узле не указан локальный путь к GGUF роли")
+        host, http_port = self._control_endpoint(str(spec.get("node_id") or ""), host, http_port)
+        payload = {
+            "role": spec.get("role"),
+            "model_path": model,
+            "port": int(spec.get("port") or 0),
+            "extra_args": list(spec.get("argv") or []),
+        }
+        role = str(spec.get("role") or "")
+        self._started_aux.append((host, http_port, role))
+        log.info("aux/start %s → %s:%s payload=%s", role, host, http_port, payload)
+        starter = getattr(self, "aux_starter", None)
+        if starter is not None:
+            starter(host, http_port, payload)
+            return
+        method = getattr(self.client, "start_aux", None)
+        if method is None:
+            raise FastAggError("Клиент узла не запускает вспомогательный llama-server")
+        try:
+            method(host, http_port, payload)
+        except FastAggError as exc:
+            log.warning("aux/start %s ответ ошибки: %s (payload=%s)", role, exc, payload)
+            raise
+
+    def schedule_bench(self) -> None:
+        def wait_and_run() -> None:
+            for _ in range(120):
+                if self.phase != "running":
+                    return
+                if getattr(self, "_chat_active", 0) or self.generation_queue().busy:
+                    time.sleep(0.5)
+                    continue
+                try:
+                    started = self.start_bench(manual=False)
+                except FastAggError:
+                    time.sleep(0.5)
+                    continue
+                if started.get("status") in {"running", "cached", "done"}:
+                    return
+
+        threading.Thread(target=wait_and_run, name="fa-bench-auto", daemon=True).start()
+
+    def model_puller(self):
+        from fast_aggregation.models_pull import ModelPuller
+
+        folder = self.models_dir or (self.data_dir / "models")
+        folder.mkdir(parents=True, exist_ok=True)
+        self.models_dir = folder
+        puller = getattr(self, "_model_puller", None)
+        if puller is None or puller.folder != folder:
+            puller = ModelPuller(folder, self.data_dir)
+            self._model_puller = puller
+        return puller
+
+    def _validate_model(self, model_path: str | None, hf_repo: str | None) -> None:
+        if bool(model_path) == bool(hf_repo):
+            raise FastAggError("Укажите либо путь к GGUF на координаторе, либо репозиторий Hugging Face")
+        if model_path and not Path(model_path).is_file():
+            raise FastAggError(
+                f"Файл модели не найден на координаторе: {model_path}. "
+                "GGUF должен лежать на машине координатора, воркеры получают веса по RPC."
+            )
+
+    def _poll_loop(self) -> None:
+        while not self._stop.wait(self.poll_interval):
+            try:
+                self._poll_once()
+            except Exception:
+                continue
+
+    def begin_update(self, *, run=None, online: bool | None = None) -> dict:
+        from fast_aggregation.recovery import internet_open, solo_mode
+        from fast_aggregation.update import pull_and_install, source_root, subprocess_runner, version_report
+
+        repo = source_root()
+        if repo is None:
+            raise FastAggError("Это не git-дерево. Обновление не запускалось, файлы на месте.")
+        link = self.link_mode()
+        is_online = (not solo_mode(link)) if online is None else online
+        if is_online and online is None:
+            is_online = internet_open()
+        commit = pull_and_install(repo, sys.executable, run or subprocess_runner, online=is_online)
+        rows = [{"node": "coordinator", "commit": commit, "version": product_version()}]
+        if not solo_mode(link):
+            for node in self.registry.cluster_nodes():
+                if self.node is not None and node.node_id == self.node.settings.node_id:
+                    continue
+                method = getattr(self.client, "request_update", None)
+                if method is None or not node.host:
+                    continue
+                try:
+                    answer = method(node.host, node.http_port)
+                    rows.append({"node": node.name, "commit": str(answer.get("commit") or ""), "version": str(answer.get("version") or "")})
+                except FastAggError as exc:
+                    rows.append({"node": node.name, "commit": "", "version": ""})
+                    self._note_recovery(
+                        "обновление узла",
+                        node.name,
+                        "failed",
+                        str(exc),
+                        hint="Узел ещё без команды update. Один раз обновите его вручную, дальше это сделает координатор.",
+                    )
+        self._note_recovery("обновление", "git pull и pip install -e .", "ok", commit)
+        self._commit_cached = commit
+        return {"commit": commit, "nodes": version_report(commit, rows), "restart": True}
+
+    def restart_process(self) -> None:
+        import os
+        import subprocess
+
+        from fast_aggregation.update import restart_command
+
+        subprocess.Popen(restart_command(), start_new_session=True)
+        os._exit(0)
+
+    def source_commit(self) -> str:
+        cached = getattr(self, "_commit_cached", None)
+        if cached is not None:
+            return cached
+        from fast_aggregation.update import read_local_commit, source_root
+
+        self._commit_cached = read_local_commit(source_root())
+        return self._commit_cached
+
+    def recovery_view(self) -> list[dict]:
+        return list(getattr(self, "_recovery", []))[-20:]
+
+    def _note_recovery(self, event: str, action: str, result: str, detail: str = "", hint: str | None = None) -> dict:
+        row = {"event": event, "action": action, "result": result, "detail": detail, "hint": hint}
+        log_rows = getattr(self, "_recovery", None)
+        if log_rows is None:
+            log_rows = []
+            self._recovery = log_rows
+        log_rows.append(row)
+        del log_rows[:-30]
+        return row
+
+    def link_mode(self) -> str:
+        from fast_aggregation.recovery import classify_link
+        from fast_aggregation.security.certs import all_ipv4_addresses
+
+        mode = classify_link(all_ipv4_addresses() if not hasattr(self, "_link_addresses") else self._link_addresses)
+        self._link_mode = mode
+        return mode
+
+    def recover_once(self) -> list[dict]:
+        """Локальные починки. Сеть не дергается, если адаптеров нет. Повтор ограничен."""
+
+        if time.monotonic() < getattr(self, "_recover_not_before", 0):
+            return []
+        from fast_aggregation.recovery import (
+            legacy_extract_dirs,
+            plan_repairs,
+            remove_legacy_extract_dirs,
+            solo_mode,
+        )
+        from fast_aggregation.runtime.processes import reap_orphaned_servers
+
+        link = self.link_mode()
+        solo = solo_mode(link)
+        if not solo and not getattr(self, "_no_internet", False):
+            self._deferred_fetch = False
+        counts = getattr(self, "_repair_counts", {})
+        root = self.data_dir / "runtimes"
+        listing = getattr(self, "_orphan_listing", None)
+        if listing is None:
+            from fast_aggregation.runtime.processes import process_executables
+
+            def listing() -> list[tuple[int, str]]:
+                # PID ролей читаем в момент listing, иначе гонка со стартом aux:
+                # снимок «до» пустой → только что поднятый llama-server попадает под reap.
+                protected = self._live_pids()
+                return [(pid, exe) for pid, exe in process_executables() if pid not in protected]
+
+        killed = reap_orphaned_servers(root, listing=listing, kill=getattr(self, "_orphan_kill", None))
+        legacy = legacy_extract_dirs(root)
+        role_errors = " ".join(str(spec.get("error") or "") for spec in (getattr(self, "_roles", {}) or {}).values())
+        snapshot = {
+            "solo": solo,
+            "no_internet": solo or bool(getattr(self, "_no_internet", False)),
+            "orphan_pids": killed,
+            "legacy_dirs": [str(path) for path in legacy],
+            "runtime_missing": "нужны архивы" in (self.error or "") or "Нет локальной сборки" in (self.error or ""),
+            "cert_failed": "CERTIFICATE_VERIFY_FAILED" in role_errors or "certificate verify failed" in role_errors.lower(),
+            "cert_attempts": int(counts.get("refresh_trust") or 0),
+            "engine_down": self.phase == "running" and self.engine is not None and not self.engine.running(),
+            "engine_attempts": int(counts.get("restart_engine") or 0),
+            "rpc_down": self.phase == "running"
+            and self.node is not None
+            and bool(self.node.rpc_backend)
+            and not (self.node._process is not None and self.node._process.running()),
+            "rpc_attempts": int(counts.get("restart_rpc") or 0),
+        }
+        actions = plan_repairs(snapshot)
+        events = []
+        failed = False
+        for action in actions:
+            kind = action["kind"]
+            if kind == "defer_fetch" and getattr(self, "_deferred_fetch", False):
+                continue
+            result, detail, hint = "ok", "сделано", None
+            try:
+                detail = self._run_repair(action, legacy_root=root) or "сделано"
+                if kind == "defer_fetch":
+                    result, hint = "ok", action.get("hint")
+                    self._deferred_fetch = True
+                elif kind == "advise_vram":
+                    result, hint = "failed", action.get("hint")
+                    failed = True
+            except FastAggError as exc:
+                result, detail, hint = "failed", str(exc), action.get("hint") or str(exc)
+                failed = True
+            counts[kind] = int(counts.get(kind) or 0) + 1
+            events.append(self._note_recovery(action["event"], action["action"], result, detail, hint if result == "failed" or kind == "defer_fetch" else None))
+        self._repair_counts = counts
+        attempt = int(counts.get("_cycles") or 0) + (1 if failed else 0)
+        counts["_cycles"] = attempt
+        from fast_aggregation.recovery import backoff_seconds
+
+        self._recover_not_before = time.monotonic() + (backoff_seconds(attempt) if failed else 10)
+        return events
+
+    def _live_pids(self) -> set[int]:
+        found: set[int] = set()
+        if self.engine is not None and self.engine.pid():
+            found.add(int(self.engine.pid()))
+        node = self.node
+        if node is not None and getattr(node, "_process", None) is not None and node._process.pid():
+            found.add(int(node._process.pid()))
+            for item in (getattr(node, "_aux", {}) or {}).values():
+                process = item.get("process") if isinstance(item, dict) else None
+                if process is not None and process.pid():
+                    found.add(int(process.pid()))
+        return found
+
+    def _run_repair(self, action: dict, *, legacy_root: Path) -> str:
+        kind = action["kind"]
+        if kind == "reap":
+            return "остановлены процессы из runtimes"
+        if kind == "delete_zip_dir":
+            from fast_aggregation.recovery import remove_legacy_extract_dirs
+
+            removed = remove_legacy_extract_dirs(legacy_root)
+            return ", ".join(removed) or "папок нет"
+        if kind == "defer_fetch":
+            return action.get("hint") or ""
+        if kind == "fetch_runtime":
+            from fast_aggregation.runtime.downloads import fetch_required_runtimes
+
+            saved = fetch_required_runtimes(
+                self.data_dir / "runtimes",
+                self.release,
+                platform.system(),
+                normalize_arch(platform.machine()),
+                include_server=True,
+                rpc_backend=None,
+                cuda_build=None,
+            )
+            return " ".join(path.name for path in saved)
+        if kind in {"refresh_trust", "restart_engine", "restart_rpc", "free_our_vram"}:
+            if kind == "refresh_trust":
+                for spec in (getattr(self, "_roles", {}) or {}).values():
+                    if spec.get("status") == "failed" and _certificate_error(str(spec.get("error") or "")):
+                        spec["status"] = "assigned"
+                        spec["state"] = "assigned"
+                return "доверие обновлено, роль повторится на следующем опросе"
+            self.restore_once()
+            return "модель и роли запрошены снова"
+        if kind == "advise_vram":
+            return action.get("hint") or ""
+        return kind
+
+    def _poll_once(self) -> None:
+        from fast_aggregation.recovery import link_failure_kind, solo_mode
+
+        if self.phase == "running":
+            self._retry_on_return = False
+        if self.node is not None:
+            self.node.refresh_resources()
+            self.publish_local()
+        solo = solo_mode(self.link_mode())
+        for node in self.registry.cluster_nodes():
+            if self.node is not None and node.node_id == self.node.settings.node_id:
+                continue
+            if not node.host or not node.http_port:
+                continue
+            if solo:
+                self.registry.mark_unavailable(node.node_id, "недоступен, нет сети")
+                self._sync_replica_link(node.node_id, False)
+                continue
+            try:
+                payload = self.client.fetch(node.host, node.http_port)
+            except FastAggError as exc:
+                message = str(exc)
+                reason = self._reach_reason(node.host, node.http_port, message)
+                shown = reason.get("text") or message
+                self.registry.mark_error(node.node_id, shown)
+                self.registry.upsert_details(node.node_id, reach=reason, seen=False)
+                if reason.get("code") == "network":
+                    self.wake_node(node.node_id, automatic=True)
+                tracked = self.registry.get(node.node_id)
+                if tracked is not None and tracked.resources is None:
+                    self.registry.upsert_details(node.node_id, resource_error=shown, seen=False)
+                if link_failure_kind(message) == "unavailable" and not node.online:
+                    self.registry.mark_unavailable(node.node_id, "недоступен")
+                    self._sync_replica_link(node.node_id, False)
+                continue
+            except Exception as exc:
+                message = f"Нет связи с узлом {node.host}:{node.http_port}: {exc}"
+                self.registry.mark_error(node.node_id, message)
+                continue
+            tracked = self.registry.get(node.node_id)
+            previous_error = (tracked.last_error if tracked is not None else "") or ""
+            was_down = previous_error.startswith("недоступен") or not node.online
+            manual = node.source == "manual"
+            payload["advertise_host"] = node.host
+            payload["http_port"] = node.http_port
+            self.apply_payload(payload, manual=manual)
+            self.registry.mark_error(node.node_id, "")
+            self.registry.upsert_details(node.node_id, reach={}, seen=False)
+            self._sync_replica_link(node.node_id, True)
+            if was_down and self.phase == "error" and not getattr(self, "_retry_on_return", False):
+                self._retry_on_return = True
+                self._restarts = 0
+                self._note_recovery("узел вернулся", node.name, "ok", "связь есть, пробую план ещё раз")
+                try:
+                    self.restore_once()
+                except FastAggError as exc:
+                    self._note_recovery("повтор плана", node.name, "failed", str(exc), hint=str(exc))
+            self._poll_ticks += 1
+            self.reconcile_adapter()
+            measurer = getattr(self.client, "measure", None)
+            if measurer and self._poll_ticks % 5 == 0:
+                try:
+                    sample = measurer(node.host, node.http_port)
+                    self.registry.upsert_details(
+                        node.node_id,
+                        rtt_ms=float(sample["rtt_ms"]),
+                        bandwidth_mbps=float(sample["bandwidth_mbps"]),
+                        seen=False,
+                    )
+                except (FastAggError, OSError, TypeError, KeyError):
+                    pass
+        self.reconcile_aux()
+        self._maybe_degrade()
+        try:
+            self.recover_once()
+        except Exception:
+            log.exception("Автоисправление остановилось и будет повторено позже")
+
+    def _maybe_degrade(self) -> None:
+        if self.phase != "running" or self.plan is None or not self._launch:
+            return
+        if time.monotonic() < self._degrade_not_before:
+            return
+        reasons = shed_reasons(self.plan, self.registry.cluster_nodes())
+        if not reasons:
+            return
+        self._degrade_not_before = time.monotonic() + 20
+        self._restarts += 1
+        launch = dict(self._launch)
+        message = "; ".join(reason for _node_id, reason in reasons)
+        if self._restarts > 3:
+            self.stop_cluster()
+            self.phase = "error"
+            self.error = "Остановлено после повторных отказов узлов: " + message
+            return
+        self.stop_cluster(keep_launch=True)
+        try:
+            self.start_cluster(**launch)
+        except FastAggError as exc:
+            self.phase = "error"
+            self.error = f"Узел выбыл ({message}), заново модель не помещается: {exc}"
+            return
+        if self.plan is not None:
+            self.plan.warnings.append("Слои перераспределены: " + message)
+
+
+def pairing_qr_svg(uri: str) -> str:
+    """Чёрные модули на белом квадрате с тихой зоной в 4 модуля."""
+
+    import segno
+
+    code = segno.make(uri, error="m")
+    modules = code.symbol_size(scale=1, border=0)[0]
+    span = modules + 8
+    scale = 4
+    for candidate in range(8, 1, -1):
+        size = span * candidate
+        if 220 <= size <= 260:
+            scale = candidate
+            break
+    return code.svg_inline(scale=scale, border=4, dark="#000", light="#fff")
+
+
+def _halt(process, *, force: bool) -> None:
+    if force and hasattr(process, "kill"):
+        process.kill()
+        return
+    process.stop()
+
+
+def _persisted_role(spec: dict | None) -> dict | None:
+    if not spec or not spec.get("node_id"):
+        return None
+    keys = (
+        "role",
+        "node_id",
+        "host",
+        "model_path",
+        "port",
+        "need_mb",
+        "argv",
+        "gguf",
+        "embedding_model_id",
+        "node",
+        "model",
+        "device",
+        "placement",
+        "placement_reason",
+        "n_ctx",
+        "n_batch",
+        "n_ubatch",
+    )
+    return {key: spec.get(key) for key in keys}
+
+
+def _node_free_mb(node) -> int:
+    resources = node.resources
+    if resources is None:
+        return 0
+    free = int(resources.ram_available_mb or 0)
+    for gpu in resources.gpus:
+        if gpu.vram_free_mb is not None:
+            free = max(free, int(gpu.vram_free_mb))
+    return free
+
+
+def _certificate_error(text: str) -> bool:
+    lowered = text.lower()
+    return "certificate_verify_failed" in lowered or "certificate verify failed" in lowered
+
+
+def _gpu_runtime_failure(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in ("out of memory", "oom", "cuda", "не открыл", "health"))
+
+
+def _client_http_error(text: str) -> bool:
+    """Ответ узла 4xx — параметры запроса неверны, бесконечно повторять бессмысленно."""
+
+    return re.search(r"ответил 4\d\d\b", text) is not None
+
+
+def _public_state(spec: dict) -> str:
+    status = str(spec.get("status") or "")
+    if status == "up":
+        return "available"
+    if status in {"replacing", "starting"}:
+        return "starting"
+    if status in {"failed", "down"}:
+        return "failed"
+    explicit = str(spec.get("state") or "")
+    if explicit in {"assigned", "starting", "available", "failed"}:
+        return explicit
+    return "assigned"
+
+
+def _role_public(spec: dict | None) -> dict:
+    if not spec:
+        return {
+            "state": "assigned",
+            "error": None,
+            "model": None,
+            "node": None,
+            "available": False,
+            "replacing": False,
+            "detail": "роль не назначена",
+        }
+    state = _public_state(spec)
+    path = str(spec.get("model_path") or "")
+    model = Path(path).name if path else spec.get("model") or spec.get("gguf")
+    error = spec.get("error")
+    if error in ("", None) and state == "failed":
+        error = spec.get("detail") or None
+    if error == "":
+        error = None
+    status = spec.get("status") or ("up" if state == "available" else "assigned")
+    return {
+        "state": state,
+        "error": error,
+        "model": model,
+        "node": spec.get("node") or spec.get("node_id"),
+        "available": state == "available",
+        "replacing": bool(spec.get("replacing")),
+        "status": status,
+        "node_id": spec.get("node_id"),
+        "port": spec.get("port"),
+        "embedding_model_id": spec.get("embedding_model_id"),
+        "gguf": spec.get("gguf"),
+        "quant": spec.get("quant"),
+        "dim": spec.get("dim"),
+        "detail": spec.get("detail") or "",
+        "n_ctx": spec.get("n_ctx"),
+        "n_batch": spec.get("n_batch"),
+        "n_ubatch": spec.get("n_ubatch"),
+        "device": spec.get("device"),
+        "placement": spec.get("placement"),
+        "placement_reason": spec.get("placement_reason"),
+    }
+
+
+def _unreadable_model(path: Path, exc: BaseException) -> dict:
+    size = None
+    try:
+        if path.is_file():
+            size = round(path.stat().st_size / (1024 * 1024), 1)
+    except OSError:
+        size = None
+    return {
+        "path": str(path),
+        "name": path.name,
+        "size_mib": size,
+        "need_mib": None,
+        "weight_mib": None,
+        "kv_mib": None,
+        "note": f"Заголовок не прочитан: {exc}",
+        "fits": False,
+        "error": str(exc),
+        "plan": None,
+    }
+
+
+def parse_address(value: str) -> tuple[str, int]:
+    text = value.strip()
+    if not text:
+        raise FastAggError("Пустой адрес узла")
+    if "://" in text:
+        parsed = urllib.parse.urlparse(text)
+        host = parsed.hostname
+        port = parsed.port
+    elif text.count(":") == 1:
+        host, _, port_text = text.partition(":")
+        try:
+            port = int(port_text)
+        except ValueError as exc:
+            raise FastAggError("Порт в адресе должен быть числом") from exc
+    else:
+        raise FastAggError("Адрес нужен в виде host:port")
+    if not host or port is None or not (1 <= port <= 65535):
+        raise FastAggError("Адрес нужен в виде host:port")
+    return host, port
+
+
+def _default_process(argv: list[str], cwd: Path | None, log_path: Path) -> ManagedProcess:
+    return ManagedProcess(argv, cwd=cwd, log_path=log_path)
