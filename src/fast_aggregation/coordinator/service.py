@@ -477,6 +477,172 @@ class CoordinatorService:
         threading.Thread(target=work, name="fa-setup-update", daemon=True).start()
         return job
 
+    def _reach_reason(self, host: str, port: int, http_error: str) -> dict:
+        from fast_aggregation.cluster.reach import explain_unreachable
+
+        probe = getattr(self, "_reach_probe", None)
+        if probe is not None:
+            ping_ok, tcp = probe(host, port)
+        else:
+            from fast_aggregation.cluster.reach import probe_host
+
+            ping_ok, tcp = probe_host(host, port)
+        mismatch = False
+        tracked = next((item for item in self.registry.cluster_nodes() if item.host == host), None)
+        if tracked is not None and tracked.resources is not None:
+            from fast_aggregation.version import versions_differ
+
+            node = self.registry.get(tracked.node_id)
+            if node is not None:
+                mismatch = versions_differ(node.version)
+        reason = explain_unreachable(ping_ok=ping_ok, tcp=tcp, http_error=http_error, version_mismatch=mismatch)
+        if reason.get("code") == "firewall":
+            from fast_aggregation.cluster.reach import firewall_command
+            from fast_aggregation.netinfo import local_ipv4_addresses
+
+            reason["command"] = firewall_command()
+            reason["local"] = host in set(local_ipv4_addresses())
+        return reason
+
+    def fix_firewall(self, host: str) -> dict:
+        from fast_aggregation.cluster.reach import firewall_command
+        from fast_aggregation.netinfo import local_ipv4_addresses
+
+        if host not in set(local_ipv4_addresses()):
+            return {"applied": False, "command": firewall_command(), "detail": "Это чужой компьютер. Команду нужно выполнить на нём."}
+        import subprocess
+
+        command = firewall_command()
+        completed = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=15)
+        if completed.returncode != 0:
+            raise FastAggError(completed.stderr.strip() or completed.stdout.strip() or "Не удалось добавить правило")
+        return {"applied": True, "command": command, "detail": "Правило брандмауэра добавлено"}
+
+    def chats_view(self) -> list:
+        import json
+
+        path = self.data_dir / "chats.json"
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        return data if isinstance(data, list) else []
+
+    def save_chats(self, chats: list) -> dict:
+        import json
+
+        path = self.data_dir / "chats.json"
+        path.write_text(json.dumps(chats, ensure_ascii=False), encoding="utf-8")
+        return {"saved": len(chats)}
+
+    def presets_view(self) -> dict:
+        import json
+
+        path = self.data_dir / "presets.json"
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def save_preset(self, model: str, preset: dict) -> dict:
+        import json
+
+        name = (model or "").strip()
+        if not name:
+            raise FastAggError("Нужно имя модели")
+        stored = self.presets_view()
+        stored[name] = {
+            "system": str(preset.get("system") or ""),
+            "temperature": preset.get("temperature"),
+            "top_p": preset.get("top_p"),
+            "max_tokens": preset.get("max_tokens"),
+            "ctx": preset.get("ctx"),
+        }
+        (self.data_dir / "presets.json").write_text(json.dumps(stored, ensure_ascii=False), encoding="utf-8")
+        return stored[name]
+
+    def cluster_panel(self) -> list[dict]:
+        roles = getattr(self, "_roles", {}) or {}
+        by_node: dict[str, list[str]] = {}
+        for spec in roles.values():
+            label = str(spec.get("node_label") or spec.get("node") or "")
+            role = str(spec.get("role") or "")
+            if label and role:
+                by_node.setdefault(label, []).append(role)
+        mode = "реплики" if self.uses_replicas() else ("разделение" if self.plan and len({d.node_id for d in self.plan.devices}) > 1 else "один узел")
+        if self.plan is not None:
+            for device in self.plan.devices:
+                by_node.setdefault(device.node_name, [])
+                if "llm" not in by_node[device.node_name]:
+                    by_node[device.node_name].append("llm:" + mode)
+        names = {"embedding": "эмбеддинги", "rerank": "ранжирование"}
+        rows = []
+        for node in self.registry.public_nodes():
+            res = node.get("resources") or {}
+            gpus = res.get("gpus") or []
+            gpu = gpus[0] if gpus else {}
+            label = str(node.get("label") or node.get("name") or node.get("host"))
+            raw: list[str] = []
+            for key in (str(node.get("name") or ""), label):
+                for item in by_node.get(key, []):
+                    if item not in raw:
+                        raw.append(item)
+            roles = []
+            for item in raw:
+                if item.startswith("llm:"):
+                    roles.append("LLM, " + item.split(":", 1)[1])
+                else:
+                    roles.append(names.get(item, item))
+            rows.append(
+                {
+                    "name": label,
+                    "host": node.get("host"),
+                    "online": node.get("online"),
+                    "vram_free_mb": gpu.get("vram_free_mb"),
+                    "vram_total_mb": gpu.get("vram_total_mb"),
+                    "utilization": gpu.get("utilization"),
+                    "temperature_c": gpu.get("temperature_c"),
+                    "roles": roles,
+                    "reach": node.get("reach"),
+                    "last_error": node.get("last_error"),
+                }
+            )
+        return rows
+
+    def diagnostics_zip(self) -> bytes:
+        import io
+        import json
+        import zipfile
+
+        from fast_aggregation.cluster.diagnostics import redact
+
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("coordinator/state.json", redact(json.dumps(self.cluster_update_view(), ensure_ascii=False, default=str)))
+            logs = self.data_dir / "logs"
+            if logs.is_dir():
+                for path in logs.glob("*.log"):
+                    try:
+                        archive.writestr("coordinator/logs/" + path.name, redact(path.read_text(encoding="utf-8", errors="replace")[-20000:]))
+                    except OSError:
+                        continue
+            for name in ("coordinator.json", "roles.json", "membership.json", "node.json", "limits.json"):
+                file = self.data_dir / name
+                if file.is_file():
+                    archive.writestr("coordinator/" + name, redact(file.read_text(encoding="utf-8", errors="replace")))
+            for node in self.registry.public_nodes():
+                label = str(node.get("host") or node.get("name") or "node")
+                archive.writestr(
+                    f"nodes/{label}.json",
+                    redact(json.dumps({"name": node.get("label") or node.get("name"), "host": node.get("host"), "version": node.get("version"), "last_error": node.get("last_error"), "reach": node.get("reach"), "rpc": node.get("rpc")}, ensure_ascii=False)),
+                )
+        return buffer.getvalue()
+
     def installer_file(self) -> Path | None:
         from fast_aggregation.cluster.program_update import local_installer
 
@@ -1236,6 +1402,7 @@ class CoordinatorService:
             "role_job": getattr(self, "_role_job", None),
             "program_update": self.program_update_status(),
             "cluster_update": self.cluster_update_view(),
+            "cluster_panel": self.cluster_panel(),
             "route_warnings": self._route_warnings(),
             "recovery": self.recovery_view(),
             "commit": self.source_commit(),
@@ -2846,10 +3013,13 @@ class CoordinatorService:
                 payload = self.client.fetch(node.host, node.http_port)
             except FastAggError as exc:
                 message = str(exc)
-                self.registry.mark_error(node.node_id, message)
+                reason = self._reach_reason(node.host, node.http_port, message)
+                shown = reason.get("text") or message
+                self.registry.mark_error(node.node_id, shown)
+                self.registry.upsert_details(node.node_id, reach=reason, seen=False)
                 tracked = self.registry.get(node.node_id)
                 if tracked is not None and tracked.resources is None:
-                    self.registry.upsert_details(node.node_id, resource_error=message, seen=False)
+                    self.registry.upsert_details(node.node_id, resource_error=shown, seen=False)
                 if link_failure_kind(message) == "unavailable" and not node.online:
                     self.registry.mark_unavailable(node.node_id, "недоступен")
                     self._sync_replica_link(node.node_id, False)
@@ -2866,6 +3036,7 @@ class CoordinatorService:
             payload["http_port"] = node.http_port
             self.apply_payload(payload, manual=manual)
             self.registry.mark_error(node.node_id, "")
+            self.registry.upsert_details(node.node_id, reach={}, seen=False)
             self._sync_replica_link(node.node_id, True)
             if was_down and self.phase == "error" and not getattr(self, "_retry_on_return", False):
                 self._retry_on_return = True

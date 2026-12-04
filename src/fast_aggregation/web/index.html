@@ -56,6 +56,12 @@
     .chat-row { display: flex; gap: 4px; align-items: center; }
     .chat-row button[data-rename], .chat-row button[data-delete] { width: auto; }
     .messages { display: flex; flex-direction: column; gap: 8px; max-height: 480px; overflow: auto; }
+    .bubble pre { background: #0e130d; padding: 8px; overflow: auto; border-radius: 8px; }
+    .bubble table { border-collapse: collapse; }
+    .bubble td, .bubble th { border: 1px solid #2d3a2a; padding: 4px 6px; }
+    .tok { color: #c6f27a; }
+    .msg-tools { display: flex; gap: 6px; align-items: center; }
+    .stat { color: #9aaa93; font-size: 12px; }
     .bubble { border-radius: 10px; padding: 8px 10px; white-space: pre-wrap; }
     .bubble.user { background: #243024; }
     .bubble.assistant { background: #121812; border: 1px solid var(--line); }
@@ -92,6 +98,11 @@
       <section class="pair">
         <h2>Подключить узел</h2>
         <div class="pair-body"><p class="muted">Код и ссылка появятся здесь.</p></div>
+      </section>
+      <section>
+        <h2>Состояние кластера</h2>
+        <div id="cluster-live" class="muted">Ждём снимок узлов.</div>
+        <button type="button" id="diagnostics" class="ghost">Собрать диагностику</button>
       </section>
       <section>
         <h2>Ёмкость кластера</h2>
@@ -253,9 +264,20 @@
           </div>
           <div>
             <div id="messages" class="messages"></div>
+            <form id="preset-form">
+              <label>Системная подсказка<textarea id="preset-system" rows="2"></textarea></label>
+              <label>Температура<input id="preset-temperature" type="number" step="0.1" value="0.7" /></label>
+              <label>top_p<input id="preset-top-p" type="number" step="0.05" value="0.9" /></label>
+              <label>Макс. токенов<input id="preset-max" type="number" value="1024" /></label>
+              <label>Контекст<input id="preset-ctx" type="number" value="4096" /></label>
+              <button type="submit" class="ghost">Сохранить для этой модели</button>
+            </form>
             <form id="composer">
               <textarea id="prompt" placeholder="Сообщение"></textarea>
               <button type="submit" id="send">Отправить</button>
+              <button type="button" id="stop" class="ghost" disabled>Стоп</button>
+              <button type="button" id="retry" class="ghost">Повторить</button>
+              <button type="button" id="export-chat" class="ghost">Скачать .md</button>
             </form>
             <div id="chat-msg" class="muted"></div>
           </div>
@@ -277,7 +299,19 @@
       try { return JSON.parse(localStorage.getItem(storeKey) || "[]"); }
       catch (error) { return []; }
     }
-    function saveChats() { localStorage.setItem(storeKey, JSON.stringify(chats)); }
+    function saveChats() {
+      localStorage.setItem(storeKey, JSON.stringify(chats));
+      fetch("/api/chats", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({chats})}).catch(() => {});
+    }
+    fetch("/api/chats").then((response) => response.json()).then((data) => {
+      if (data.chats && data.chats.length) {
+        chats = data.chats;
+        if (!chats.find((item) => item.id === current)) current = chats[0].id;
+        renderChats();
+      }
+    }).catch(() => {});
+    let presets = {};
+    fetch("/api/presets").then((response) => response.json()).then((data) => { presets = data.presets || {}; applyPreset(); }).catch(() => {});
     function esc(value) {
       return String(value ?? "").replace(/[&<>"']/g, (ch) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
     }
@@ -316,6 +350,7 @@
         if (warns.length) net.textContent += " " + warns.join(" ");
       }
       renderClusterUpdate();
+      renderClusterLive();
       $("#header-version").textContent = shown;
       $("#app-version").textContent = shown ? "fastagg " + shown : "";
       const mismatches = (state.nodes || []).filter((node) => node.version_mismatch);
@@ -395,7 +430,7 @@
           <td>${gpus}${rpcLine}</td>
           <td>${res.temperature_c != null ? Math.round(res.temperature_c) + " °C" : "н/д"}<div class="muted">${res.battery_percent != null ? "батарея " + Math.round(res.battery_percent) + "%" : esc(res.device_class || "")}</div></td>
           <td>${node.bandwidth_mbps != null ? node.bandwidth_mbps + " Мбит/с" : "н/д"}${node.bandwidth_mbps != null && node.bandwidth_mbps < 1000 ? `<div class="warn">медленнее 1 Гбит/с</div>` : ""}<div class="muted">${node.rtt_ms != null ? node.rtt_ms + " мс" : ""}</div></td>
-          <td>${node.availability === "unavailable" || !node.online ? "недоступен" : (limits.excluded ? "исключён" : "в расчёте")}${node.paired === false ? "<div class='warn'>не сопряжён</div>" : ""}${reason && (res.gpus || []).length ? `<div class="warn">${esc(reason)}</div>` : ""}${node.last_error && node.last_error !== reason ? `<div class="warn">${esc(node.last_error)}</div>` : ""}<div class="muted">${esc(node.summary || "")}</div></td>
+          <td>${node.availability === "unavailable" || !node.online ? "недоступен" : (limits.excluded ? "исключён" : "в расчёте")}${node.paired === false ? "<div class='warn'>не сопряжён</div>" : ""}${reason && (res.gpus || []).length ? `<div class="warn">${esc(reason)}</div>` : ""}${node.last_error && node.last_error !== reason ? `<div class="warn">${esc(node.last_error)}</div>` : ""}${node.reach && node.reach.text && node.reach.text !== node.last_error ? `<div class="warn">${esc(node.reach.text)}</div>` : ""}${node.reach && node.reach.hint ? `<div class="muted">${esc(node.reach.hint)}</div>` : ""}${node.reach && node.reach.command && !node.reach.local ? `<div class="muted">${esc(node.reach.command)}</div>` : ""}${node.reach && node.reach.local && node.reach.fix === "firewall" ? `<button type="button" class="ghost" data-firewall="${esc(node.host)}">Открыть порт</button>` : ""}<div class="muted">${esc(node.summary || "")}</div></td>
           <td>
             <button class="ghost" data-exclude="${esc(node.node_id)}" data-value="${limits.excluded ? "0" : "1"}">${limits.excluded ? "Вернуть" : "Исключить"}</button>
             <form data-limits="${esc(node.node_id)}">
@@ -457,6 +492,17 @@
         </tr>`).join("") + "</tbody></table>";
     }
 
+    function renderClusterLive() {
+      const box = $("#cluster-live");
+      if (!box) return;
+      const rows = state.cluster_panel || [];
+      if (!rows.length) { box.textContent = "Узлы ещё не видны."; return; }
+      box.innerHTML = "<table><thead><tr><th>Машина</th><th>VRAM</th><th>Загрузка</th><th>°C</th><th>Роли</th></tr></thead><tbody>" + rows.map((row) => {
+        const used = (row.vram_total_mb != null && row.vram_free_mb != null) ? (row.vram_total_mb - row.vram_free_mb) : null;
+        const vram = used == null ? "н/д" : Math.round(used) + "/" + Math.round(row.vram_total_mb) + " МиБ";
+        return `<tr><td>${esc(row.name)}<div class="muted">${esc(row.host || "")}</div></td><td>${vram}</td><td>${row.utilization == null ? "н/д" : Math.round(row.utilization) + "%"}</td><td>${row.temperature_c == null ? "н/д" : Math.round(row.temperature_c)}</td><td>${esc((row.roles || []).join(", ") || "—")}</td></tr>`;
+      }).join("") + "</tbody></table>";
+    }
     function renderClusterUpdate() {
       const info = state.cluster_update || {};
       const banner = $("#update-banner");
@@ -582,9 +628,66 @@
         `<div class="chat-row"><button type="button" class="ghost" data-chat="${esc(chat.id)}">${esc(chat.title)}</button><button type="button" class="ghost" data-rename="${esc(chat.id)}">Имя</button><button type="button" class="ghost" data-delete="${esc(chat.id)}">Удалить</button></div>`
       ).join("");
       const chat = chats.find((item) => item.id === current);
-      $("#messages").innerHTML = (chat ? chat.messages : []).map((message) =>
-        `<div class="bubble ${message.role}">${esc(message.content)}</div>`
-      ).join("");
+      $("#messages").innerHTML = (chat ? chat.messages : []).map((message, index) => {
+        const body = message.role === "assistant" ? renderMarkdown(message.content || "") : esc(message.content || "");
+        const stats = message.stats ? `<div class="stat">${esc(statLine(message.stats))}</div>` : "";
+        return `<div class="bubble ${message.role}">${body}${stats}<div class="msg-tools"><button type="button" class="ghost" data-copy="${index}">Копировать</button></div></div>`;
+      }).join("");
+    }
+    function statLine(stats) {
+      const bits = [];
+      if (stats.tps != null) bits.push(Number(stats.tps).toFixed(1) + " ток/с");
+      if (stats.ttft_ms != null) bits.push("первый токен " + Math.round(stats.ttft_ms) + " мс");
+      if (stats.tokens != null) bits.push(stats.tokens + " токенов");
+      if (stats.mode) bits.push(stats.mode);
+      if (stats.nodes) bits.push(stats.nodes);
+      return bits.join(" · ");
+    }
+    function renderMarkdown(text) {
+      const fences = [];
+      const source = String(text || "").replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+        const token = "@@CODE" + fences.length + "@@";
+        fences.push({lang, code});
+        return token;
+      });
+      const lines = esc(source).split("\n");
+      let html = "";
+      let list = "";
+      const flush = () => { if (list) { html += "<ul>" + list + "</ul>"; list = ""; } };
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const codeMark = line.match(/^@@CODE(\d+)@@$/);
+        if (codeMark) {
+          flush();
+          const block = fences[Number(codeMark[1])];
+          html += "<pre><button type='button' class='ghost' data-copy-code='" + codeMark[1] + "'>Копировать</button><code>" + highlight(block.code) + "</code></pre>";
+          continue;
+        }
+        if (/^\s*\|.+\|\s*$/.test(line) && /^\s*\|?\s*-+/.test(lines[i + 1] || "")) {
+          flush();
+          const head = line.split("|").filter((cell) => cell.trim());
+          i += 1;
+          let body = "";
+          while (lines[i + 1] && /^\s*\|.+\|\s*$/.test(lines[i + 1]) && !/^\s*\|?\s*-+/.test(lines[i + 1])) {
+            i += 1;
+            body += "<tr>" + lines[i].split("|").filter((cell) => cell.trim()).map((cell) => "<td>" + cell.trim() + "</td>").join("") + "</tr>";
+          }
+          html += "<table><tr>" + head.map((cell) => "<th>" + cell.trim() + "</th>").join("") + "</tr>" + body + "</table>";
+          continue;
+        }
+        const item = line.match(/^\s*(?:[-*]|\d+\.)\s+(.*)$/);
+        if (item) { list += "<li>" + item[1] + "</li>"; continue; }
+        flush();
+        const heading = line.match(/^(#{1,3})\s+(.*)$/);
+        if (heading) { html += "<h" + heading[1].length + ">" + heading[2] + "</h" + heading[1].length + ">"; continue; }
+        if (line.trim()) html += "<p>" + line + "</p>";
+      }
+      flush();
+      window.__codeBlocks = fences;
+      return html;
+    }
+    function highlight(code) {
+      return esc(code).replace(/\b(def|class|return|if|else|for|while|import|from|const|let|function|async|await)\b/g, "<span class='tok'>$1</span>");
     }
 
     async function refresh() {
@@ -697,6 +800,12 @@
     });
     $("#node-table").addEventListener("click", async (event) => {
       const remove = event.target.dataset && event.target.dataset.remove;
+      const firewall = event.target.dataset && event.target.dataset.firewall;
+      if (firewall) {
+        const response = await fetch("/api/nodes/firewall", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({host: firewall})});
+        const data = await response.json();
+        $("#node-msg").textContent = data.detail || data.command || "";
+      }
       const exclude = event.target.dataset && event.target.dataset.exclude;
       const offer = event.target.dataset && event.target.dataset.offer;
       if (offer) {
@@ -885,6 +994,97 @@
       current = id;
       renderChats();
     });
+    let chatAbort = null;
+    function activeModelName() {
+      const model = state.active_model;
+      return (model && model.name) || "local";
+    }
+    function applyPreset() {
+      const preset = presets[activeModelName()] || {};
+      if ($("#preset-system")) $("#preset-system").value = preset.system || "";
+      if ($("#preset-temperature") && preset.temperature != null) $("#preset-temperature").value = preset.temperature;
+      if ($("#preset-top-p") && preset.top_p != null) $("#preset-top-p").value = preset.top_p;
+      if ($("#preset-max") && preset.max_tokens != null) $("#preset-max").value = preset.max_tokens;
+      if ($("#preset-ctx") && preset.ctx != null) $("#preset-ctx").value = preset.ctx;
+    }
+    function servingNote() {
+      const replicas = state.replicas || [];
+      if (replicas.length) return {mode: "копия на узле", nodes: replicas.map((item) => item.name || item.host).filter(Boolean).join(", ")};
+      const devices = (state.plan && state.plan.devices) || [];
+      const names = [];
+      devices.forEach((item) => { if (names.indexOf(item.node_name) < 0) names.push(item.node_name); });
+      return {mode: names.length > 1 ? "разделение" : "один узел", nodes: names.join(", ")};
+    }
+    async function streamAnswer(chat) {
+      const preset = presets[activeModelName()] || {};
+      const messages = chat.messages.slice(0, -1).map((item) => ({role: item.role, content: item.content}));
+      if (preset.system) messages.unshift({role: "system", content: preset.system});
+      const body = {model: "local", messages, stream: true};
+      if (preset.temperature != null && preset.temperature !== "") body.temperature = Number(preset.temperature);
+      if (preset.top_p != null && preset.top_p !== "") body.top_p = Number(preset.top_p);
+      if (preset.max_tokens != null && preset.max_tokens !== "") body.max_tokens = Number(preset.max_tokens);
+      chatAbort = new AbortController();
+      const started = performance.now();
+      let sawToken = false;
+      const target = chat.messages[chat.messages.length - 1];
+      const place = servingNote();
+      target.stats = {mode: place.mode, nodes: place.nodes, ttft_ms: null, tps: null, tokens: null};
+      $("#stop").disabled = false;
+      const response = await fetch("/v1/chat/completions", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body),
+        signal: chatAbort.signal
+      });
+      if (!response.ok || !response.body) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.detail || (data.error && data.error.message) || "Модель не отвечает");
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, {stream: true});
+        const parts = buffer.split("\n");
+        buffer = parts.pop();
+        for (const line of parts) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data:")) continue;
+          const payload = trimmed.slice(5).trim();
+          if (payload === "[DONE]") continue;
+          try {
+            const json = JSON.parse(payload);
+            const delta = json.choices && json.choices[0] && json.choices[0].delta;
+            if (delta && delta.content) {
+              if (!sawToken) { sawToken = true; target.stats.ttft_ms = performance.now() - started; }
+              target.content += delta.content;
+              target.stats.tokens = (target.stats.tokens || 0) + 1;
+            }
+            const usage = json.usage || {};
+            if (usage.completion_tokens) target.stats.tokens = usage.completion_tokens;
+            if (json.timings && json.timings.predicted_per_second) target.stats.tps = json.timings.predicted_per_second;
+          } catch (error) { /* неполный JSON */ }
+        }
+        renderChats();
+      }
+    }
+    $("#messages").addEventListener("click", async (event) => {
+      const index = event.target.dataset && event.target.dataset.copy;
+      const codeIndex = event.target.dataset && event.target.dataset.copyCode;
+      let text = "";
+      if (index != null && index !== "") {
+        const chat = chats.find((item) => item.id === current);
+        text = chat && chat.messages[Number(index)] ? chat.messages[Number(index)].content : "";
+      }
+      if (codeIndex != null && codeIndex !== "" && window.__codeBlocks) {
+        text = (window.__codeBlocks[Number(codeIndex)] || {}).code || "";
+      }
+      if (!text) return;
+      try { await navigator.clipboard.writeText(text); event.target.textContent = "Скопировано"; }
+      catch (error) { event.target.textContent = "Не скопировано"; }
+    });
     $("#composer").addEventListener("submit", async (event) => {
       event.preventDefault();
       const text = $("#prompt").value.trim();
@@ -900,50 +1100,60 @@
       send.disabled = true;
       $("#chat-msg").textContent = "";
       try {
-        const response = await fetch("/v1/chat/completions", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({model: "local", messages: chat.messages.slice(0, -1), stream: true})
-        });
-        if (!response.ok || !response.body) {
-          const data = await response.json().catch(() => ({}));
+        await streamAnswer(chat);
+        saveChats();
+      } catch (error) {
+        if (error.name !== "AbortError") {
           chat.messages.pop();
-          $("#chat-msg").textContent = data.detail || data.error && data.error.message || "Модель не отвечает";
+          $("#chat-msg").textContent = error.message || "Модель не отвечает";
           saveChats();
           renderChats();
-          return;
         }
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        const target = chat.messages[chat.messages.length - 1];
-        while (true) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          buffer += decoder.decode(chunk.value, {stream: true});
-          const parts = buffer.split("\n");
-          buffer = parts.pop();
-          for (const line of parts) {
-            const trimmed = line.trim();
-            if (!trimmed.startsWith("data:")) continue;
-            const payload = trimmed.slice(5).trim();
-            if (payload === "[DONE]") continue;
-            try {
-              const json = JSON.parse(payload);
-              const delta = json.choices && json.choices[0] && json.choices[0].delta;
-              if (delta && delta.content) target.content += delta.content;
-              if (json.timings && json.timings.predicted_per_second) {
-                $("#chat-msg").textContent = json.timings.predicted_per_second.toFixed(1) + " ток/с";
-              }
-            } catch (error) { /* неполный JSON */ }
-          }
-          renderChats();
-        }
-        saveChats();
       } finally {
         send.disabled = false;
+        $("#stop").disabled = true;
+        chatAbort = null;
       }
     });
+    $("#stop").addEventListener("click", () => { if (chatAbort) chatAbort.abort(); });
+    $("#retry").addEventListener("click", async () => {
+      const chat = chats.find((item) => item.id === current);
+      if (!chat || !chat.messages.length) return;
+      if (chat.messages[chat.messages.length - 1].role === "assistant") chat.messages.pop();
+      chat.messages.push({role: "assistant", content: ""});
+      renderChats();
+      $("#send").disabled = true;
+      try { await streamAnswer(chat); saveChats(); }
+      catch (error) { if (error.name !== "AbortError") $("#chat-msg").textContent = error.message || ""; }
+      finally { $("#send").disabled = false; $("#stop").disabled = true; }
+    });
+    $("#export-chat").addEventListener("click", () => {
+      const chat = chats.find((item) => item.id === current);
+      if (!chat) return;
+      const md = "# " + chat.title + "\n\n" + chat.messages.map((item) => (item.role === "user" ? "## Вы\n\n" : "## Ответ\n\n") + (item.content || "")).join("\n\n");
+      const blob = new Blob([md], {type: "text/markdown"});
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = (chat.title || "dialog") + ".md";
+      link.click();
+    });
+    const presetForm = $("#preset-form");
+    if (presetForm) presetForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const model = activeModelName();
+      const preset = {
+        system: $("#preset-system").value,
+        temperature: $("#preset-temperature").value,
+        top_p: $("#preset-top-p").value,
+        max_tokens: $("#preset-max").value,
+        ctx: $("#preset-ctx").value
+      };
+      presets[model] = preset;
+      await fetch("/api/presets", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({model, preset})});
+      $("#chat-msg").textContent = "Настройки сохранены для " + model;
+    });
+    const diagnostics = $("#diagnostics");
+    if (diagnostics) diagnostics.onclick = () => { window.location.href = "/api/diagnostics"; };
 
     function renderIntegration(info) {
       if (!info) return;

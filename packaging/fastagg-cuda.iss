@@ -1,6 +1,6 @@
 ; Отдельный установщик с вшитыми сборками CUDA 12.4 и 13.5 и DLL cudart.
 #ifndef SetupBaseName
-#define SetupBaseName "fastagg-setup-cuda-0.7.1"
+#define SetupBaseName "fastagg-setup-cuda-0.7.2"
 #endif
 #define BundleCuda
 #include "fastagg.iss"

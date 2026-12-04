@@ -36,6 +36,7 @@ class TrackedNode:
     version: str = ""
     resource_error: str = ""
     rpc_pid: int | None = None
+    reach: dict | None = None
 
     def online(self, now: float, ttl: float) -> bool:
         return (now - self.last_seen) <= ttl
@@ -85,6 +86,7 @@ class TrackedNode:
                 "port": self.rpc_port,
             },
             "resource_error": self.resource_error,
+            "reach": dict(self.reach) if isinstance(self.reach, dict) else None,
             "last_error": self.last_error,
             "availability": "unavailable" if not self.online(now, ttl) or (self.last_error or "").startswith("недоступен") else "ok",
             "rtt_ms": self.rtt_ms,
@@ -157,6 +159,7 @@ class NodeRegistry:
         rpc_error: str | None = None,
         rpc_pid: int | None = None,
         resource_error: str | None = None,
+        reach: dict | None = None,
         last_error: str | None = None,
         manual: bool | None = None,
         rtt_ms: float | None = None,
@@ -204,6 +207,8 @@ class NodeRegistry:
                 current.rpc_pid = rpc_pid or None
             if resource_error is not None:
                 current.resource_error = resource_error
+            if reach is not None:
+                current.reach = reach or None
             if last_error is not None:
                 current.last_error = last_error
             if manual is not None:

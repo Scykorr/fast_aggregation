@@ -23,15 +23,54 @@ def local_installer(folder: Path) -> Path | None:
     return files[-1]
 
 
+def select_installer_release(releases: list) -> dict:
+    """Самая старшая версия с маленьким установщиком. Черновики пропускаются, предварительные выпуски нет."""
+
+    from fast_aggregation.cluster.rollout import version_from_installer_name
+    from fast_aggregation.version import version_parts
+
+    best: dict | None = None
+    best_key: tuple[int, int, int, int] | None = None
+    for item in releases:
+        if not isinstance(item, dict) or item.get("draft"):
+            continue
+        exe_url = ""
+        exe_name = ""
+        sha_url = ""
+        for asset in item.get("assets") or []:
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name") or "")
+            lowered = name.lower()
+            link = str(asset.get("browser_download_url") or "")
+            if name.startswith("fastagg-setup-") and lowered.endswith(".exe") and "cuda" not in lowered:
+                exe_url = link
+                exe_name = name
+            elif lowered.endswith(".sha256") and "cuda" not in lowered:
+                sha_url = link
+        if not exe_url:
+            continue
+        version = version_from_installer_name(exe_name) or str(item.get("tag_name") or "").lstrip("v")
+        key = version_parts(version)
+        if best_key is None or key > best_key:
+            best_key = key
+            best = {"version": version, "url": exe_url, "sha_url": sha_url, "prerelease": bool(item.get("prerelease"))}
+    return best or {"version": "", "url": "", "sha_url": "", "prerelease": False}
+
+
 def github_latest(timeout: float = 4.0) -> dict:
-    """Последний выпуск: версия, ссылка на маленький установщик и sha256, если он приложен."""
+    """Самый новый установщик в списке выпусков, включая предварительные.
+
+    /releases/latest предварительные выпуски не отдаёт и сейчас отвечает 404.
+    """
 
     import httpx
 
-    empty = {"version": "", "url": "", "sha256": ""}
+    empty = {"version": "", "url": "", "sha256": "", "prerelease": False}
     try:
         response = httpx.get(
-            "https://api.github.com/repos/Scykorr/fast_aggregation/releases/latest",
+            "https://api.github.com/repos/Scykorr/fast_aggregation/releases",
+            params={"per_page": 30},
             timeout=timeout,
             headers={"Accept": "application/vnd.github+json", "User-Agent": "fastagg"},
             trust_env=False,
@@ -41,36 +80,20 @@ def github_latest(timeout: float = 4.0) -> dict:
     if response.status_code != 200:
         return empty
     payload = response.json()
-    if not isinstance(payload, dict):
+    if isinstance(payload, dict):
+        payload = [payload]
+    if not isinstance(payload, list):
         return empty
-    tag = str(payload.get("tag_name") or "").lstrip("v")
-    url = ""
-    sha_url = ""
-    for asset in payload.get("assets") or []:
-        if not isinstance(asset, dict):
-            continue
-        name = str(asset.get("name") or "")
-        lowered = name.lower()
-        link = str(asset.get("browser_download_url") or "")
-        if name.startswith("fastagg-setup-") and lowered.endswith(".exe") and "cuda" not in lowered:
-            url = link
-        if lowered.endswith(".sha256") and "cuda" not in lowered:
-            sha_url = link
+    chosen = select_installer_release(payload)
     sha = ""
-    if sha_url:
+    if chosen.get("sha_url"):
         try:
-            text = httpx.get(sha_url, timeout=timeout, trust_env=False)
-            if text.status_code == 200:
+            text = httpx.get(chosen["sha_url"], timeout=timeout, trust_env=False)
+            if text.status_code == 200 and text.text.strip():
                 sha = text.text.strip().split()[0].lower()
         except (httpx.HTTPError, OSError, IndexError):
             sha = ""
-    version = tag
-    from fast_aggregation.cluster.rollout import version_from_installer_name
-
-    named = version_from_installer_name(url)
-    if named:
-        version = named
-    return {"version": version, "url": url, "sha256": sha}
+    return {"version": chosen.get("version") or "", "url": chosen.get("url") or "", "sha256": sha, "prerelease": bool(chosen.get("prerelease"))}
 
 
 def github_small_installer_url(timeout: float = 4.0) -> str:

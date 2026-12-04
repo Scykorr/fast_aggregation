@@ -269,6 +269,40 @@ def create_coordinator_app(
             raise HTTPException(status_code=404, detail="Установщик ещё не лежит в папке updates")
         return FileResponse(path, filename=path.name)
 
+    @app.get("/api/chats")
+    def chats_get() -> dict:
+        return {"chats": service.chats_view()}
+
+    @app.post("/api/chats")
+    def chats_save(body: dict) -> dict:
+        chats = body.get("chats") if isinstance(body, dict) else None
+        if not isinstance(chats, list):
+            raise HTTPException(status_code=400, detail="Нужен список диалогов")
+        return service.save_chats(chats)
+
+    @app.get("/api/presets")
+    def presets_get() -> dict:
+        return {"presets": service.presets_view()}
+
+    @app.post("/api/presets")
+    def presets_save(body: dict) -> dict:
+        try:
+            return service.save_preset(str(body.get("model") or ""), body.get("preset") if isinstance(body.get("preset"), dict) else {})
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/diagnostics")
+    def diagnostics() -> Response:
+        payload = service.diagnostics_zip()
+        return Response(content=payload, media_type="application/zip", headers={"Content-Disposition": "attachment; filename=fastagg-diagnostics.zip"})
+
+    @app.post("/api/nodes/firewall")
+    def firewall(body: dict) -> dict:
+        try:
+            return service.fix_firewall(str(body.get("host") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/updates/check")
     def updates_check() -> dict:
         return service.check_cluster_updates()
@@ -621,6 +655,8 @@ def create_coordinator_app(
         async def chunks() -> AsyncIterator[bytes]:
             try:
                 async for chunk in upstream.aiter_raw():
+                    if await request.is_disconnected():
+                        break
                     yield chunk
             finally:
                 await upstream.aclose()

@@ -104,6 +104,65 @@ def test_update_prefers_a_local_installer_and_stays_silent(tmp_path: Path):
     assert offline["source"] == "none"
 
 
+def test_pre_release_with_installer_beats_older_stable():
+    from fast_aggregation.cluster.program_update import select_installer_release
+
+    chosen = select_installer_release([
+        {
+            "draft": False,
+            "prerelease": False,
+            "tag_name": "v0.7.0",
+            "assets": [{"name": "fastagg-setup-0.7.0-b26.exe", "browser_download_url": "https://example.invalid/old"}],
+        },
+        {
+            "draft": False,
+            "prerelease": True,
+            "tag_name": "v0.7.1",
+            "assets": [{"name": "fastagg-setup-0.7.1-b28.exe", "browser_download_url": "https://example.invalid/pre"}],
+        },
+        {
+            "draft": True,
+            "prerelease": True,
+            "tag_name": "v9.9.9",
+            "assets": [{"name": "fastagg-setup-9.9.9.exe", "browser_download_url": "https://example.invalid/draft"}],
+        },
+    ])
+    assert chosen["url"] == "https://example.invalid/pre"
+    assert chosen["prerelease"] is True
+
+
+def test_unreachable_reasons():
+    from fast_aggregation.cluster.reach import explain_unreachable, firewall_command
+    from fast_aggregation.cluster.diagnostics import redact
+
+    assert explain_unreachable(ping_ok=False, tcp="timeout")["code"] == "network"
+    assert explain_unreachable(ping_ok=True, tcp="timeout")["code"] == "firewall"
+    assert explain_unreachable(ping_ok=True, tcp="refused")["code"] == "down"
+    assert explain_unreachable(ping_ok=True, tcp="open", version_mismatch=True)["code"] == "version"
+    assert "47000" in firewall_command()
+    assert "secret" not in redact('{"token": "secret-value", "ok": true}')
+    assert "***" in redact("Authorization: Bearer secret-value")
+
+
+def test_chats_stay_on_the_coordinator_and_diagnostics_hide_the_token(tmp_path):
+    import io
+    import zipfile
+
+    from fast_aggregation.cluster.registry import NodeRegistry
+    from fast_aggregation.coordinator.service import CoordinatorService
+
+    service = CoordinatorService(registry=NodeRegistry(ttl=60), data_dir=tmp_path, node=None, background=False)
+    service.save_chats([{"id": "1", "title": "Диалог", "messages": [{"role": "user", "content": "привет"}]}])
+    assert service.chats_view()[0]["messages"][0]["content"] == "привет"
+    (tmp_path / "coordinator.json").write_text('{"token": "secret-value"}', encoding="utf-8")
+    with zipfile.ZipFile(io.BytesIO(service.diagnostics_zip())) as archive:
+        text = archive.read("coordinator/coordinator.json").decode("utf-8")
+    assert "secret-value" not in text
+    remote = service.fix_firewall("10.32.237.50")
+    assert remote["applied"] is False
+    assert "netsh" in remote["command"]
+
+
 def test_github_release_picks_the_small_installer(monkeypatch):
     from fast_aggregation.cluster.program_update import github_small_installer_url
 
