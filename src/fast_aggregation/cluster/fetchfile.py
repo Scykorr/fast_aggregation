@@ -16,13 +16,16 @@ def download_resume(
     chunk: int = 1024 * 1024,
     on_progress: Callable[[int, int], None] | None = None,
     opener=None,
+    headers: dict[str, str] | None = None,
 ) -> Path:
     import httpx
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = Path(str(dest) + ".part")
     have = part.stat().st_size if part.is_file() else 0
-    headers = {"Range": f"bytes={have}-"} if have else {}
+    headers = dict(headers or {})
+    if have:
+        headers["Range"] = f"bytes={have}-"
     request = opener or httpx.stream
     try:
         with request("GET", url, headers=headers, timeout=timeout, follow_redirects=True, trust_env=False) as response:

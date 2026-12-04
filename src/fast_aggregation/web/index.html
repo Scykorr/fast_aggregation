@@ -108,6 +108,16 @@
         <div id="speed" class="muted"></div>
       </section>
       <section>
+        <h2>Обновления</h2>
+        <div id="update-banner" class="warn" hidden></div>
+        <div id="update-table" class="muted">Версии появятся после загрузки.</div>
+        <p>
+          <button type="button" id="check-updates">Проверить обновления</button>
+          <button type="button" id="roll-updates" class="ghost" disabled>Обновить кластер</button>
+        </p>
+        <div id="update-history" class="muted"></div>
+      </section>
+      <section>
         <h2>Что программа сделала сама</h2>
         <div id="recovery"><p class="muted">Пока автоисправление ничего не записывало.</p></div>
         <button type="button" id="update-btn" class="ghost">Обновить</button>
@@ -305,6 +315,7 @@
         const warns = state.route_warnings || [];
         if (warns.length) net.textContent += " " + warns.join(" ");
       }
+      renderClusterUpdate();
       $("#header-version").textContent = shown;
       $("#app-version").textContent = shown ? "fastagg " + shown : "";
       const mismatches = (state.nodes || []).filter((node) => node.version_mismatch);
@@ -444,6 +455,33 @@
           <td class="${item.fits ? "ok" : "bad"}">${item.fits ? "влезет" : esc(item.error || "не влезет")}</td>
           <td>${modelMark(item)}<button class="ghost" data-start="${esc(item.path)}" data-restart="${item.path && state.phase === "running" && state.active_model && state.active_model.path === item.path ? "1" : ""}">${item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path === item.path ? "Перезапустить" : (item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path !== item.path ? "Переключиться на эту" : "Развернуть")}</button></td>
         </tr>`).join("") + "</tbody></table>";
+    }
+
+    function renderClusterUpdate() {
+      const info = state.cluster_update || {};
+      const banner = $("#update-banner");
+      if (banner) {
+        const manual = info.manual || [];
+        if (info.banner || manual.length) {
+          banner.hidden = false;
+          const bits = [];
+          if (info.banner) bits.push("Версии узлов отличаются от координатора.");
+          if (manual.length) bits.push(manual.join(", ") + ": обновите вручную один раз. Поставьте маленький установщик и выберите роль «Узел».");
+          banner.textContent = bits.join(" ");
+        } else banner.hidden = true;
+      }
+      const table = $("#update-table");
+      if (table) {
+        const rows = info.rows || [];
+        table.innerHTML = rows.length ? "<table><thead><tr><th>Машина</th><th>Адрес</th><th>Версия</th><th></th></tr></thead><tbody>" + rows.map((row) => `<tr><td>${esc(row.name)}</td><td>${esc(row.host || "")}</td><td>${esc(row.version || "")}</td><td>${esc(row.detail || "")}</td></tr>`).join("") + "</tbody></table><p class='muted'>На GitHub: " + esc(info.latest || "не проверяли") + "</p>" : "Нет данных.";
+      }
+      const roll = $("#roll-updates");
+      if (roll) roll.disabled = !info.can_update;
+      const history = $("#update-history");
+      if (history) {
+        const items = info.history || [];
+        history.innerHTML = items.length ? items.map((item) => `<div>${esc(item.from || "")} → ${esc(item.to || "")}: ${(item.results || []).map((row) => esc(row.name) + " " + esc(row.result || "")).join(", ")}</div>`).join("") : "";
+      }
     }
 
     function renderPair() {
@@ -999,6 +1037,20 @@
       const response = await fetch("/api/program/update", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({url: ""})});
       const data = await response.json();
       if (box) box.textContent = data.detail || data.status || (data.detail);
+    };
+    const checkUpdates = $("#check-updates");
+    if (checkUpdates) checkUpdates.onclick = async () => {
+      const response = await fetch("/api/updates/check", {method: "POST"});
+      state.cluster_update = await response.json();
+      renderClusterUpdate();
+    };
+    const rollUpdates = $("#roll-updates");
+    if (rollUpdates) rollUpdates.onclick = async () => {
+      const response = await fetch("/api/updates/roll", {method: "POST"});
+      const data = await response.json();
+      const history = $("#update-history");
+      if (history) history.textContent = data.detail || data.status || "";
+      refresh();
     };
     const adapterForm = $("#adapter-form");
     if (adapterForm) adapterForm.addEventListener("submit", async (event) => {

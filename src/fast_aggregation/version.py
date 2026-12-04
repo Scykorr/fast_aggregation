@@ -63,6 +63,36 @@ def release_version(value: str | None) -> str:
     return text
 
 
+def version_parts(value: str | None) -> tuple[int, int, int, int]:
+    """(major, minor, patch, сборка). Сборка берётся из +N или -bN."""
+
+    text = (value or "").strip()
+    build = 0
+    if "+" in text:
+        text, extra = text.split("+", 1)
+        if extra.isdigit():
+            build = int(extra)
+    tail = text.rsplit("-b", 1)
+    if len(tail) == 2 and tail[1].isdigit():
+        text = tail[0]
+        build = int(tail[1])
+    match = _RELEASE.match(text)
+    if match is None:
+        return (0, 0, 0, 0)
+    major, minor, patch = (int(part) for part in match.groups())
+    return major, minor, patch, build
+
+
+def version_is_newer(candidate: str | None, current: str | None) -> bool:
+    return version_parts(candidate) > version_parts(current)
+
+
+def accepts_cluster_update(value: str | None) -> bool:
+    """Узел 0.7.1 и новее умеет забрать установщик у координатора."""
+
+    return version_parts(value)[:3] >= (0, 7, 1)
+
+
 def versions_differ(node_version: str | None, coordinator: str | None = None) -> bool:
     left = release_version(node_version)
     right = release_version(coordinator if coordinator is not None else product_version())

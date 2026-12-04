@@ -370,6 +370,38 @@ class NodeService:
         except TypeError:
             return bool(self._port_ready(port))
 
+    def apply_program_update(self, url: str, sha256: str, token: str = "") -> dict:
+        from fast_aggregation.cluster.fetchfile import download_resume
+        from fast_aggregation.cluster.program_update import silent_install_argv
+        from fast_aggregation.cluster.rollout import backup_machine, verify_sha256
+
+        folder = self.settings.data_dir / "updates"
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / "fastagg-setup.exe"
+        previous = folder / "previous.exe"
+        if dest.is_file():
+            previous.write_bytes(dest.read_bytes())
+        backup_machine(self.settings.data_dir, self.settings.data_dir / "backup" / "before-update")
+        headers = {"Authorization": f"Bearer {token}"} if token else None
+        download_resume(url, dest, headers=headers)
+        if sha256:
+            verify_sha256(dest, sha256)
+        import subprocess
+
+        subprocess.Popen(silent_install_argv(dest))
+        return {"status": "installing", "version": full_version()}
+
+    def rollback_program(self) -> dict:
+        from fast_aggregation.cluster.program_update import silent_install_argv
+
+        previous = self.settings.data_dir / "updates" / "previous.exe"
+        if not previous.is_file():
+            raise FastAggError("Нет сохранённого установщика для отката")
+        import subprocess
+
+        subprocess.Popen(silent_install_argv(previous))
+        return {"status": "rolling_back"}
+
     def stop_rpc(self, force: bool = False) -> dict:
         with self._lock:
             self._stop_locked(force=force)

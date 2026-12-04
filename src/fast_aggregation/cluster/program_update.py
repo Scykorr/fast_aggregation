@@ -14,22 +14,21 @@ def local_installer(folder: Path) -> Path | None:
         return None
     files = [
         path
-        for path in folder.glob("fastagg-setup-*.exe")
-        if path.is_file() and "cuda" not in path.name.lower()
+        for path in folder.glob("fastagg-setup*.exe")
+        if path.is_file() and "cuda" not in path.name.lower() and path.name.lower() != "previous.exe"
     ]
-    if not files:
-        files = [path for path in folder.glob("*.exe") if path.is_file()]
     if not files:
         return None
     files.sort(key=lambda path: path.stat().st_mtime)
     return files[-1]
 
 
-def github_small_installer_url(timeout: float = 4.0) -> str:
-    """Маленький установщик из последнего выпуска GitHub. Пустая строка, если выпуска нет."""
+def github_latest(timeout: float = 4.0) -> dict:
+    """Последний выпуск: версия, ссылка на маленький установщик и sha256, если он приложен."""
 
     import httpx
 
+    empty = {"version": "", "url": "", "sha256": ""}
     try:
         response = httpx.get(
             "https://api.github.com/repos/Scykorr/fast_aggregation/releases/latest",
@@ -38,19 +37,46 @@ def github_small_installer_url(timeout: float = 4.0) -> str:
             trust_env=False,
         )
     except (httpx.HTTPError, OSError):
-        return ""
+        return empty
     if response.status_code != 200:
-        return ""
+        return empty
     payload = response.json()
-    assets = payload.get("assets") if isinstance(payload, dict) else None
-    for asset in assets or []:
+    if not isinstance(payload, dict):
+        return empty
+    tag = str(payload.get("tag_name") or "").lstrip("v")
+    url = ""
+    sha_url = ""
+    for asset in payload.get("assets") or []:
         if not isinstance(asset, dict):
             continue
         name = str(asset.get("name") or "")
         lowered = name.lower()
+        link = str(asset.get("browser_download_url") or "")
         if name.startswith("fastagg-setup-") and lowered.endswith(".exe") and "cuda" not in lowered:
-            return str(asset.get("browser_download_url") or "")
-    return ""
+            url = link
+        if lowered.endswith(".sha256") and "cuda" not in lowered:
+            sha_url = link
+    sha = ""
+    if sha_url:
+        try:
+            text = httpx.get(sha_url, timeout=timeout, trust_env=False)
+            if text.status_code == 200:
+                sha = text.text.strip().split()[0].lower()
+        except (httpx.HTTPError, OSError, IndexError):
+            sha = ""
+    version = tag
+    from fast_aggregation.cluster.rollout import version_from_installer_name
+
+    named = version_from_installer_name(url)
+    if named:
+        version = named
+    return {"version": version, "url": url, "sha256": sha}
+
+
+def github_small_installer_url(timeout: float = 4.0) -> str:
+    """Маленький установщик из последнего выпуска GitHub. Пустая строка, если выпуска нет."""
+
+    return github_latest(timeout).get("url") or ""
 
 
 def choose_update_source(

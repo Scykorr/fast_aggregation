@@ -20,6 +20,11 @@ class RpcStartBody(BaseModel):
     cache: bool = True
 
 
+class ProgramUpdateBody(BaseModel):
+    url: str = Field(min_length=1)
+    sha256: str = ""
+
+
 class PairOfferBody(BaseModel):
     coordinator: str = Field(min_length=1)
     code: str = Field(min_length=6, max_length=8)
@@ -217,6 +222,22 @@ def create_node_app(
             nbytes = int(raw)
         size = max(1, min(int(nbytes), 8 * 1024 * 1024))
         return Response(content=b"\0" * size, media_type="application/octet-stream")
+
+    @app.post("/v1/program/update")
+    def program_update(body: ProgramUpdateBody, request: Request) -> dict:
+        guard(request)
+        try:
+            return service.apply_program_update(body.url, body.sha256, token=auth.get("token") or "")
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/program/rollback")
+    def program_rollback(request: Request) -> dict:
+        guard(request)
+        try:
+            return service.rollback_program()
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/v1/rpc/start")
     def start_rpc(body: RpcStartBody, request: Request) -> dict:

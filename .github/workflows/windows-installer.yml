@@ -80,10 +80,5 @@ jobs:
           path: dist/installer/fastagg-setup-cuda-${{ env.FASTAGG_FILE }}.exe
           if-no-files-found: error
 
-      - name: Attach to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/fastagg.exe
-            dist/installer/*.exe
+      # Выпуск GitHub собирает отдельный workflow release-installer.yml
+      # и только по тегу v* или ручному запуску. Обычный push сюда артефакты не публикует.

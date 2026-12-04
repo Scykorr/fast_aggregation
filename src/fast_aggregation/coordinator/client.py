@@ -111,6 +111,12 @@ class HttpNodeClient:
 
         raise FastAggError(errors[-1] if errors else f"Нет связи с узлом {host}:{port}")
 
+    def install_program(self, host: str, port: int, payload: dict) -> dict:
+        return self._request_path("POST", host, port, "/v1/program/update", timeout=600, json=payload)
+
+    def rollback_program(self, host: str, port: int) -> dict:
+        return self._request_path("POST", host, port, "/v1/program/rollback", timeout=600)
+
     def start_replica(self, host: str, port: int, payload: dict) -> dict:
         return self._request_path("POST", host, port, "/v1/replica/start", timeout=120, json=payload)
 

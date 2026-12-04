@@ -482,6 +482,192 @@ class CoordinatorService:
 
         return local_installer(self.data_dir / "updates")
 
+    def cluster_update_view(self) -> dict:
+        from fast_aggregation.cluster.rollout import MANUAL, cluster_rows, versions_need_attention
+        from fast_aggregation.version import full_version, versions_differ
+
+        version = full_version()
+        own = self.node.settings.node_id if self.node is not None else ""
+        remote = [node for node in self.registry.public_nodes() if node.get("node_id") != own]
+        rows = cluster_rows(
+            getattr(self, "public_host", "") and (getattr(self, "adapter_name", "") or "координатор") or "координатор",
+            str(getattr(self, "public_host", "") or ""),
+            version,
+            remote,
+        )
+        # Имя координатора — имя машины, не UUID.
+        import platform
+
+        rows[0]["name"] = platform.node() or "координатор"
+        latest = getattr(self, "_latest_release", None) or {}
+        latest_version = str(latest.get("version") or "")
+        differ = any(versions_differ(row.get("version"), version) for row in rows if row.get("role") == "node")
+        manual = [row["name"] for row in rows if row.get("action") == "manual"]
+        return {
+            "coordinator_version": version,
+            "latest": latest_version,
+            "latest_source": latest.get("source") or "",
+            "rows": rows,
+            "can_update": versions_need_attention(rows, latest_version, version),
+            "banner": differ,
+            "manual": manual,
+            "manual_text": MANUAL if manual else "",
+            "history": self._update_history(),
+            "job": getattr(self, "_rollout_job", None),
+        }
+
+    def _update_history(self) -> list:
+        import json
+
+        path = self.data_dir / "update-history.json"
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        return data if isinstance(data, list) else []
+
+    def _save_update_history(self, entry: dict) -> None:
+        import json
+
+        rows = self._update_history()
+        rows.append(entry)
+        path = self.data_dir / "update-history.json"
+        path.write_text(json.dumps(rows[-30:], ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def check_cluster_updates(self) -> dict:
+        from fast_aggregation.cluster.program_update import github_latest, local_installer
+        from fast_aggregation.cluster.rollout import version_from_installer_name
+        from fast_aggregation.recovery import internet_open
+        from fast_aggregation.version import version_is_newer
+
+        local = local_installer(self.data_dir / "updates")
+        found = {"version": "", "url": "", "sha256": "", "source": "none"}
+        if local is not None:
+            found = {
+                "version": version_from_installer_name(local.name),
+                "url": "",
+                "sha256": "",
+                "source": "file",
+                "path": str(local),
+            }
+        if internet_open(timeout=1.5):
+            remote = github_latest()
+            if remote.get("version") and version_is_newer(remote["version"], found["version"] or "0"):
+                found = {**remote, "source": "github"}
+        self._latest_release = found
+        return self.cluster_update_view()
+
+    def start_cluster_rollout(self) -> dict:
+        if getattr(self, "_rollout_job", None) and self._rollout_job.get("status") == "running":
+            return self._rollout_job
+        view = self.cluster_update_view()
+        if not view["can_update"] and not (self._latest_release or {}).get("version"):
+            raise FastAggError("Новой версии нет")
+        job = {"status": "running", "detail": "Подготовка", "results": []}
+        self._rollout_job = job
+
+        def work() -> None:
+            from fast_aggregation.cluster.fetchfile import download_resume
+            from fast_aggregation.cluster.program_update import local_installer, silent_install_argv
+            from fast_aggregation.cluster.rollout import backup_machine, file_sha256, run_rollout, verify_sha256
+
+            folder = self.data_dir / "updates"
+            folder.mkdir(parents=True, exist_ok=True)
+            try:
+                latest = getattr(self, "_latest_release", None) or {}
+                installer = local_installer(folder)
+                target = str(latest.get("version") or view["coordinator_version"])
+                if latest.get("source") == "github" and latest.get("url"):
+                    name = latest["url"].rstrip("/").rsplit("/", 1)[-1] or "fastagg-setup.exe"
+                    installer = folder / name
+                    download_resume(latest["url"], installer)
+                    if latest.get("sha256"):
+                        verify_sha256(installer, latest["sha256"])
+                if installer is None or not installer.is_file():
+                    raise FastAggError("Установщик не найден. Положите его в папку updates или проверьте выпуск.")
+                digest = file_sha256(installer)
+                url = f"http://{self.public_host}:{getattr(self, 'public_port', 47080)}/v1/updates/installer"
+                token = self.token
+
+                def backup(name: str) -> None:
+                    if name == "coordinator":
+                        backup_machine(self.data_dir, self.data_dir / "backup" / "before-update")
+
+                def install_remote(row: dict) -> None:
+                    method = getattr(self.client, "install_program", None)
+                    if method is None:
+                        raise FastAggError("Клиент узла не умеет обновление")
+                    tracked = self.registry.get(str(row.get("node_id") or ""))
+                    if tracked is None:
+                        raise FastAggError(f"Узел {row.get('name')} не найден")
+                    method(tracked.host, tracked.http_port, {"url": url, "sha256": digest})
+
+                def wait_remote(row: dict) -> bool:
+                    waiter = getattr(self, "_update_wait", None)
+                    if waiter is not None:
+                        return bool(waiter(row))
+                    import time
+
+                    from fast_aggregation.version import version_parts
+
+                    deadline = time.monotonic() + float(getattr(self, "update_node_timeout", 600))
+                    wanted = version_parts(target)
+                    while time.monotonic() < deadline:
+                        tracked = self.registry.get(str(row.get("node_id") or ""))
+                        if tracked is not None and version_parts(tracked.version) >= wanted:
+                            return True
+                        time.sleep(2)
+                    return False
+
+                def rollback_remote(row: dict) -> None:
+                    method = getattr(self.client, "rollback_program", None)
+                    if method is None:
+                        raise FastAggError("Откат недоступен")
+                    tracked = self.registry.get(str(row.get("node_id") or ""))
+                    if tracked is None:
+                        raise FastAggError(f"Узел {row.get('name')} не найден для отката")
+                    method(tracked.host, tracked.http_port)
+
+                def install_local() -> None:
+                    import subprocess
+
+                    subprocess.Popen(silent_install_argv(installer))
+
+                results = run_rollout(
+                    rows=view["rows"],
+                    target=target,
+                    backup=backup,
+                    install_remote=install_remote,
+                    wait_remote=wait_remote,
+                    rollback_remote=rollback_remote,
+                    install_local=install_local,
+                )
+                import time as time_mod
+
+                self._save_update_history(
+                    {
+                        "time": time_mod.strftime("%Y-%m-%d %H:%M"),
+                        "from": view["coordinator_version"],
+                        "to": target,
+                        "results": results,
+                    }
+                )
+                job["status"] = "done" if all(item.get("result") in {"updated", "manual"} for item in results) else "stopped"
+                job["results"] = results
+                job["detail"] = "Готово" if job["status"] == "done" else "Остановлено на узле"
+                try:
+                    self.restore_once()
+                except Exception:
+                    log.exception("Повторный запуск модели после обновления не удался")
+            except Exception as exc:
+                job["status"] = "error"
+                job["detail"] = str(exc)
+
+        threading.Thread(target=work, name="fa-rollout", daemon=True).start()
+        return job
+
     def save_rag_settings(self, path: str, distro: str, autostart: bool) -> dict:
         from fast_aggregation.instance import read_state, write_state
 
@@ -1049,6 +1235,7 @@ class CoordinatorService:
             "adapter_ip": getattr(self, "public_host", ""),
             "role_job": getattr(self, "_role_job", None),
             "program_update": self.program_update_status(),
+            "cluster_update": self.cluster_update_view(),
             "route_warnings": self._route_warnings(),
             "recovery": self.recovery_view(),
             "commit": self.source_commit(),

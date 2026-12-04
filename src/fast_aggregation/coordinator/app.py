@@ -256,12 +256,29 @@ def create_coordinator_app(
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    def _installer_auth(request: Request) -> None:
+        if service.token and request.headers.get("authorization") != f"Bearer {service.token}":
+            raise HTTPException(status_code=401, detail="Нужен токен кластера")
+
     @app.get("/updates/setup.exe")
-    def serve_setup() -> FileResponse:
+    @app.get("/v1/updates/installer")
+    def serve_setup(request: Request) -> FileResponse:
+        _installer_auth(request)
         path = service.installer_file()
         if path is None:
             raise HTTPException(status_code=404, detail="Установщик ещё не лежит в папке updates")
         return FileResponse(path, filename=path.name)
+
+    @app.post("/api/updates/check")
+    def updates_check() -> dict:
+        return service.check_cluster_updates()
+
+    @app.post("/api/updates/roll")
+    def updates_roll() -> dict:
+        try:
+            return service.start_cluster_rollout()
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/rag")
     def rag_save(body: RagSettingsBody) -> dict:
