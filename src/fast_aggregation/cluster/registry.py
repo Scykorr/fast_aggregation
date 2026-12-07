@@ -38,6 +38,7 @@ class TrackedNode:
     rpc_pid: int | None = None
     reach: dict | None = None
     mac: str = ""
+    rpc_cache: dict | None = None
 
     def online(self, now: float, ttl: float) -> bool:
         return (now - self.last_seen) <= ttl
@@ -99,6 +100,7 @@ class TrackedNode:
             "version_mismatch": status["mismatch"],
             "version_detail": status["detail"],
             "mac": self.mac,
+            "rpc_cache": dict(self.rpc_cache) if isinstance(self.rpc_cache, dict) else None,
         }
 
 
@@ -171,6 +173,7 @@ class NodeRegistry:
         summary: str | None = None,
         version: str | None = None,
         mac: str | None = None,
+        rpc_cache: dict | None = None,
         seen: bool = True,
         now: float | None = None,
     ) -> TrackedNode:
@@ -232,6 +235,8 @@ class NodeRegistry:
                 from fast_aggregation.cluster.wol import normalize_mac
 
                 current.mac = normalize_mac(mac)
+            if rpc_cache is not None:
+                current.rpc_cache = dict(rpc_cache) if rpc_cache else None
             if seen:
                 current.last_seen = moment
             return current

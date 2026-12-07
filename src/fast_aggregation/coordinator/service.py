@@ -160,6 +160,7 @@ class CoordinatorService:
             summary=str(payload.get("summary") or "") or None,
             version=str(payload["version"]) if payload.get("version") else None,
             mac=str(payload.get("mac") or "") or None,
+            rpc_cache=payload.get("rpc_cache") if isinstance(payload.get("rpc_cache"), dict) else None,
         )
 
     def add_manual(self, address: str) -> dict:
@@ -620,6 +621,7 @@ class CoordinatorService:
                     "roles": roles,
                     "reach": node.get("reach"),
                     "last_error": node.get("last_error"),
+                    "rpc_cache": node.get("rpc_cache"),
                 }
             )
         return rows
@@ -830,6 +832,91 @@ class CoordinatorService:
         from fast_aggregation.cluster.quants import suggest_quants
 
         return suggest_quants(models, usable_mib, ctx=ctx)
+
+    def _check_split_cache(self, plan, need) -> None:
+        from fast_aggregation.cluster.rpccache import split_cache_error
+
+        node_ids = {device.node_id for device in plan.devices}
+        if len(node_ids) < 2 or need is None:
+            return
+        rows = []
+        for node in self.registry.public_nodes():
+            if node.get("node_id") not in node_ids:
+                continue
+            cache = node.get("rpc_cache") or {}
+            rows.append(
+                {
+                    "name": node.get("label") or node.get("name"),
+                    "enabled": cache.get("enabled", True),
+                    "free_mb": cache.get("free_mb"),
+                    "path": cache.get("path"),
+                }
+            )
+        text = split_cache_error(rows, float(need.weight_mb or 0))
+        if text:
+            raise FastAggError(text)
+
+    def _stamp_engine_env(self, process) -> None:
+        if not hasattr(process, "env"):
+            return
+        folder = ""
+        if self.node is not None:
+            folder = str(self.node.rpc_cache_public().get("path") or "")
+        if not folder:
+            folder = str(self.data_dir / "rpc-cache")
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        current = dict(process.env or {})
+        current["LLAMA_CACHE"] = folder
+        process.env = current
+
+    def _node_by_name(self, text: str):
+        from fast_aggregation.cluster.identity import resolve_node
+
+        found = resolve_node(self.registry.cluster_nodes(), text)
+        if found is None:
+            raise FastAggError("Узел не найден. Выберите его по имени компьютера или адресу.")
+        return found
+
+    def _push_rpc_cache(self, name: str, action: str, payload: dict | None = None) -> dict:
+        node = self._node_by_name(name)
+        label = node.name or node.host
+        if self.node is not None and node.node_id == self.node.settings.node_id:
+            if action == "set":
+                result = self.node.apply_rpc_cache(str((payload or {}).get("path") or ""), bool((payload or {}).get("enabled", True)))
+            elif action == "move":
+                result = self.node.move_rpc_cache()
+            else:
+                result = self.node.clear_rpc_cache()
+            self.publish_local()
+            return result
+        if not node.host or not node.http_port:
+            raise FastAggError(f"У узла {label} нет адреса")
+        try:
+            if action == "set":
+                result = self.client.set_rpc_cache(node.host, node.http_port, payload or {})
+            elif action == "move":
+                result = self.client.move_rpc_cache(node.host, node.http_port)
+            else:
+                result = self.client.clear_rpc_cache(node.host, node.http_port)
+        except FastAggError as exc:
+            if "404" in str(exc):
+                raise FastAggError(
+                    f"{label} ещё на сборке без папки кэша. Нажмите «Обновить кластер», затем сохраните папку снова."
+                ) from exc
+            raise
+        cache = result.get("cache") if isinstance(result, dict) and isinstance(result.get("cache"), dict) else result
+        if isinstance(cache, dict) and "path" in cache:
+            self.registry.upsert_details(node.node_id, rpc_cache=cache, seen=False)
+        return result
+
+    def set_node_rpc_cache(self, name: str, path: str, enabled: bool) -> dict:
+        return self._push_rpc_cache(name, "set", {"path": path, "enabled": enabled})
+
+    def move_node_rpc_cache(self, name: str) -> dict:
+        return self._push_rpc_cache(name, "move")
+
+    def clear_node_rpc_cache(self, name: str) -> dict:
+        return self._push_rpc_cache(name, "clear")
 
     def wake_node(self, node_id: str, automatic: bool = False) -> dict:
         tracked = self.registry.get(node_id)
@@ -1465,6 +1552,7 @@ class CoordinatorService:
                     self._set_deploy("ready", "Реплики готовы", 100)
                     return self.state()
                 self._set_deploy("rpc", "Запуск RPC на узлах", 0, nodes=[])
+                self._check_split_cache(plan, need)
                 self._start_workers(plan)
                 self._set_deploy("unpack", "Распаковка сборки", 0)
                 binary = self._ensure_engine_binary()
@@ -1484,6 +1572,7 @@ class CoordinatorService:
                 )
                 log_path = self.data_dir / "logs" / "llama-server.log"
                 process = self._process_factory(argv, binary.parent, log_path)
+                self._stamp_engine_env(process)
                 self.engine = process
                 process.start()
                 self._set_deploy("load", "Передача весов на узлы", 0)

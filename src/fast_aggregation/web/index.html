@@ -466,6 +466,18 @@
       renderChats();
     }
 
+    function cacheForm(node) {
+      const cache = node.rpc_cache || {};
+      const who = node.name && node.name !== node.node_id ? node.name : (node.host || "");
+      return `<div class="muted">Папка кэша RPC</div>
+        <input data-cache-input value="${esc(cache.path || "")}" />
+        <div class="muted">свободно ${cache.free_mb == null ? "н/д" : mb(cache.free_mb)}</div>
+        <div class="muted">в папке ${cache.size_mb == null ? "н/д" : mb(cache.size_mb)}, старый кэш ${cache.legacy_mb == null ? "н/д" : mb(cache.legacy_mb)}</div>
+        <label><input type="checkbox" data-cache-off ${cache.enabled === false ? "checked" : ""}/> выключить кэш</label>
+        <button type="button" class="ghost" data-cache-save="${esc(who)}">Сохранить</button>
+        <button type="button" class="ghost" data-cache-move="${esc(who)}">Перенести кэш</button>
+        <button type="button" class="ghost" data-cache-clear="${esc(who)}">Очистить кэш</button>`;
+    }
     function renderNodes() {
       const rows = (state.nodes || []).map((node) => {
         const res = node.resources || {};
@@ -482,6 +494,7 @@
           <td>${node.bandwidth_mbps != null ? node.bandwidth_mbps + " Мбит/с" : "н/д"}${node.bandwidth_mbps != null && node.bandwidth_mbps < 1000 ? `<div class="warn">медленнее 1 Гбит/с</div>` : ""}<div class="muted">${node.rtt_ms != null ? node.rtt_ms + " мс" : ""}</div></td>
           <td>${node.availability === "unavailable" || !node.online ? "недоступен" : (limits.excluded ? "исключён" : "в расчёте")}${node.paired === false ? "<div class='warn'>не сопряжён</div>" : ""}${reason && (res.gpus || []).length ? `<div class="warn">${esc(reason)}</div>` : ""}${node.last_error && node.last_error !== reason ? `<div class="warn">${esc(node.last_error)}</div>` : ""}${node.reach && node.reach.text && node.reach.text !== node.last_error ? `<div class="warn">${esc(node.reach.text)}</div>` : ""}${node.reach && node.reach.hint ? `<div class="muted">${esc(node.reach.hint)}</div>` : ""}${node.reach && node.reach.command && !node.reach.local ? `<div class="muted">${esc(node.reach.command)}</div>` : ""}${node.reach && node.reach.local && node.reach.fix === "firewall" ? `<button type="button" class="ghost" data-firewall="${esc(node.host)}">Открыть порт</button>` : ""}${node.mac ? `<button type="button" class="ghost" data-wake="${esc(node.node_id)}">Разбудить</button>` : ""}<div class="muted">${esc(node.summary || "")}</div></td>
           <td>
+            ${cacheForm(node)}
             <button class="ghost" data-exclude="${esc(node.node_id)}" data-value="${limits.excluded ? "0" : "1"}">${limits.excluded ? "Вернуть" : "Исключить"}</button>
             <form data-limits="${esc(node.node_id)}">
               <input name="max_temp_c" type="number" placeholder="макс °C" value="${limits.max_temp_c ?? ""}" />
@@ -560,7 +573,9 @@
       box.innerHTML = "<table><thead><tr><th>Машина</th><th>VRAM</th><th>Загрузка</th><th>°C</th><th>Роли</th></tr></thead><tbody>" + rows.map((row) => {
         const used = (row.vram_total_mb != null && row.vram_free_mb != null) ? (row.vram_total_mb - row.vram_free_mb) : null;
         const vram = used == null ? "н/д" : Math.round(used) + "/" + Math.round(row.vram_total_mb) + " МиБ";
-        return `<tr><td>${esc(row.name)}<div class="muted">${esc(row.host || "")}</div></td><td>${vram}</td><td>${row.utilization == null ? "н/д" : Math.round(row.utilization) + "%"}</td><td>${row.temperature_c == null ? "н/д" : Math.round(row.temperature_c)}</td><td>${esc((row.roles || []).join(", ") || "—")}</td></tr>`;
+        const cache = row.rpc_cache || {};
+        const cacheLine = cache.path ? `<div class="muted">${cache.enabled === false ? "кэш выключен" : "кэш " + esc(cache.path) + (cache.size_mb != null ? " · " + mb(cache.size_mb) : "")}</div>` : "";
+        return `<tr><td>${esc(row.name)}<div class="muted">${esc(row.host || "")}</div>${cacheLine}</td><td>${vram}</td><td>${row.utilization == null ? "н/д" : Math.round(row.utilization) + "%"}</td><td>${row.temperature_c == null ? "н/д" : Math.round(row.temperature_c)}</td><td>${esc((row.roles || []).join(", ") || "—")}</td></tr>`;
       }).join("") + "</tbody></table>";
     }
     function renderClusterUpdate() {
@@ -894,6 +909,20 @@
     });
     $("#node-table").addEventListener("click", async (event) => {
       const remove = event.target.dataset && event.target.dataset.remove;
+      const cacheName = event.target.dataset && (event.target.dataset.cacheSave || event.target.dataset.cacheMove || event.target.dataset.cacheClear);
+      if (cacheName) {
+        const cell = event.target.closest("td");
+        const input = cell && cell.querySelector("[data-cache-input]");
+        const off = cell && cell.querySelector("[data-cache-off]");
+        let url = "/api/nodes/rpc-cache";
+        if (event.target.dataset.cacheMove) url += "/move";
+        if (event.target.dataset.cacheClear) url += "/clear";
+        const response = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name: cacheName, path: input ? input.value : "", enabled: !(off && off.checked)})});
+        const data = await response.json();
+        const bytes = data.moved_bytes != null ? "Перенесено " + data.moved_bytes + " байт" : (data.cleared_bytes != null ? "Очищено " + data.cleared_bytes + " байт" : "Папка кэша сохранена");
+        $("#node-msg").textContent = data.detail || bytes;
+        refresh();
+      }
       const wake = event.target.dataset && event.target.dataset.wake;
       if (wake) {
         const response = await fetch("/api/nodes/wake", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({node_id: wake})});

@@ -239,6 +239,30 @@ def create_node_app(
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/v1/rpc/cache")
+    def rpc_cache_set(body: dict, request: Request) -> dict:
+        guard(request)
+        try:
+            return service.apply_rpc_cache(str(body.get("path") or ""), bool(body.get("enabled", True)))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/rpc/cache/move")
+    def rpc_cache_move(request: Request) -> dict:
+        guard(request)
+        try:
+            return service.move_rpc_cache()
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/rpc/cache/clear")
+    def rpc_cache_clear(request: Request) -> dict:
+        guard(request)
+        try:
+            return service.clear_rpc_cache()
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/v1/rpc/start")
     def start_rpc(body: RpcStartBody, request: Request) -> dict:
         guard(request)

@@ -53,6 +53,15 @@ class HttpNodeClient:
     def start_rpc(self, host: str, port: int, payload: dict) -> dict:
         return self._request_path("POST", host, port, "/v1/rpc/start", timeout=600, json=payload)
 
+    def set_rpc_cache(self, host: str, port: int, payload: dict) -> dict:
+        return self._request_path("POST", host, port, "/v1/rpc/cache", timeout=120, json=payload)
+
+    def move_rpc_cache(self, host: str, port: int) -> dict:
+        return self._request_path("POST", host, port, "/v1/rpc/cache/move", timeout=600)
+
+    def clear_rpc_cache(self, host: str, port: int) -> dict:
+        return self._request_path("POST", host, port, "/v1/rpc/cache/clear", timeout=600)
+
     def stop_rpc(self, host: str, port: int) -> dict:
         return self._request_path("POST", host, port, "/v1/rpc/stop", timeout=60)
 

@@ -325,6 +325,27 @@ def create_coordinator_app(
     def bench_modes() -> dict:
         return service.compare_placement_modes()
 
+    @app.post("/api/nodes/rpc-cache")
+    def rpc_cache_save(body: dict) -> dict:
+        try:
+            return service.set_node_rpc_cache(str(body.get("name") or ""), str(body.get("path") or ""), bool(body.get("enabled", True)))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/nodes/rpc-cache/move")
+    def rpc_cache_move(body: dict) -> dict:
+        try:
+            return service.move_node_rpc_cache(str(body.get("name") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/nodes/rpc-cache/clear")
+    def rpc_cache_clear(body: dict) -> dict:
+        try:
+            return service.clear_node_rpc_cache(str(body.get("name") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/nodes/wake")
     def wake(body: dict) -> dict:
         try:

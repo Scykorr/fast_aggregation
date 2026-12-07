@@ -210,7 +210,122 @@ class NodeService:
                 "error": self.rpc_error,
                 "log_tail": process.tail(40) if process else [],
             },
+            "rpc_cache": self.rpc_cache_public(),
         }
+
+    def rpc_cache_public(self) -> dict:
+        from fast_aggregation.cluster.rpccache import cache_rpc_dir, drive_free_mb, folder_size_bytes, legacy_rpc_dir
+
+        view = self._rpc_cache_resolved()
+        folder = str(view.get("path") or "")
+        rpc_dir = cache_rpc_dir(folder) if folder else legacy_rpc_dir()
+        legacy = legacy_rpc_dir()
+        return {
+            "path": folder,
+            "enabled": bool(view.get("enabled", True)),
+            "source": view.get("source") or "",
+            "free_mb": drive_free_mb(folder) if folder else None,
+            "size_mb": round(folder_size_bytes(rpc_dir) / (1024 * 1024), 1),
+            "legacy_mb": round(folder_size_bytes(legacy) / (1024 * 1024), 1),
+        }
+
+    def apply_rpc_cache(self, path: str, enabled: bool) -> dict:
+        folder = (path or "").strip()
+        if enabled and not folder:
+            raise FastAggError("Укажите папку кэша или выключите кэш")
+        self._write_rpc_cache({"path": folder, "enabled": bool(enabled), "source": "user"})
+        self._applied_cache = None
+        process = self._process
+        if process is not None and process.running():
+            release = self.settings.release or DEFAULT_LLAMA_RELEASE
+            backend = self.rpc_backend
+            self.stop_rpc()
+            self.start_rpc(release, backend)
+        return self.rpc_cache_public()
+
+    def move_rpc_cache(self) -> dict:
+        from fast_aggregation.cluster.rpccache import legacy_rpc_dir, move_rpc_cache
+
+        view = self._rpc_cache_resolved()
+        folder = str(view.get("path") or "").strip()
+        if not folder:
+            raise FastAggError("Сначала сохраните папку кэша RPC")
+        result = move_rpc_cache(legacy_rpc_dir(), folder)
+        result["cache"] = self.rpc_cache_public()
+        return result
+
+    def clear_rpc_cache(self) -> dict:
+        from fast_aggregation.cluster.rpccache import clear_rpc_cache
+
+        view = self._rpc_cache_resolved()
+        folder = str(view.get("path") or "").strip()
+        if not folder:
+            raise FastAggError("Сначала сохраните папку кэша RPC")
+        result = clear_rpc_cache(folder)
+        result["cache"] = self.rpc_cache_public()
+        return result
+
+    def _rpc_cache_resolved(self) -> dict:
+        saved = self._read_rpc_cache()
+        from fast_aggregation.cluster.rpccache import list_fixed_drives, resolve_cache
+
+        resolved = resolve_cache(
+            saved,
+            os.environ.get("LLAMA_CACHE") or "",
+            list_fixed_drives(),
+            self.resources.os_name,
+        )
+        if not str(resolved.get("path") or "").strip():
+            resolved = {
+                "path": str(self.settings.data_dir / "rpc-cache"),
+                "enabled": bool(resolved.get("enabled", True)),
+                "source": resolved.get("source") or "auto",
+            }
+        if saved is None:
+            self._write_rpc_cache(resolved)
+        return resolved
+
+    def _read_rpc_cache(self) -> dict | None:
+        import json
+
+        path = self.settings.data_dir / "rpc-cache.json"
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _write_rpc_cache(self, payload: dict) -> None:
+        import json
+
+        path = self.settings.data_dir / "rpc-cache.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "path": payload.get("path") or "",
+                    "enabled": bool(payload.get("enabled", True)),
+                    "source": payload.get("source") or "auto",
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+    def _stamp_llama_env(self, process) -> None:
+        view = self._rpc_cache_resolved()
+        folder = str(view.get("path") or "").strip()
+        if not folder or not hasattr(process, "env"):
+            return
+        try:
+            Path(folder).mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise FastAggError(f"Не удалось создать папку кэша {folder}: {exc}") from exc
+        current = dict(process.env or {})
+        current["LLAMA_CACHE"] = folder
+        process.env = current
 
     def start_rpc(self, release: str, backend: str | None = None, cache: bool = True) -> dict:
         with self._lock:
@@ -220,8 +335,16 @@ class NodeService:
                 backend or self.settings.preferred_backend,
                 self.resources.os_name,
             )
+            view = self._rpc_cache_resolved()
+            use_cache = bool(view.get("enabled", True)) and bool(cache)
+            signature = (use_cache, str(view.get("path") or ""))
             process = self._process
-            if process is not None and process.running() and (self.rpc_backend or "").lower() == chosen:
+            if (
+                process is not None
+                and process.running()
+                and (self.rpc_backend or "").lower() == chosen
+                and getattr(self, "_applied_cache", None) == signature
+            ):
                 self.rpc_error = None
                 self._touch_announce()
                 return self.describe()["rpc"]
@@ -233,8 +356,9 @@ class NodeService:
             host = self.settings.bind_host or "127.0.0.1"
             if host == "0.0.0.0":
                 host = "127.0.0.1"
-            argv = rpc_server_argv(binary, host=host, port=self.settings.rpc_port, cache=cache)
+            argv = rpc_server_argv(binary, host=host, port=self.settings.rpc_port, cache=use_cache)
             process = self._process_factory(argv, binary.parent, log_path)
+            self._stamp_llama_env(process)
             process.start()
             self._process = process
             if not self._probe_port(self.settings.rpc_port, host):
@@ -264,6 +388,7 @@ class NodeService:
                 raise RuntimeError_(self.rpc_error + suffix)
             self.rpc_backend = chosen
             self.rpc_error = None
+            self._applied_cache = signature
             self._touch_announce()
             return self.describe()["rpc"]
 
@@ -283,6 +408,7 @@ class NodeService:
         argv = [str(binary), "--host", host, "--port", str(port), "--model", model_path, *args]
         log_path = self.settings.data_dir / "logs" / f"aux-{role}.log"
         process = self._process_factory(argv, binary.parent, log_path)
+        self._stamp_llama_env(process)
         process.start()
         if not self._probe_port(port, host):
             tail = "\n".join(process.tail(40))
@@ -347,6 +473,7 @@ class NodeService:
         if previous and previous.get("process") is not None:
             previous["process"].stop()
         process = self._process_factory(argv, binary.parent, log_path)
+        self._stamp_llama_env(process)
         process.start()
         self._aux["replica"] = {"process": process, "port": port, "model": model_path, "running": True}
         return {"port": port, "running": True, "model": model_path, "path": model_path}
