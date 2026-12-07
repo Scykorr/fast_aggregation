@@ -973,13 +973,109 @@ class CoordinatorService:
                 }
             )
         rows = warmup_plan(parts)
-        job = {"model": Path(model_path).name, "when": (when or "").strip(), "rows": rows, "status": "scheduled" if (when or "").strip() else "ready"}
+        blocked = [row for row in rows if str(row.get("status") or "").startswith("мало места")]
+        job = {
+            "model": Path(model_path).name,
+            "path": model_path,
+            "when": (when or "").strip(),
+            "rows": rows,
+            "status": "scheduled" if (when or "").strip() else "loading",
+        }
         self._prepare_job = job
-        if job["when"]:
-            import json
+        import json
 
-            (self.data_dir / "prepare.json").write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
-        return job
+        (self.data_dir / "prepare.json").write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        if blocked:
+            job["status"] = "error"
+            job["detail"] = blocked[0]["status"]
+            return job
+        if job["when"]:
+            return job
+        self._start_prewarm(model_path)
+        return self._prepare_job or job
+
+    def _start_prewarm(self, model_path: str) -> None:
+        import threading
+
+        runner = getattr(self, "_prewarm_runner", None)
+
+        def work() -> None:
+            current = dict(getattr(self, "_prepare_job", None) or {})
+            current["status"] = "loading"
+            current["detail"] = "Временный запуск передаёт веса в кэш RPC"
+            self._prepare_job = current
+            try:
+                if runner is not None:
+                    runner(model_path)
+                else:
+                    self.start_cluster(
+                        model_path=model_path,
+                        hf_repo=None,
+                        ctx_size=4096,
+                        parallel=1,
+                        allow_cpu=False,
+                        reserve_mb=512,
+                        placement="split",
+                    )
+                    self.stop_cluster()
+                done = dict(self._prepare_job or {})
+                done["status"] = "done"
+                done["detail"] = "Кэш прогрет, модель остановлена. Следующий «Развернуть» возьмёт тензоры из кэша."
+                self._prepare_job = done
+            except Exception as exc:
+                failed = dict(self._prepare_job or {})
+                failed["status"] = "error"
+                failed["detail"] = str(exc)
+                self._prepare_job = failed
+
+        threading.Thread(target=work, name="fa-prewarm", daemon=True).start()
+
+    def compare_draft(self, draft_path: str) -> dict:
+        measure = getattr(self, "_draft_measure", None)
+
+        def sample(with_draft: bool) -> dict:
+            if measure is not None:
+                return measure(with_draft)
+            launch = dict(self._launch or {})
+            if not launch.get("model_path"):
+                raise FastAggError("Сначала выберите модель")
+            self.start_cluster(
+                model_path=launch.get("model_path"),
+                hf_repo=launch.get("hf_repo"),
+                ctx_size=launch.get("ctx_size"),
+                parallel=int(launch.get("parallel") or 1),
+                allow_cpu=bool(launch.get("allow_cpu")),
+                reserve_mb=int(launch.get("reserve_mb") or 512),
+                cache_type=str(launch.get("cache_type") or "f16"),
+                placement=str(launch.get("placement") or "auto"),
+                restart=self.phase == "running",
+                draft_path=draft_path if with_draft else "",
+            )
+            return self._one_shot_timings()
+
+        without = sample(False)
+        with_draft = sample(True)
+        base = float(without.get("generation_tps") or 0)
+        faster = float(with_draft.get("generation_tps") or 0)
+        speedup = round(faster / base, 2) if base else None
+        result = {"without": without, "with": with_draft, "speedup": speedup, "draft": draft_path}
+        self._draft_compare = result
+        return result
+
+    def _one_shot_timings(self) -> dict:
+        response = httpx.post(
+            f"http://127.0.0.1:{self.engine_port}/completion",
+            json={"prompt": "Ответь одним словом.", "n_predict": 16},
+            timeout=180,
+            trust_env=False,
+        )
+        data = response.json()
+        timings = data.get("timings") if isinstance(data, dict) else {}
+        timings = timings or {}
+        return {
+            "generation_tps": float(timings.get("predicted_per_second") or 0),
+            "ttft_ms": float(timings.get("prompt_ms") or 0),
+        }
 
     def read_logs(self, name: str, role: str, *, errors_only: bool = False) -> dict:
         from fast_aggregation.cluster.identity import resolve_node
@@ -1100,9 +1196,12 @@ class CoordinatorService:
         if now != when or job.get("ran_on") == today:
             return
         job["ran_on"] = today
-        job["status"] = "started"
+        job["status"] = "loading"
         path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
         self._prepare_job = job
+        model_path = str(job.get("path") or "")
+        if model_path:
+            self._start_prewarm(model_path)
 
     def wake_node(self, node_id: str, automatic: bool = False) -> dict:
         tracked = self.registry.get(node_id)
@@ -1833,6 +1932,10 @@ class CoordinatorService:
         placement: str = "auto",
         restart: bool = False,
         draft_path: str | None = None,
+        lora_path: str | None = None,
+        lora_scale: float | None = None,
+        mmproj_path: str | None = None,
+        jinja: bool = False,
     ) -> dict:
         with self._lock:
             if self.phase in {"starting", "stopping"}:
@@ -1916,6 +2019,10 @@ class CoordinatorService:
                     "slot_save_path": slot_save_path or "",
                     "placement": placement or "auto",
                     "draft_path": draft_path or "",
+                    "lora_path": lora_path or "",
+                    "lora_scale": lora_scale,
+                    "mmproj_path": mmproj_path or "",
+                    "jinja": bool(jinja),
                 }
                 self._persisted_llm = dict(self._launch)
                 self._save_persisted()
@@ -1943,6 +2050,10 @@ class CoordinatorService:
                     cache_reuse=int(self._launch.get("cache_reuse") or 256),
                     slot_save_path=self._launch.get("slot_save_path") or None,
                     draft_path=self._launch.get("draft_path") or None,
+                    lora_path=self._launch.get("lora_path") or None,
+                    lora_scale=self._launch.get("lora_scale"),
+                    mmproj_path=self._launch.get("mmproj_path") or None,
+                    enable_jinja=bool(self._launch.get("jinja")),
                 )
                 log_path = self.data_dir / "logs" / "llama-server.log"
                 process = self._process_factory(argv, binary.parent, log_path)

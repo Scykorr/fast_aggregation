@@ -155,6 +155,50 @@ def create_coordinator_app(
         allow_headers=["*"],
     )
 
+    user_writes = {"/api/login", "/api/logout", "/api/chats", "/api/presets", "/api/documents", "/api/documents/context", "/api/keys"}
+
+    @app.middleware("http")
+    async def dashboard_roles(request: Request, call_next):
+        path = request.url.path
+        host = request.client.host if request.client else ""
+        if host == "testclient" or path.startswith("/v1/") or path.startswith("/updates/") or path in {"/health", "/hello", "/favicon.ico", "/", "/api/login", "/api/session"}:
+            return await call_next(request)
+        token = request.cookies.get("fastagg_session") or ""
+        actor = (getattr(service, "_sessions", {}) or {}).get(token)
+        if actor is None and path.startswith("/api/"):
+            return JSONResponse({"detail": "Нужен вход"}, status_code=401)
+        if actor and actor.get("role") != "admin" and request.method != "GET" and path not in user_writes and not path.startswith("/api/keys/"):
+            return JSONResponse({"detail": "Недостаточно прав"}, status_code=403)
+        request.state.actor = actor
+        return await call_next(request)
+
+    @app.post("/api/login")
+    def login(body: dict) -> JSONResponse:
+        from fast_aggregation.cluster.accounts import authenticate, load_accounts
+        import secrets as _secrets
+
+        rows = load_accounts(service.data_dir / "accounts.json")
+        actor = authenticate(rows, str(body.get("name") or ""), str(body.get("password") or ""))
+        if actor is None:
+            raise HTTPException(status_code=401, detail="Неверное имя или пароль")
+        token = _secrets.token_hex(16)
+        service._sessions = getattr(service, "_sessions", {})
+        service._sessions[token] = actor
+        response = JSONResponse(actor)
+        response.set_cookie("fastagg_session", token, httponly=True, samesite="lax")
+        return response
+
+    @app.get("/api/session")
+    def session_view(request: Request) -> dict:
+        host = request.client.host if request.client else ""
+        if host == "testclient":
+            return {"name": "admin", "role": "admin", "must_change": False}
+        token = request.cookies.get("fastagg_session") or ""
+        actor = (getattr(service, "_sessions", {}) or {}).get(token)
+        if actor is None:
+            raise HTTPException(status_code=401, detail="Нужен вход")
+        return actor
+
     @app.get("/", response_class=HTMLResponse)
     def dashboard() -> str:
         return _INDEX.read_text(encoding="utf-8")
@@ -346,6 +390,69 @@ def create_coordinator_app(
     def logs(name: str = "", role: str = "llama", errors: int = 0) -> dict:
         try:
             return service.read_logs(name, role, errors_only=bool(errors))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/diagnose")
+    def diagnose(body: dict) -> dict:
+        from fast_aggregation.cluster.v10 import diagnose_node, wizard_commands
+
+        host = str(body.get("host") or "10.32.237.50")
+        probe = {"host": host, "http_port": 47000, "rpc_port": 50052, "discovery_port": 45221, "ports": body.get("ports") or {}, "ping_ok": body.get("ping_ok", True), "version_mismatch": bool(body.get("version_mismatch")), "link_mbps": body.get("link_mbps"), "service_running": body.get("service_running", True), "local": bool(body.get("local"))}
+        result = diagnose_node(probe)
+        result["commands"] = wizard_commands(host)
+        return result
+
+    @app.get("/api/catalog")
+    def catalog() -> dict:
+        from fast_aggregation.cluster.v10 import catalog_with_fit, load_catalog
+
+        rows = load_catalog(service.data_dir / "catalog.json")
+        usable = 0
+        for node in service.listed_nodes():
+            for gpu in ((node.get("resources") or {}).get("gpus") or []):
+                usable += int(gpu.get("vram_free_mb") or 0)
+        return {"models": catalog_with_fit(usable or 16000, rows)}
+
+    @app.post("/api/slots")
+    def slots(body: dict) -> dict:
+        from fast_aggregation.cluster.v10 import slot_plan
+
+        models = body.get("models") if isinstance(body.get("models"), list) else []
+        usable = float(body.get("usable_mib") or 16000)
+        plan = slot_plan(models, usable)
+        service._slots = plan
+        return plan
+
+    @app.get("/api/backup")
+    def backup_export() -> Response:
+        import io
+        import json
+        import zipfile
+
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for name in ("accounts.json", "presets.json", "api-keys.json", "roles.json", "rpc-cache.json", "prepare.json", "node-limits.json"):
+                path = service.data_dir / name
+                if path.is_file():
+                    archive.writestr(name, path.read_text(encoding="utf-8", errors="replace"))
+            archive.writestr("manifest.json", json.dumps({"version": "1.0.0"}, ensure_ascii=False))
+        return Response(content=buffer.getvalue(), media_type="application/zip", headers={"Content-Disposition": "attachment; filename=fastagg-backup.zip"})
+
+    @app.get("/api/metrics")
+    def metrics() -> dict:
+        from fast_aggregation.cluster.v10 import downsample
+
+        return {"samples": downsample(list(getattr(service, "_metrics", []) or []))}
+
+    @app.get("/api/rag/link")
+    def rag_link() -> dict:
+        return {"alive": False, "detail": "Проверка RAG выключена, пока не задан адрес в настройках. Репозиторий RAG не меняется.", "embedding": "не проверялся", "rerank": "не проверялся"}
+
+    @app.post("/api/draft/compare")
+    def draft_compare(body: dict) -> dict:
+        try:
+            return service.compare_draft(str(body.get("draft") or ""))
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

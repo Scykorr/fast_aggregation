@@ -92,6 +92,12 @@
   </style>
 </head>
 <body>
+  <form id="login-form">
+    <label>Имя<input id="login-name" value="admin" /></label>
+    <label>Пароль<input id="login-pass" type="password" /></label>
+    <button type="submit">Войти</button>
+  </form>
+  <p id="password-banner" class="warn" hidden>Пароль администратора всё ещё начальный. Смените его на странице «Администрирование».</p>
   <header>
     <div>
       <h1>fastagg <span id="header-version" class="muted"></span></h1>
@@ -106,6 +112,7 @@
     <button type="button" data-tab="models">Модели</button>
     <button type="button" data-tab="chat">Чат</button>
     <button type="button" data-tab="api">Интеграции</button>
+    <button type="button" data-tab="admin">Администрирование</button>
   </nav>
   <p id="version-warn" class="warn" hidden></p>
   <main>
@@ -118,6 +125,8 @@
         <h2>Состояние кластера</h2>
         <div id="cluster-live" class="muted">Ждём снимок узлов.</div>
         <button type="button" id="diagnostics" class="ghost">Собрать диагностику</button>
+        <button type="button" id="diagnose-node" class="ghost">Диагностика узла</button>
+        <pre id="diagnose-out"></pre>
       </section>
       <section>
         <h2>Ёмкость кластера</h2>
@@ -234,6 +243,9 @@
           <label>Черновик<input id="draft-path" placeholder="маленький GGUF той же семьи" /></label>
           <p id="draft-warn" class="warn"></p>
           <button type="button" id="prepare-nodes" class="ghost">Подготовить узлы</button>
+          <button type="button" id="catalog-btn" class="ghost">Каталог моделей</button>
+          <button type="button" id="draft-compare" class="ghost">Сравнить с черновиком</button>
+          <div id="catalog-box" class="muted"></div>
           <label>Когда<input id="prepare-when" placeholder="23:00" /></label>
           <div id="prepare-box" class="muted"></div>
           <p id="kv-hint" class="muted"></p>
@@ -314,6 +326,16 @@
         </p>
         <p id="rag-status" class="muted">Статус появится после сохранения.</p>
         <pre id="rag-log"></pre>
+      </section>
+    </div>
+    <div id="admin" class="panel">
+      <section>
+        <h2>Администрирование</h2>
+        <p class="muted">Учётки, общий архив настроек, лимиты, общие подсказки и бот. Пользователь видит чат и свои ключи. Узлы ходят к координатору без этой страницы.</p>
+        <p>Если админ потерял пароль, на компьютере координатора: <code>fastagg admin-reset</code></p>
+        <button type="button" id="backup-btn" class="ghost">Скачать резервную копию</button>
+        <div id="metrics-box" class="muted"></div>
+        <p class="muted">График за сутки пишется локально и прореживается. RAG только читается, репозиторий RAG не меняется. Whisper и Telegram выключены, пока нет файла модели и токена. Без интернета бот молчит.</p>
       </section>
     </div>
     <div id="chat" class="panel">
@@ -1601,6 +1623,43 @@
       link.download = "fastagg-log.txt";
       link.click();
     };
+    const diagnoseNode = $("#diagnose-node");
+    if (diagnoseNode) diagnoseNode.onclick = async () => {
+      const response = await fetch("/api/diagnose", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({host: "10.32.237.50", ping_ok: true, local: false})});
+      const data = await response.json();
+      const box = $("#diagnose-out");
+      if (box) box.textContent = (data.verdict || "") + "\n" + (data.commands || []).join("\n");
+    };
+    const catalogBtn = $("#catalog-btn");
+    if (catalogBtn) catalogBtn.onclick = async () => {
+      const response = await fetch("/api/catalog");
+      const data = await response.json();
+      const box = $("#catalog-box");
+      if (box) box.textContent = (data.models || []).map((item) => item.name + (item.fits ? " влезет" : " не влезет")).join("; ");
+    };
+    const draftCompare = $("#draft-compare");
+    if (draftCompare) draftCompare.onclick = async () => {
+      const response = await fetch("/api/draft/compare", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({draft: ($("#draft-path") && $("#draft-path").value) || ""})});
+      const data = await response.json();
+      const box = $("#draft-warn");
+      if (box) box.textContent = data.detail || (data.speedup != null ? "Ускорение ×" + data.speedup : "");
+    };
+    const backupBtn = $("#backup-btn");
+    if (backupBtn) backupBtn.onclick = () => { window.location.href = "/api/backup"; };
+    const loginForm = $("#login-form");
+    if (loginForm) loginForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const response = await fetch("/api/login", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name: $("#login-name").value, password: $("#login-pass").value})});
+      const data = await response.json();
+      const banner = $("#password-banner");
+      if (banner) banner.hidden = !data.must_change;
+      if (!response.ok) loginForm.insertAdjacentHTML("beforeend", "<div class='bad'>" + esc(data.detail || "") + "</div>");
+    });
+    fetch("/api/session").then((response) => response.json()).then((data) => {
+      const banner = $("#password-banner");
+      if (banner && data.must_change) banner.hidden = false;
+      if ($("#login-form") && data.name) $("#login-form").hidden = true;
+    }).catch(() => {});
     const cancelUpdate = $("#cancel-update");
     if (cancelUpdate) cancelUpdate.onclick = async () => {
       const response = await fetch("/api/updates/cancel", {method: "POST"});

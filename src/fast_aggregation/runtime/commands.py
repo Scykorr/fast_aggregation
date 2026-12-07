@@ -45,6 +45,10 @@ def llama_server_argv(
     slot_save_path: str | None = None,
     draft_path: str | None = None,
     draft_max: int = 8,
+    lora_path: str | None = None,
+    lora_scale: float | None = None,
+    mmproj_path: str | None = None,
+    enable_jinja: bool = False,
 ) -> list[str]:
     if not model_path and not hf_repo:
         raise ValueError("Нужен путь к GGUF или репозиторий Hugging Face")
@@ -94,6 +98,14 @@ def llama_server_argv(
         argv.extend(["--slot-save-path", slot_save_path])
     if draft_path:
         argv.extend(["--model-draft", draft_path, "--draft-max", str(max(1, int(draft_max or 8)))])
+    if lora_path:
+        argv.extend(["--lora", lora_path])
+        if lora_scale is not None:
+            argv.extend(["--lora-scale", str(lora_scale)])
+    if mmproj_path:
+        argv.extend(["--mmproj", mmproj_path])
+    if enable_jinja:
+        argv.append("--jinja")
     return argv
 
 

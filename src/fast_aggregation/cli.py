@@ -170,6 +170,10 @@ def _dispatch(argv: list[str] | None = None) -> int:
     update_cmd = sub.add_parser("update", help="git pull и pip install -e ., если это дерево исходников и есть интернет")
     update_cmd.add_argument("--data-dir", default="")
 
+    admin_reset = sub.add_parser("admin-reset", help="Сбросить пароль admin на этом компьютере")
+    admin_reset.add_argument("--data-dir", default="")
+    admin_reset.add_argument("--password", default="admin")
+
     doctor = sub.add_parser("doctor", help="Проверка окружения и, по желанию, бинарника llama.cpp")
     doctor.add_argument("--fetch", action="store_true", help="Скачать CPU-сборку закреплённого релиза и показать версию")
     doctor.add_argument("--release", default=DEFAULT_LLAMA_RELEASE)
@@ -183,6 +187,14 @@ def _dispatch(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.command == "scan":
         return _scan(args.json)
+    if args.command == "admin-reset":
+        from fast_aggregation.cluster.accounts import reset_admin
+        from fast_aggregation.paths import home_dir
+
+        folder = Path(args.data_dir) if args.data_dir else home_dir()
+        reset_admin(folder / "accounts.json", args.password)
+        print("Пароль администратора сброшен. Откройте дашборд и смените его.")
+        return 0
     if args.command == "doctor":
         return _doctor(args)
     if args.command == "node":
