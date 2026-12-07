@@ -509,15 +509,29 @@ class NodeService:
         previous = folder / "previous.exe"
         if dest.is_file():
             previous.write_bytes(dest.read_bytes())
+        self._program_progress = {"stage": "backup", "done": 0, "total": 0, "percent": 0}
         backup_machine(self.settings.data_dir, self.settings.data_dir / "backup" / "before-update")
         headers = {"Authorization": f"Bearer {token}"} if token else None
-        download_resume(url, dest, headers=headers)
+
+        def on_progress(done: int, total: int) -> None:
+            percent = int(100 * done / total) if total else 0
+            self._program_progress = {"stage": "download", "done": done, "total": total, "percent": percent}
+
+        download_resume(url, dest, headers=headers, on_progress=on_progress)
+        self._program_progress = {"stage": "sha256", "done": 0, "total": 0, "percent": 100}
         if sha256:
             verify_sha256(dest, sha256)
         import subprocess
 
+        self._program_progress = {"stage": "install", "done": 0, "total": 0, "percent": 100}
         subprocess.Popen(silent_install_argv(dest))
         return {"status": "installing", "version": full_version()}
+
+    def program_progress(self) -> dict:
+        current = getattr(self, "_program_progress", None)
+        if not isinstance(current, dict):
+            return {"stage": "idle", "done": 0, "total": 0, "percent": 0}
+        return dict(current)
 
     def rollback_program(self) -> dict:
         from fast_aggregation.cluster.program_update import silent_install_argv

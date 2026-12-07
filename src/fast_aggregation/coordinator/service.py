@@ -95,6 +95,8 @@ class CoordinatorService:
         self.trusted_bundle: Path | None = None
         self.models_dir: Path | None = None
         self.allow_download = False
+        self._rollout_job = None
+        self._load_rollout_job()
 
     def _reap_orphans(self) -> None:
         try:
@@ -132,7 +134,18 @@ class CoordinatorService:
         if self.node is None:
             return
         described = self.node.describe()
+        host = str(described.get("advertise_host") or "")
+        own = str(described.get("node_id") or "")
+        for tracked in list(self.registry.cluster_nodes()):
+            if host and tracked.host == host and tracked.node_id != own:
+                self.registry.remove(tracked.node_id)
         self.apply_payload(described, manual=False)
+
+    def listed_nodes(self) -> list[dict]:
+        from fast_aggregation.cluster.rollout import collapse_nodes
+
+        own = self.node.settings.node_id if self.node is not None else ""
+        return collapse_nodes(self.registry.public_nodes(), own, str(getattr(self, "public_host", "") or ""))
 
     def apply_payload(self, payload: dict, *, manual: bool) -> None:
         resources = None
@@ -593,7 +606,7 @@ class CoordinatorService:
                     by_node[device.node_name].append("llm:" + mode)
         names = {"embedding": "эмбеддинги", "rerank": "ранжирование"}
         rows = []
-        for node in self.registry.public_nodes():
+        for node in self.listed_nodes():
             res = node.get("resources") or {}
             gpus = res.get("gpus") or []
             gpu = gpus[0] if gpus else {}
@@ -949,12 +962,17 @@ class CoordinatorService:
         return local_installer(self.data_dir / "updates")
 
     def cluster_update_view(self) -> dict:
-        from fast_aggregation.cluster.rollout import MANUAL, cluster_rows, versions_need_attention
+        from fast_aggregation.cluster.rollout import MANUAL, cluster_rows, is_coordinator_machine, versions_need_attention
         from fast_aggregation.version import full_version, versions_differ
 
         version = full_version()
         own = self.node.settings.node_id if self.node is not None else ""
-        remote = [node for node in self.registry.public_nodes() if node.get("node_id") != own]
+        own_host = str(getattr(self, "public_host", "") or "")
+        remote = [
+            node
+            for node in self.listed_nodes()
+            if not is_coordinator_machine(node, own, own_host)
+        ]
         rows = cluster_rows(
             getattr(self, "public_host", "") and (getattr(self, "adapter_name", "") or "координатор") or "координатор",
             str(getattr(self, "public_host", "") or ""),
@@ -979,7 +997,7 @@ class CoordinatorService:
             "manual": manual,
             "manual_text": MANUAL if manual else "",
             "history": self._update_history(),
-            "job": getattr(self, "_rollout_job", None),
+            "job": self._public_rollout_job(),
         }
 
     def _update_history(self) -> list:
@@ -1027,17 +1045,38 @@ class CoordinatorService:
 
     def start_cluster_rollout(self) -> dict:
         if getattr(self, "_rollout_job", None) and self._rollout_job.get("status") == "running":
-            return self._rollout_job
+            return self._public_rollout_job()
         view = self.cluster_update_view()
         if not view["can_update"] and not (self._latest_release or {}).get("version"):
             raise FastAggError("Новой версии нет")
-        job = {"status": "running", "detail": "Подготовка", "results": []}
+        nodes = {}
+        for row in view["rows"]:
+            if row.get("role") != "node":
+                continue
+            status = "manual" if row.get("action") == "manual" else "waiting"
+            nodes[str(row.get("name") or "")] = {"status": status, "detail": row.get("detail") or "", "percent": None, "version": row.get("version") or ""}
+        job = {
+            "status": "running",
+            "stage": "download",
+            "detail": "Подготовка",
+            "results": [],
+            "nodes": nodes,
+            "cancel": False,
+            "percent": 0,
+            "done_bytes": 0,
+            "total_bytes": 0,
+            "speed_bps": 0,
+            "eta_sec": None,
+            "target": str((self._latest_release or {}).get("version") or view["coordinator_version"]),
+            "from": view["coordinator_version"],
+        }
         self._rollout_job = job
+        self._write_rollout_job()
 
         def work() -> None:
             from fast_aggregation.cluster.fetchfile import download_resume
             from fast_aggregation.cluster.program_update import local_installer, silent_install_argv
-            from fast_aggregation.cluster.rollout import backup_machine, file_sha256, run_rollout, verify_sha256
+            from fast_aggregation.cluster.rollout import backup_machine, file_sha256, run_rollout, transfer_progress, verify_sha256
 
             folder = self.data_dir / "updates"
             folder.mkdir(parents=True, exist_ok=True)
@@ -1045,49 +1084,107 @@ class CoordinatorService:
                 latest = getattr(self, "_latest_release", None) or {}
                 installer = local_installer(folder)
                 target = str(latest.get("version") or view["coordinator_version"])
+                job["target"] = target
                 if latest.get("source") == "github" and latest.get("url"):
+                    import time as time_mod
+
                     name = latest["url"].rstrip("/").rsplit("/", 1)[-1] or "fastagg-setup.exe"
                     installer = folder / name
-                    download_resume(latest["url"], installer)
+                    self._set_rollout(stage="download", detail="Скачивание установщика")
+                    started = time_mod.monotonic()
+                    part = Path(str(installer) + ".part")
+                    base = part.stat().st_size if part.is_file() else 0
+
+                    def on_progress(done: int, total: int) -> None:
+                        if job.get("cancel"):
+                            raise FastAggError("Скачивание отменено")
+                        snap = transfer_progress(done, total, elapsed_sec=time_mod.monotonic() - started, started_bytes=base)
+                        self._set_rollout(stage="download", detail="Скачивание установщика", **snap)
+
+                    download_resume(latest["url"], installer, on_progress=on_progress, cancelled=lambda: bool(job.get("cancel")))
+                    self._set_rollout(stage="sha256", detail="Проверка SHA256", percent=100)
                     if latest.get("sha256"):
                         verify_sha256(installer, latest["sha256"])
                 if installer is None or not installer.is_file():
                     raise FastAggError("Установщик не найден. Положите его в папку updates или проверьте выпуск.")
+                self._set_rollout(stage="backup", detail="Резервная копия")
                 digest = file_sha256(installer)
                 url = f"http://{self.public_host}:{getattr(self, 'public_port', 47080)}/v1/updates/installer"
                 token = self.token
 
                 def backup(name: str) -> None:
+                    self._set_rollout(stage="backup", detail=f"Резервная копия: {name}")
                     if name == "coordinator":
                         backup_machine(self.data_dir, self.data_dir / "backup" / "before-update")
 
                 def install_remote(row: dict) -> None:
+                    import threading as thread_mod
+
                     method = getattr(self.client, "install_program", None)
                     if method is None:
                         raise FastAggError("Клиент узла не умеет обновление")
                     tracked = self.registry.get(str(row.get("node_id") or ""))
                     if tracked is None:
                         raise FastAggError(f"Узел {row.get('name')} не найден")
-                    method(tracked.host, tracked.http_port, {"url": url, "sha256": digest})
+                    self._node_rollout(row, "downloading", "скачивает установщик с координатора")
+                    holder: dict = {}
+
+                    def call() -> None:
+                        try:
+                            holder["result"] = method(tracked.host, tracked.http_port, {"url": url, "sha256": digest})
+                        except Exception as exc:
+                            holder["error"] = exc
+
+                    worker = thread_mod.Thread(target=call, name="fa-node-setup", daemon=True)
+                    worker.start()
+                    progress = getattr(self.client, "program_progress", None)
+                    while worker.is_alive():
+                        worker.join(2)
+                        report = None
+                        if progress is not None:
+                            report = progress(tracked.host, tracked.http_port)
+                        if isinstance(report, dict) and report.get("stage"):
+                            percent = report.get("percent")
+                            detail = "скачивает с координатора"
+                            if report.get("done") and report.get("total"):
+                                detail = f"скачивает с координатора {int(report.get('done') or 0) // (1024 * 1024)}/{int(report.get('total') or 0) // (1024 * 1024)} МиБ"
+                            stage_name = "downloading" if report.get("stage") == "download" else "installing"
+                            self._node_rollout(row, stage_name, detail, percent=percent)
+                        elif job["nodes"].get(str(row.get("name") or ""), {}).get("status") == "waiting":
+                            self._node_rollout(row, "downloading", "скачивает установщик с координатора")
+                    if holder.get("error") is not None:
+                        raise holder["error"]
+                    self._node_rollout(row, "installing", "устанавливается")
 
                 def wait_remote(row: dict) -> bool:
+                    self._node_rollout(row, "restarting", "перезапускается")
+                    self._set_rollout(stage="wait", detail=f"Ждём {row.get('name')}")
                     waiter = getattr(self, "_update_wait", None)
                     if waiter is not None:
-                        return bool(waiter(row))
-                    import time
+                        ok = bool(waiter(row))
+                    else:
+                        import time
 
-                    from fast_aggregation.version import version_parts
+                        from fast_aggregation.version import version_parts
 
-                    deadline = time.monotonic() + float(getattr(self, "update_node_timeout", 600))
-                    wanted = version_parts(target)
-                    while time.monotonic() < deadline:
+                        deadline = time.monotonic() + float(getattr(self, "update_node_timeout", 600))
+                        wanted = version_parts(target)
+                        ok = False
+                        while time.monotonic() < deadline:
+                            tracked = self.registry.get(str(row.get("node_id") or ""))
+                            if tracked is not None and version_parts(tracked.version) >= wanted:
+                                ok = True
+                                self._node_rollout(row, "updated", f"обновлён до {tracked.version}", version=tracked.version)
+                                break
+                            time.sleep(2)
+                    if ok and not str(job["nodes"].get(str(row.get("name") or ""), {}).get("detail") or "").startswith("обновлён"):
                         tracked = self.registry.get(str(row.get("node_id") or ""))
-                        if tracked is not None and version_parts(tracked.version) >= wanted:
-                            return True
-                        time.sleep(2)
-                    return False
+                        version = tracked.version if tracked is not None else target
+                        self._node_rollout(row, "updated", f"обновлён до {version}", version=version)
+                    return ok
 
                 def rollback_remote(row: dict) -> None:
+                    self._node_rollout(row, "rolled_back", "откат")
                     method = getattr(self.client, "rollback_program", None)
                     if method is None:
                         raise FastAggError("Откат недоступен")
@@ -1099,7 +1196,9 @@ class CoordinatorService:
                 def install_local() -> None:
                     import subprocess
 
+                    self._set_rollout(stage="install_coordinator", detail="Установка на координатор")
                     subprocess.Popen(silent_install_argv(installer))
+                    self._set_rollout(stage="restarting", detail="координатор перезапускается…")
 
                 results = run_rollout(
                     rows=view["rows"],
@@ -1112,27 +1211,125 @@ class CoordinatorService:
                 )
                 import time as time_mod
 
+                final = "Готово" if all(item.get("result") in {"updated", "manual"} for item in results) else "Остановлено на узле"
                 self._save_update_history(
                     {
                         "time": time_mod.strftime("%Y-%m-%d %H:%M"),
                         "from": view["coordinator_version"],
                         "to": target,
                         "results": results,
+                        "summary": final,
                     }
                 )
-                job["status"] = "done" if all(item.get("result") in {"updated", "manual"} for item in results) else "stopped"
-                job["results"] = results
-                job["detail"] = "Готово" if job["status"] == "done" else "Остановлено на узле"
+                self._set_rollout(
+                    status="done" if final == "Готово" else "stopped",
+                    stage="done" if final == "Готово" else "error",
+                    detail=final,
+                    results=results,
+                    percent=100,
+                )
                 try:
                     self.restore_once()
                 except Exception:
                     log.exception("Повторный запуск модели после обновления не удался")
+            except FastAggError as exc:
+                if "отменено" in str(exc):
+                    self._set_rollout(status="cancelled", stage="cancelled", detail="Скачивание отменено")
+                    return
+                self._mark_rollout_node_error(str(exc))
+                self._set_rollout(status="error", stage="error", detail=str(exc))
             except Exception as exc:
-                job["status"] = "error"
-                job["detail"] = str(exc)
+                self._mark_rollout_node_error(str(exc))
+                self._set_rollout(status="error", stage="error", detail=str(exc))
 
         threading.Thread(target=work, name="fa-rollout", daemon=True).start()
-        return job
+        return self._public_rollout_job()
+
+    def cancel_cluster_rollout(self) -> dict:
+        job = getattr(self, "_rollout_job", None) or {}
+        if job.get("status") != "running" or job.get("stage") != "download":
+            raise FastAggError("Отменить можно только во время скачивания")
+        job["cancel"] = True
+        self._write_rollout_job()
+        return self._public_rollout_job()
+
+    def _set_rollout(self, **fields) -> None:
+        job = self._rollout_job
+        if not isinstance(job, dict):
+            return
+        job.update(fields)
+        self._write_rollout_job()
+
+    def _node_rollout(self, row: dict, status: str, detail: str, percent=None, version: str = "") -> None:
+        job = self._rollout_job
+        if not isinstance(job, dict):
+            return
+        nodes = job.setdefault("nodes", {})
+        item = dict(nodes.get(str(row.get("name") or "")) or {})
+        item["status"] = status
+        item["detail"] = detail
+        if percent is not None:
+            item["percent"] = percent
+        if version:
+            item["version"] = version
+        nodes[str(row.get("name") or "")] = item
+        self._set_rollout(stage="nodes" if status in {"downloading", "installing"} else job.get("stage") or "nodes", nodes=nodes)
+
+    def _mark_rollout_node_error(self, text: str) -> None:
+        job = self._rollout_job if isinstance(self._rollout_job, dict) else {}
+        for name, item in list((job.get("nodes") or {}).items()):
+            if item.get("status") in {"downloading", "installing", "restarting", "waiting"}:
+                item["status"] = "error"
+                item["detail"] = text
+                job["nodes"][name] = item
+                break
+
+    def _public_rollout_job(self) -> dict | None:
+        job = getattr(self, "_rollout_job", None)
+        if not isinstance(job, dict):
+            return None
+        return dict(job)
+
+    def _write_rollout_job(self) -> None:
+        import json
+
+        job = getattr(self, "_rollout_job", None)
+        if not isinstance(job, dict):
+            return
+        path = self.data_dir / "update-job.json"
+        path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+
+    def _load_rollout_job(self) -> None:
+        import json
+
+        from fast_aggregation.version import full_version, version_parts
+
+        path = self.data_dir / "update-job.json"
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(data, dict):
+            return
+        target = str(data.get("target") or "")
+        if data.get("stage") in {"install_coordinator", "restarting"} or data.get("detail") == "координатор перезапускается…":
+            if target and version_parts(full_version()) >= version_parts(target):
+                data["status"] = "done"
+                data["stage"] = "done"
+                data["detail"] = f"Координатор обновлён до {full_version()}"
+                data["percent"] = 100
+            else:
+                data["status"] = "running"
+                data["stage"] = "restarting"
+                data["detail"] = "координатор перезапускается…"
+        elif data.get("status") == "running":
+            data["status"] = "error"
+            data["stage"] = "error"
+            data["detail"] = data.get("detail") or "Обновление прервалось"
+        self._rollout_job = data
+        self._write_rollout_job()
 
     def save_rag_settings(self, path: str, distro: str, autostart: bool) -> dict:
         from fast_aggregation.instance import read_state, write_state
@@ -1692,7 +1889,7 @@ class CoordinatorService:
             "engine_port": self.engine_port,
             "local_node_id": self.node.settings.node_id if self.node else None,
             "plan": plan,
-            "nodes": self.registry.public_nodes(),
+            "nodes": self.listed_nodes(),
             "engine": engine,
             "pairing": self._pairing_view() if reveal_pair else None,
             "bench": self.bench_view(),
@@ -3303,6 +3500,9 @@ class CoordinatorService:
         if self.node is not None:
             self.node.refresh_resources()
             self.publish_local()
+            self.registry.expire(keep={self.node.settings.node_id})
+        else:
+            self.registry.expire()
         solo = solo_mode(self.link_mode())
         for node in self.registry.cluster_nodes():
             if self.node is not None and node.node_id == self.node.settings.node_id:

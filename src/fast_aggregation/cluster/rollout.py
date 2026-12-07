@@ -46,6 +46,57 @@ def version_from_installer_name(name: str) -> str:
     return f"{match.group(1)}+{build}" if build else match.group(1)
 
 
+def is_coordinator_machine(node: dict, own_id: str, own_host: str) -> bool:
+    """Свой узел координатора: тот же id или тот же адрес, даже если id в реестре другой."""
+
+    if own_id and str(node.get("node_id") or "") == own_id:
+        return True
+    host = str(node.get("host") or "")
+    return bool(own_host) and bool(host) and host == own_host
+
+
+def collapse_nodes(nodes: list[dict], own_id: str = "", own_host: str = "") -> list[dict]:
+    """Одна строка на id и одна на адрес координатора."""
+
+    seen: set[str] = set()
+    own: list[dict] = []
+    rest: list[dict] = []
+    for node in nodes:
+        node_id = str(node.get("node_id") or "")
+        if node_id and node_id in seen:
+            continue
+        if node_id:
+            seen.add(node_id)
+        if is_coordinator_machine(node, own_id, own_host):
+            own.append(node)
+        else:
+            rest.append(node)
+    if not own:
+        return rest
+    preferred = next((item for item in own if own_id and str(item.get("node_id") or "") == own_id), None)
+    if preferred is None:
+        preferred = next((item for item in own if item.get("name") and item.get("name") != item.get("host")), own[0])
+    return [preferred, *rest]
+
+
+def transfer_progress(done: int, total: int, *, elapsed_sec: float, started_bytes: int) -> dict:
+    """Процент, скорость и оценка оставшегося времени. Уже скачанные байты входят в done."""
+
+    gained = max(0, int(done) - int(started_bytes))
+    elapsed = elapsed_sec if elapsed_sec > 0 else 0.001
+    speed = gained / elapsed
+    percent = int(100 * done / total) if total else 0
+    remaining = max(0, int(total) - int(done))
+    eta = remaining / speed if speed and total else None
+    return {
+        "percent": min(100, percent),
+        "done_bytes": int(done),
+        "total_bytes": int(total),
+        "speed_bps": speed,
+        "eta_sec": None if eta is None else round(eta),
+    }
+
+
 def cluster_rows(coordinator_name: str, coordinator_host: str, coordinator_version: str, nodes: list[dict]) -> list[dict]:
     rows = [
         {
@@ -60,6 +111,20 @@ def cluster_rows(coordinator_name: str, coordinator_host: str, coordinator_versi
     for node in nodes:
         version = str(node.get("version") or "")
         manual = not accepts_cluster_update(version)
+        excluded = bool((node.get("limits") or {}).get("excluded"))
+        offline = node.get("online") is False or node.get("availability") == "unavailable"
+        if manual:
+            action = "manual"
+            detail = MANUAL
+            hint = MANUAL_HINT
+        elif excluded or offline:
+            action = "skip"
+            detail = "skipped: недоступен"
+            hint = ""
+        else:
+            action = "remote"
+            detail = ""
+            hint = ""
         rows.append(
             {
                 "name": str(node.get("label") or node.get("name") or node.get("host") or "узел"),
@@ -67,9 +132,9 @@ def cluster_rows(coordinator_name: str, coordinator_host: str, coordinator_versi
                 "version": version,
                 "role": "node",
                 "node_id": str(node.get("node_id") or ""),
-                "action": "manual" if manual else "remote",
-                "detail": MANUAL if manual else "",
-                "hint": MANUAL_HINT if manual else "",
+                "action": action,
+                "detail": detail,
+                "hint": hint,
             }
         )
     return rows
@@ -124,7 +189,7 @@ def run_rollout(
     rollback_remote,
     install_local,
 ) -> list[dict]:
-    """Узлы по очереди. Отказ или тишина останавливают остальных. Координатор последний."""
+    """Узлы по очереди. Недоступный узел пропускается. Отказ живого узла останавливает остальных. Координатор последний."""
 
     results: list[dict] = []
     backup("coordinator")
@@ -134,7 +199,12 @@ def run_rollout(
         item = {"name": row.get("name"), "host": row.get("host"), "from": row.get("version"), "to": target}
         if row.get("action") == "manual":
             item["result"] = "manual"
-            item["detail"] = MANUAL
+            item["detail"] = str(row.get("detail") or MANUAL)
+            results.append(item)
+            continue
+        if row.get("action") == "skip":
+            item["result"] = "skipped"
+            item["detail"] = str(row.get("detail") or "skipped: недоступен")
             results.append(item)
             continue
         backup(str(row.get("name") or "node"))

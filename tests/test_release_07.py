@@ -60,6 +60,50 @@ def test_gguf_is_found_by_name_in_any_known_folder(tmp_path: Path):
     assert found == extra / "bge-m3-Q8_0.gguf"
 
 
+def test_download_progress_counts_the_resumed_part(tmp_path: Path):
+    from fast_aggregation.cluster.fetchfile import download_resume
+    from fast_aggregation.errors import FastAggError
+
+    class Response:
+        status_code = 206
+        headers = {"content-range": "bytes 4-9/10", "content-length": "6"}
+
+        def iter_bytes(self, size):
+            del size
+            yield b"abcdef"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def opener(method, url, headers=None, timeout=None, follow_redirects=True, trust_env=False):
+        assert headers["Range"] == "bytes=4-"
+        return Response()
+
+    dest = tmp_path / "setup.exe"
+    part = Path(str(dest) + ".part")
+    part.write_bytes(b"0123")
+    seen = []
+    download_resume("http://127.0.0.1/setup.exe", dest, opener=opener, on_progress=lambda done, total: seen.append((done, total)))
+    assert seen[0] == (4, 10)
+    assert seen[-1] == (10, 10)
+    assert dest.read_bytes() == b"0123abcdef"
+
+    def stop():
+        return True
+
+    part.write_bytes(b"0123")
+    try:
+        download_resume("http://127.0.0.1/setup.exe", dest, opener=opener, cancelled=stop)
+    except FastAggError as exc:
+        assert "отменено" in str(exc)
+    else:
+        raise AssertionError("скачивание должно было остановиться")
+    assert part.read_bytes() == b"0123"
+
+
 def test_download_resumes_with_range(tmp_path: Path):
     payload = b"abcdefghijklmnopqrstuvwxyz"
 

@@ -17,6 +17,7 @@ def download_resume(
     on_progress: Callable[[int, int], None] | None = None,
     opener=None,
     headers: dict[str, str] | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> Path:
     import httpx
 
@@ -38,8 +39,14 @@ def download_resume(
             total = _total_size(response.headers, have, code)
             mode = "ab" if code == 206 and have else "wb"
             written = have if mode == "ab" else 0
+            if on_progress is not None:
+                on_progress(written, total)
+            if cancelled is not None and cancelled():
+                raise FastAggError("Скачивание отменено")
             with part.open(mode) as handle:
                 for block in response.iter_bytes(chunk):
+                    if cancelled is not None and cancelled():
+                        raise FastAggError("Скачивание отменено")
                     if not block:
                         continue
                     handle.write(block)

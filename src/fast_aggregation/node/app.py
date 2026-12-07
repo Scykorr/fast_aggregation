@@ -223,6 +223,11 @@ def create_node_app(
         size = max(1, min(int(nbytes), 8 * 1024 * 1024))
         return Response(content=b"\0" * size, media_type="application/octet-stream")
 
+    @app.get("/v1/program/progress")
+    def program_progress(request: Request) -> dict:
+        guard(request)
+        return service.program_progress()
+
     @app.post("/v1/program/update")
     def program_update(body: ProgramUpdateBody, request: Request) -> dict:
         guard(request)

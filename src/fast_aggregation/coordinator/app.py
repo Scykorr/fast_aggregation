@@ -369,6 +369,13 @@ def create_coordinator_app(
     def updates_check() -> dict:
         return service.check_cluster_updates()
 
+    @app.post("/api/updates/cancel")
+    def updates_cancel() -> dict:
+        try:
+            return service.cancel_cluster_rollout()
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/updates/roll")
     def updates_roll() -> dict:
         try:

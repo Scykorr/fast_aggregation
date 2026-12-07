@@ -137,6 +137,13 @@
         <h2>Обновления</h2>
         <div id="update-banner" class="warn" hidden></div>
         <div id="update-table" class="muted">Версии появятся после загрузки.</div>
+        <div id="update-progress" hidden>
+          <div id="update-stage"></div>
+          <div class="bar"><span id="update-bar"></span></div>
+          <div id="update-metrics" class="muted"></div>
+          <button type="button" id="cancel-update" class="ghost" hidden>Отменить</button>
+          <div id="update-result"></div>
+        </div>
         <p>
           <button type="button" id="check-updates">Проверить обновления</button>
           <button type="button" id="roll-updates" class="ghost" disabled>Обновить кластер</button>
@@ -504,7 +511,7 @@
               <button type="submit" class="ghost">Лимиты</button>
             </form>
             ${node.paired === false ? `<button class="ghost" data-offer="${esc(node.host)}" data-port="${node.http_port}">Сопрячь</button>` : ""}
-            ${node.source === "manual" ? `<button class="ghost" data-remove="${esc(node.node_id)}">Отключить</button>` : ""}
+            ${node.source === "manual" || node.availability === "unavailable" || !node.online ? `<button class="ghost" data-remove="${esc(node.node_id)}">Удалить</button>` : ""}
           </td>
         </tr>`;
       }).join("");
@@ -592,16 +599,46 @@
         } else banner.hidden = true;
       }
       const table = $("#update-table");
+      const job = info.job || {};
+      const nodeState = job.nodes || {};
       if (table) {
         const rows = info.rows || [];
-        table.innerHTML = rows.length ? "<table><thead><tr><th>Машина</th><th>Адрес</th><th>Версия</th><th></th></tr></thead><tbody>" + rows.map((row) => `<tr><td>${esc(row.name)}</td><td>${esc(row.host || "")}</td><td>${esc(row.version || "")}</td><td>${esc(row.detail || "")}</td></tr>`).join("") + "</tbody></table><p class='muted'>На GitHub: " + esc(info.latest || "не проверяли") + "</p>" : "Нет данных.";
+        table.innerHTML = rows.length ? "<table><thead><tr><th>Машина</th><th>Адрес</th><th>Версия</th><th>Обновление</th><th></th></tr></thead><tbody>" + rows.map((row) => {
+          const live = nodeState[row.name] || {};
+          const status = live.detail || row.detail || "";
+          const percent = live.percent != null ? " " + live.percent + "%" : "";
+          return `<tr><td>${esc(row.name)}</td><td>${esc(row.host || "")}</td><td>${esc(live.version || row.version || "")}</td><td>${esc(status)}${esc(percent)}</td><td>${esc(row.detail || "")}</td></tr>`;
+        }).join("") + "</tbody></table><p class='muted'>На GitHub: " + esc(info.latest || "не проверяли") + "</p>" : "Нет данных.";
+      }
+      const box = $("#update-progress");
+      if (box) {
+        const active = job.status === "running" || job.status === "done" || job.status === "error" || job.status === "stopped" || job.status === "cancelled";
+        box.hidden = !active;
+        const stages = {download: "Скачивание", sha256: "Проверка SHA256", backup: "Резервная копия", nodes: "Установка на машины", wait: "Ожидание перезапуска", install_coordinator: "Установка на координатор", restarting: "координатор перезапускается…", done: "Готово", error: "Ошибка", cancelled: "Скачивание отменено"};
+        const stage = $("#update-stage");
+        if (stage) stage.textContent = job.detail === "координатор перезапускается…" ? job.detail : (stages[job.stage] || job.detail || "");
+        const bar = $("#update-bar");
+        if (bar) bar.style.width = Math.max(0, Math.min(100, job.percent || 0)) + "%";
+        const metrics = $("#update-metrics");
+        if (metrics) {
+          const done = job.done_bytes || 0;
+          const total = job.total_bytes || 0;
+          const speed = job.speed_bps ? (job.speed_bps / (1024 * 1024)).toFixed(2) + " МиБ/с" : "";
+          const eta = job.eta_sec != null && job.stage === "download" ? " · ещё " + Math.max(0, Math.round(job.eta_sec / 60)) + " мин" : "";
+          metrics.textContent = total ? ((job.percent || 0) + "% · " + (done / (1024 * 1024)).toFixed(1) + "/" + (total / (1024 * 1024)).toFixed(1) + " МиБ" + (speed ? " · " + speed : "") + eta) : "";
+        }
+        const cancel = $("#cancel-update");
+        if (cancel) cancel.hidden = !(job.status === "running" && job.stage === "download");
+        const result = $("#update-result");
+        if (result) result.textContent = job.status && job.status !== "running" ? (job.detail || "") : "";
+        window.__updateBusy = job.status === "running" || job.stage === "restarting";
       }
       const roll = $("#roll-updates");
       if (roll) roll.disabled = !info.can_update;
       const history = $("#update-history");
       if (history) {
         const items = info.history || [];
-        history.innerHTML = items.length ? items.map((item) => `<div>${esc(item.from || "")} → ${esc(item.to || "")}: ${(item.results || []).map((row) => esc(row.name) + " " + esc(row.result || "")).join(", ")}</div>`).join("") : "";
+        history.innerHTML = items.length ? items.map((item) => `<div>${esc(item.from || "")} → ${esc(item.to || "")}: ${esc(item.summary || "")} ${(item.results || []).map((row) => esc(row.name) + ": " + esc(row.detail || row.result || "")).join(", ")}</div>`).join("") : "";
       }
     }
 
@@ -799,7 +836,19 @@
     }
 
     async function refresh() {
-      const response = await fetch("/api/state");
+      let response;
+      try {
+        response = await fetch("/api/state");
+        if (!response.ok) throw new Error("state");
+      } catch (error) {
+        if (window.__updateBusy) {
+          const stage = $("#update-stage");
+          const box = $("#update-progress");
+          if (box) box.hidden = false;
+          if (stage) stage.textContent = "координатор перезапускается…";
+        }
+        return;
+      }
       state = await response.json();
       const ctx = Number($("#ctx").value) || 4096;
       const allow = $("#allow-cpu").checked;
@@ -947,6 +996,7 @@
         $("#node-msg").textContent = response.ok ? ("Сопряжение: " + (data.status || "отправлено")) : (data.detail || "Не отправлено");
       }
       if (remove) {
+        if (!confirm("Удалить этот узел из списка?")) return;
         await fetch("/api/nodes/" + encodeURIComponent(remove), {method: "DELETE"});
         refresh();
       }
@@ -1460,6 +1510,14 @@
       const response = await fetch("/api/updates/check", {method: "POST"});
       state.cluster_update = await response.json();
       renderClusterUpdate();
+    };
+    const cancelUpdate = $("#cancel-update");
+    if (cancelUpdate) cancelUpdate.onclick = async () => {
+      const response = await fetch("/api/updates/cancel", {method: "POST"});
+      const data = await response.json();
+      const result = $("#update-result");
+      if (result) result.textContent = data.detail || "";
+      refresh();
     };
     const rollUpdates = $("#roll-updates");
     if (rollUpdates) rollUpdates.onclick = async () => {

@@ -120,6 +120,18 @@ class HttpNodeClient:
 
         raise FastAggError(errors[-1] if errors else f"Нет связи с узлом {host}:{port}")
 
+    def program_progress(self, host: str, port: int) -> dict | None:
+        from fast_aggregation.errors import FastAggError
+
+        try:
+            data = self._request_path("GET", host, port, "/v1/program/progress", timeout=3)
+        except FastAggError as exc:
+            text = str(exc)
+            if "404" in text or "405" in text:
+                return None
+            return None
+        return data if isinstance(data, dict) else None
+
     def install_program(self, host: str, port: int, payload: dict) -> dict:
         return self._request_path("POST", host, port, "/v1/program/update", timeout=600, json=payload)
 

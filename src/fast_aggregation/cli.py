@@ -674,7 +674,7 @@ def _run_coordinator(
         node.announce() if node is not None else None,
         port=plan.discovery_port,
         bind_host=plan.rpc_host if plan.rpc_host not in {"0.0.0.0", ""} else "",
-        on_announce=lambda announce, _addr: registry.upsert_announce(announce),
+        on_announce=lambda announce, _addr: _remember_peer(registry, node, advertise, announce),
         token=token or None,
     )
     from fast_aggregation.models import Announce
@@ -1313,6 +1313,19 @@ def _ssl_kwargs(data, advertise: str) -> dict[str, str]:
         "ssl_certfile": str(data / "tls" / "cert.pem"),
         "ssl_keyfile": str(data / "tls" / "key.pem"),
     }
+
+
+def _remember_peer(registry, node, advertise: str, announce) -> None:
+    """Своё объявление и маяк координатора не становятся вторым узлом."""
+
+    if announce is None:
+        return
+    own_id = node.settings.node_id if node is not None else ""
+    if announce.node_id in {own_id, "coordinator"} or getattr(announce, "role", "") == "coordinator":
+        return
+    if advertise and announce.advertise_host == advertise:
+        return
+    registry.upsert_announce(announce)
 
 
 def _build_node(

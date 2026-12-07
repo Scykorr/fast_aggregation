@@ -6,7 +6,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from fast_aggregation.constants import PEER_TTL_SEC
+from fast_aggregation.constants import PEER_TTL_SEC, STALE_NODE_SEC
 from fast_aggregation.models import Announce, ClusterNode, MachineResources, NodeLimits, resources_from_dict
 
 
@@ -38,6 +38,7 @@ class TrackedNode:
     rpc_pid: int | None = None
     reach: dict | None = None
     mac: str = ""
+    fingerprint: str = ""
     rpc_cache: dict | None = None
 
     def online(self, now: float, ttl: float) -> bool:
@@ -144,9 +145,11 @@ class NodeRegistry:
                 current.rpc_error = announce.rpc_error or None
             if announce.rpc_pid:
                 current.rpc_pid = announce.rpc_pid
+            if announce.fingerprint:
+                current.fingerprint = announce.fingerprint
             current.last_seen = moment
             current.source = "manual" if current.manual else "discovery"
-            return current
+            return self._dedupe_locked(current)
 
     def upsert_details(
         self,
@@ -239,7 +242,7 @@ class NodeRegistry:
                 current.rpc_cache = dict(rpc_cache) if rpc_cache else None
             if seen:
                 current.last_seen = moment
-            return current
+            return self._dedupe_locked(current)
 
     def mark_error(self, node_id: str, message: str) -> None:
         with self._lock:
@@ -252,6 +255,40 @@ class NodeRegistry:
             current = self._nodes.get(node_id)
             if current is not None:
                 current.last_error = message if message.startswith("недоступен") else f"недоступен: {message}"
+
+    def expire(self, now: float | None = None, keep: set[str] | None = None) -> list[str]:
+        """Убирает записи, которые молчат дольше STALE_NODE_SEC. Свой узел не трогает."""
+
+        moment = time.time() if now is None else now
+        kept = keep or set()
+        with self._lock:
+            stale = [
+                node.node_id
+                for node in self._nodes.values()
+                if node.node_id not in kept and moment - node.last_seen > STALE_NODE_SEC
+            ]
+            for node_id in stale:
+                self._nodes.pop(node_id, None)
+            return stale
+
+    def _dedupe_locked(self, current: TrackedNode) -> TrackedNode:
+        """Один компьютер — одна запись. Остаётся более новая и более полная."""
+
+        drop: list[str] = []
+        for other in list(self._nodes.values()):
+            if other.node_id == current.node_id or not _same_machine(current, other):
+                continue
+            if _keep_score(current) >= _keep_score(other):
+                drop.append(other.node_id)
+            else:
+                drop.append(current.node_id)
+                break
+        for node_id in drop:
+            self._nodes.pop(node_id, None)
+        if current.node_id in self._nodes:
+            return current
+        survivors = [node for node in self._nodes.values() if _same_machine(current, node)]
+        return survivors[0] if survivors else current
 
     def remove(self, node_id: str) -> bool:
         with self._lock:
@@ -274,3 +311,21 @@ class NodeRegistry:
             rows = [node.to_public(moment, self.ttl) for node in self._nodes.values()]
         rows.sort(key=lambda item: (str(item["name"]).lower(), str(item["node_id"])))
         return rows
+
+
+def _same_machine(left: TrackedNode, right: TrackedNode) -> bool:
+    """Один адрес или один отпечаток — одна машина, даже если node_id разный."""
+
+    if left.host and right.host and left.host == right.host:
+        return True
+    if left.mac and right.mac and left.mac == right.mac:
+        return True
+    if left.fingerprint and right.fingerprint and left.fingerprint == right.fingerprint:
+        return True
+    return False
+
+
+def _keep_score(node: TrackedNode) -> tuple:
+    has_resources = 1 if node.resources is not None else 0
+    real_name = 0 if node.node_id == "coordinator" or node.name in {"coordinator", node.host} else 1
+    return (has_resources, real_name, node.last_seen)
