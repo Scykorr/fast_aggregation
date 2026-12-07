@@ -423,17 +423,21 @@ def install_tesseract(folder: Path, *, opener=None, runner=None) -> dict:
     setup = folder / "tesseract-setup.exe"
     download_resume(TESSERACT_SETUP_URL, setup, opener=opener)
     target = folder / "app"
-    target.mkdir(parents=True, exist_ok=True)
     command = [str(setup), "/S", f"/D={target}"]
+    code = 0
     if runner is not None:
         runner(command)
     elif __import__("os").name == "nt":
         import subprocess
 
-        subprocess.run(command, check=False, timeout=300)
-        if not any(target.rglob("tesseract.exe")):
-            subprocess.run([str(setup), "/S"], check=False, timeout=300)
+        # NSIS читает /D= из сырой командной строки и не понимает кавычки вокруг пути.
+        completed = subprocess.run(f'"{setup}" /S /D={target}', check=False, timeout=180, shell=True)
+        code = completed.returncode
     exe = _find_tesseract(folder, target)
+    if exe is None and __import__("os").name == "nt" and runner is None:
+        raise FastAggError(
+            f"Tesseract не распаковался (код {code}, файл {setup.stat().st_size} байт). Повторите скачивание."
+        )
     if exe is not None and target not in exe.parents and exe.parent != target:
         import shutil
 
