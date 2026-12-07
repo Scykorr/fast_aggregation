@@ -568,6 +568,14 @@ class NodeService:
             return {"stage": "idle", "done": 0, "total": 0, "percent": 0}
         return dict(current)
 
+    def set_power_limit(self, watts: int) -> dict:
+        from fast_aggregation.cluster.v11 import apply_power_limit
+
+        gpus = [gpu for gpu in (self.resources.gpus if self.resources is not None else []) if gpu.vram_total_mb or gpu.vram_free_mb]
+        if not gpus:
+            return {"ok": True, "detail": "На этом узле нет видеокарты, лимит не нужен."}
+        return {"ok": True, "detail": apply_power_limit(watts)}
+
     def program_smoke(self) -> dict:
         import socket
 

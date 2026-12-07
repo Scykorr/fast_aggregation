@@ -147,6 +147,9 @@ class HttpNodeClient:
     def rollback_program(self, host: str, port: int) -> dict:
         return self._request_path("POST", host, port, "/v1/program/rollback", timeout=600)
 
+    def set_power_limit(self, host: str, port: int, watts: int) -> dict:
+        return self._request_path("POST", host, port, "/v1/power", timeout=20, json={"watts": int(watts)})
+
     def program_smoke(self, host: str, port: int) -> dict:
         try:
             return self._request_path("POST", host, port, "/v1/program/smoke", timeout=30)

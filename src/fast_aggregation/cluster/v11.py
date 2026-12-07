@@ -399,10 +399,37 @@ def tick_idle(service, now: float | None = None) -> str:
             gpus = []
         if not gpus:
             return "Лимит питания пропущен: нет видеокарты, кластер работает дальше."
+        method = getattr(getattr(service, "client", None), "set_power_limit", None)
+        if method is not None:
+            for node in service.listed_nodes():
+                if not node.get("host"):
+                    continue
+                try:
+                    method(node["host"], int(node.get("http_port") or 0), settings["power_limit_w"])
+                except Exception:
+                    continue
         if hook is not None:
             hook(settings["power_limit_w"])
             return f"Лимит питания {settings['power_limit_w']} Вт."
+        return apply_power_limit(settings["power_limit_w"])
     return ""
+
+
+def apply_power_limit(watts: int) -> str:
+    import shutil
+    import subprocess
+
+    binary = shutil.which("nvidia-smi")
+    if not binary:
+        return f"Лимит {watts} Вт записан. На этой машине нет nvidia-smi, видеокарта не задета."
+    try:
+        completed = subprocess.run([binary, "-pl", str(int(watts))], capture_output=True, text=True, timeout=15)
+    except Exception as exc:
+        return f"Лимит питания не применился: {exc}"
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "nvidia-smi не принял лимит").strip()
+        return detail
+    return f"Лимит питания {watts} Вт."
 
 
 def collections_path(service) -> Path:
