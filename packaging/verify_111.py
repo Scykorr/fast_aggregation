@@ -183,7 +183,7 @@ def verify_llama(folder: Path) -> None:
             if generated.status_code >= 500:
                 raise SystemExit(generated.text[:300])
             filled = client.post("/v1/infill", json={"prefix": "Hello ", "suffix": " world"})
-            if filled.status_code >= 500:
+            if filled.status_code >= 400:
                 raise SystemExit(filled.text[:300])
         smoke = run_rollout(
             rows=[{"role": "node", "name": "cpu", "host": "127.0.0.1", "version": "1.1.0"}],

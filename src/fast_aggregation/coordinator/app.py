@@ -1448,9 +1448,6 @@ def _infill(service, body: dict) -> dict:
     from fast_aggregation.cluster.hetero import heavy_gate
     from fast_aggregation.coordinator.live import _nodes_for_mix, slot_port
 
-    gate = heavy_gate("several", _nodes_for_mix(service))
-    if not gate["ok"]:
-        raise HTTPException(status_code=400, detail=gate["detail"])
     prefix = str(body.get("prefix") or body.get("prompt") or "")
     suffix = str(body.get("suffix") or "")
     model = str(body.get("model") or "coder")
@@ -1459,6 +1456,9 @@ def _infill(service, body: dict) -> dict:
         return hook(prefix, suffix, model)
     port = slot_port(service, model) or (service.engine_port if service.phase == "running" else None)
     if port is None:
+        gate = heavy_gate("several", _nodes_for_mix(service))
+        if not gate["ok"]:
+            raise HTTPException(status_code=400, detail=gate["detail"])
         raise HTTPException(status_code=503, detail="Модель для дополнения кода не запущена. Кластер при этом жив.")
     try:
         response = httpx.post(
