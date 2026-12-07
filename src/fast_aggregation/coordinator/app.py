@@ -167,18 +167,25 @@ def create_coordinator_app(
         path = request.url.path
         host = request.client.host if request.client else ""
         ollama = path in {"/api/tags", "/api/generate", "/api/chat", "/api/show", "/api/embeddings", "/api/infill"}
-        if host == "testclient" or ollama or path.startswith("/v1/") or path.startswith("/updates/") or path in {"/health", "/hello", "/favicon.ico", "/", "/api/login", "/api/session"}:
-            return await call_next(request)
+        if host == "testclient" or ollama or path.startswith("/v1/") or path.startswith("/updates/") or path in {"/health", "/hello", "/favicon.ico", "/", "/api/login", "/api/session", "/api/i18n"}:
+            return _maybe_translate(request, await call_next(request))
         header = request.headers.get("authorization") or ""
         bearer = header.split(" ", 1)[1].strip() if header.lower().startswith("bearer ") else ""
         token = request.cookies.get("fastagg_session") or bearer
         actor = (getattr(service, "_sessions", {}) or {}).get(token)
         if actor is None and path.startswith("/api/"):
-            return JSONResponse({"detail": "Нужен вход"}, status_code=401)
+            return _maybe_translate(request, JSONResponse({"detail": "Нужен вход"}, status_code=401))
         if actor and actor.get("role") != "admin" and request.method != "GET" and path not in user_writes and not path.startswith("/api/keys/"):
-            return JSONResponse({"detail": "Недостаточно прав"}, status_code=403)
+            return _maybe_translate(request, JSONResponse({"detail": "Недостаточно прав"}, status_code=403))
         request.state.actor = actor
-        return await call_next(request)
+        response = await call_next(request)
+        return _maybe_translate(request, response)
+
+    @app.get("/api/i18n")
+    def i18n_catalog() -> dict:
+        from fast_aggregation.i18n import pairs as i18n_pairs
+
+        return {"map": i18n_pairs()}
 
     @app.post("/api/login")
     def login(body: dict) -> JSONResponse:
@@ -1365,18 +1372,52 @@ def _remember_node_cert(service: CoordinatorService, node_id: str, pem: str) -> 
             handle.write("\n" + pem.strip() + "\n")
 
 
+def _maybe_translate(request: Request, response):
+    import json
+
+    lang = (request.headers.get("x-fastagg-lang") or "ru").split(",")[0].strip().lower()
+    if not lang.startswith("en"):
+        return response
+    media = (response.headers.get("content-type") or "").lower()
+    if "application/json" not in media or "text/event-stream" in media:
+        return response
+    body = getattr(response, "body", None)
+    if body is None:
+        return response
+    try:
+        data = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return response
+    from fast_aggregation.i18n import localize
+
+    translated = localize(data, "en")
+    headers = {}
+    cookies = []
+    for key, value in response.raw_headers:
+        if key.lower() == b"set-cookie":
+            cookies.append(value)
+        elif key.lower() not in {b"content-length", b"content-type"}:
+            headers[key.decode("latin-1")] = value.decode("latin-1")
+    fresh = JSONResponse(translated, status_code=response.status_code, headers=headers)
+    for cookie in cookies:
+        fresh.raw_headers.append((b"set-cookie", cookie))
+    return fresh
+
+
 def _ollama_auth(service, request: Request) -> None:
     if not service.authorize_api(request.headers.get("authorization")):
         raise HTTPException(status_code=401, detail="Нужен ключ API")
 
 
 def _ocr_binary_app(service):
-    binary = service.data_dir / "tesseract" / ("tesseract.exe" if __import__("os").name == "nt" else "tesseract")
-    return binary if binary.is_file() else None
+    from fast_aggregation.coordinator.service import _ocr_binary
+
+    return _ocr_binary(service)
 
 
 def _download_tesseract(service) -> dict:
     from fast_aggregation.cluster.hetero import heavy_gate
+    from fast_aggregation.cluster.v11 import install_tesseract
     from fast_aggregation.coordinator.live import _nodes_for_mix
 
     gate = heavy_gate("whisper", _nodes_for_mix(service))
@@ -1388,19 +1429,12 @@ def _download_tesseract(service) -> dict:
     service._ocr_job = job
 
     def work() -> None:
-        from fast_aggregation.cluster.fetchfile import download_resume
-
-        name = "tesseract.exe" if __import__("os").name == "nt" else "tesseract"
-        dest = folder / name
-        url = "https://github.com/tesseract-ocr/tesseract/releases/download/5.5.0/tesseract-ocr-w64-setup-5.5.0.20241111.exe"
         try:
             opener = getattr(service, "_ocr_opener", None)
-            if opener is not None:
-                download_resume(url, dest, opener=opener)
-            else:
-                download_resume(url, dest)
+            installed = install_tesseract(folder, opener=opener, runner=getattr(service, "_tesseract_runner", None))
             job["status"] = "done"
-            job["detail"] = "Tesseract скачан. Картинки и сканы можно класть в коллекцию."
+            job["exe"] = installed["exe"]
+            job["detail"] = installed["detail"]
         except Exception as exc:
             job["status"] = "error"
             job["detail"] = f"Tesseract не скачался: {exc}"
@@ -1514,6 +1548,13 @@ def _with_prompt_cache(body: bytes, service=None) -> bytes:
     if not isinstance(payload, dict):
         return body
     payload.setdefault("cache_prompt", True)
+    fmt = payload.get("response_format") if isinstance(payload.get("response_format"), dict) else {}
+    schema = fmt.get("json_schema") if isinstance(fmt.get("json_schema"), dict) else {}
+    body_schema = schema.get("schema") if isinstance(schema.get("schema"), dict) else None
+    if body_schema and not payload.get("grammar"):
+        from fast_aggregation.cluster.v11 import schema_to_gbnf
+
+        payload["grammar"] = schema_to_gbnf(body_schema)
     if service is not None:
         key = prefix_key(payload.get("messages") or [])
         if key and key == getattr(service, "_prefix", ""):

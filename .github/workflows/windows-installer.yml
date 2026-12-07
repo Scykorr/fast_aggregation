@@ -52,6 +52,11 @@ jobs:
             if ($_.Length -lt 5MB) { throw "archive too small: $($_.Name)" }
           }
 
+      - name: OCR and live CPU llama-server
+        env:
+          PYTHONUTF8: "1"
+        run: python packaging/verify_111.py
+
       - name: Install Inno Setup
         run: choco install innosetup -y
 

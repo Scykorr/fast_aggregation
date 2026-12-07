@@ -452,6 +452,14 @@
   </main>
   <script>
     const $ = (id) => document.querySelector(id);
+    const origFetch = window.fetch.bind(window);
+    window.fetch = (url, opts) => {
+      const next = opts ? Object.assign({}, opts) : {};
+      const headers = Object.assign({}, next.headers || {});
+      headers["X-Fastagg-Lang"] = localStorage.getItem("fastagg-lang") || "ru";
+      next.headers = headers;
+      return origFetch(url, next);
+    };
     let state = {nodes: [], phase: "idle", plan: null, engine: null};
     let capacity = null;
     let engine = {layers: [], slots: []};
@@ -1935,22 +1943,29 @@
       if (!pick) return;
       pick.innerHTML = "<option value=''>без коллекции</option>" + (data.collections || []).map((item) => `<option value="${esc(item.name)}">${esc(item.name)}</option>`).join("");
     }).catch(() => {});
-    const EN = {"Обзор":"Overview","Узлы":"Nodes","Модели":"Models","Чат":"Chat","Интеграции":"Integrations","Администрирование":"Admin","English":"Русский","Русский":"English","Диагностика узла":"Check node","Каталог моделей":"Model catalog","Запустить ещё одну":"Start another","Остановить её":"Stop it","Показать разрез":"Show split","Сохранить KV":"Save KV","Скачать распознавание":"Download speech","Скачать распознавание текста":"Download OCR","Проверить сеть":"Test network","Показать журнал":"Show audit","Сохранить режим":"Save schedule","Сравнить две модели":"Compare two models","Микрофон":"Microphone","Новый диалог":"New chat"};
-    const RU = {};
-    Object.keys(EN).forEach((key) => { RU[EN[key]] = key; });
+    let i18nMap = null;
     function applyLocale() {
       const lang = localStorage.getItem("fastagg-lang") || "ru";
-      const map = lang === "en" ? EN : RU;
-      const walk = (node) => {
-        if (node.nodeType === 3) {
-          const raw = node.nodeValue || "";
-          const trimmed = raw.trim();
-          if (map[trimmed]) node.nodeValue = raw.replace(trimmed, map[trimmed]);
-        } else if (node.childNodes) node.childNodes.forEach(walk);
-      };
-      walk(document.body);
       const toggle = $("#lang-toggle");
       if (toggle) toggle.textContent = lang === "en" ? "Русский" : "English";
+      if (lang !== "en") return;
+      const paint = () => {
+        const walk = (node) => {
+          if (node.nodeType === 3) {
+            const raw = node.nodeValue || "";
+            const trimmed = raw.trim();
+            if (i18nMap[trimmed]) node.nodeValue = raw.replace(trimmed, i18nMap[trimmed]);
+          } else if (node.childNodes) node.childNodes.forEach(walk);
+        };
+        walk(document.body);
+        document.querySelectorAll("[placeholder]").forEach((el) => {
+          const value = el.getAttribute("placeholder") || "";
+          if (i18nMap[value]) el.setAttribute("placeholder", i18nMap[value]);
+        });
+        if (toggle) toggle.textContent = "Русский";
+      };
+      if (i18nMap) paint();
+      else origFetch("/api/i18n").then((response) => response.json()).then((data) => { i18nMap = data.map || {}; paint(); }).catch(() => {});
     }
     const langToggle = $("#lang-toggle");
     if (langToggle) langToggle.onclick = async () => {

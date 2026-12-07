@@ -167,23 +167,126 @@ def can_overlap(devices: list, need_mb: float | None) -> bool:
 
 
 def schema_to_gbnf(schema: dict) -> str:
-    properties = schema.get("properties") if isinstance(schema, dict) else None
-    if not isinstance(properties, dict) or not properties:
-        return 'root ::= "{" ws "}"'
-    pairs = []
-    for index, (name, spec) in enumerate(properties.items()):
-        kind = str((spec or {}).get("type") or "string")
-        if kind in {"number", "integer"}:
-            value = "[0-9]+"
-        elif kind == "boolean":
-            value = '"true" | "false"'
+    """Полная JSON Schema в GBNF: вложенность, массивы, enum, anyOf/oneOf, null."""
+
+    rules: list[str] = ['ws ::= [ \\t\\n]*']
+    counter = {"n": 0}
+    root = schema if isinstance(schema, dict) else {}
+
+    def fresh(prefix: str) -> str:
+        counter["n"] += 1
+        return f"{prefix}{counter['n']}"
+
+    def resolve(node: dict) -> dict:
+        if not isinstance(node, dict):
+            return {"type": "string"}
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/"):
+            current: object = root
+            for part in ref[2:].split("/"):
+                if not isinstance(current, dict):
+                    return {"type": "string"}
+                current = current.get(part, {})
+            return resolve(current if isinstance(current, dict) else {})
+        return node
+
+    def add(body: str) -> str:
+        name = fresh("r")
+        rules.append(f"{name} ::= {body}")
+        return name
+
+    def json_string(value: str) -> str:
+        return json.dumps(value, ensure_ascii=False)
+
+    def value_rule(node: dict) -> str:
+        node = resolve(node)
+        if "anyOf" in node or "oneOf" in node:
+            options = node.get("anyOf") or node.get("oneOf") or []
+            alts = [value_rule(item if isinstance(item, dict) else {"type": "string"}) for item in options]
+            return add(" | ".join(alts) or "null")
+        if "enum" in node:
+            parts = []
+            for item in node.get("enum") or []:
+                if isinstance(item, bool):
+                    parts.append("true" if item else "false")
+                elif item is None:
+                    parts.append("null")
+                elif isinstance(item, (int, float)):
+                    parts.append(str(item))
+                else:
+                    parts.append(json_string(str(item)))
+            return add(" | ".join(parts) or '""')
+        types = node.get("type") or "string"
+        if isinstance(types, list):
+            alts = []
+            for kind in types:
+                if kind == "null":
+                    alts.append(add("null"))
+                else:
+                    alts.append(value_rule({**{k: v for k, v in node.items() if k != "type"}, "type": kind}))
+            return add(" | ".join(alts) or "null")
+        if types == "object" or "properties" in node:
+            return object_rule(node)
+        if types == "array":
+            item = value_rule(node.get("items") if isinstance(node.get("items"), dict) else {"type": "string"})
+            return add(f'"[" ws "]" | "[" ws {item} (ws "," ws {item})* ws "]"')
+        if types == "boolean":
+            return add("true | false")
+        if types == "integer":
+            return add('"-"? [0-9]+')
+        if types == "number":
+            return add('"-"? [0-9]+ ("." [0-9]+)?')
+        if types == "null":
+            return add("null")
+        return add('"\\"" [^"\\\\]* "\\""')
+
+    def object_rule(node: dict) -> str:
+        props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+        required = {str(item) for item in (node.get("required") or [])}
+        required_rules = []
+        optional_rules = []
+        for key, spec in props.items():
+            value = value_rule(spec if isinstance(spec, dict) else {"type": "string"})
+            pair = add(f'{json_string(str(key))} ws ":" ws {value}')
+            if key in required or not required and not node.get("required"):
+                # Пустой required значит поля необязательны, если ключ required задан и пуст.
+                if node.get("required") is not None and key not in required:
+                    optional_rules.append(pair)
+                else:
+                    required_rules.append(pair)
+            else:
+                optional_rules.append(pair)
+        if not required_rules and not optional_rules:
+            return add('"{" ws "}"')
+        chunks = []
+        if required_rules:
+            chunks.append(" ws " + " (ws \",\" ws ".join(required_rules) + ") ")
+            # fix join: first required then commas
+            body = required_rules[0]
+            for extra in required_rules[1:]:
+                body += f' ws "," ws {extra}'
+            chunks = [body]
         else:
-            value = '"\\"" [^"]* "\\""'
-        safe = re.sub(r"[^a-zA-Z0-9_]", "", str(name)) or f"field{index}"
-        pairs.append(f'{safe} ::= "\\"{name}\\"" ws ":" ws {value}')
-    names = [re.sub(r"[^a-zA-Z0-9_]", "", str(name)) or f"field{index}" for index, name in enumerate(properties)]
-    joined = ' ws "," ws '.join(names)
-    return "\n".join([f'root ::= "{{" ws {joined} ws "}}"', *pairs, 'ws ::= [ \\t\\n]*'])
+            chunks = []
+        name = fresh("obj")
+        if chunks:
+            sequence = chunks[0]
+            for extra in optional_rules:
+                sequence += f' (ws "," ws {extra})?'
+            rules.append(f'{name} ::= "{{" ws {sequence} ws "}}"')
+        else:
+            sequence = optional_rules[0]
+            for extra in optional_rules[1:]:
+                sequence = f'{sequence} (ws "," ws {extra})?'
+            rules.append(f'{name} ::= "{{" ws "}}" | "{{" ws {sequence} ws "}}"')
+        return name
+
+    if not root:
+        rules.append('root ::= "{" ws "}"')
+    else:
+        top = value_rule(root)
+        rules.append(f"root ::= {top}")
+    return "\n".join(rules)
 
 
 def prefix_key(messages: list) -> str:
@@ -290,6 +393,45 @@ def install_linux_bundle(archive: Path, prefix: Path, data_dir: Path, runner=Non
     return {"prefix": str(prefix), "unit": str(unit_path), "detail": "Узел Linux записан. Служба systemd подхватывает его в тот же кластер."}
 
 
+TESSERACT_SETUP_URL = (
+    "https://github.com/UB-Mannheim/tesseract/releases/download/v5.4.0.20240606/"
+    "tesseract-ocr-w64-setup-5.4.0.20240606.exe"
+)
+TESSDATA_URLS = {
+    "eng": "https://github.com/tesseract-ocr/tessdata_fast/raw/main/eng.traineddata",
+    "rus": "https://github.com/tesseract-ocr/tessdata_fast/raw/main/rus.traineddata",
+}
+
+
+def install_tesseract(folder: Path, *, opener=None, runner=None) -> dict:
+    """Тихая распаковка Tesseract в папку данных и языки rus+eng. Установщик пользователю не показывается."""
+
+    from fast_aggregation.cluster.fetchfile import download_resume
+
+    folder.mkdir(parents=True, exist_ok=True)
+    setup = folder / "tesseract-setup.exe"
+    download_resume(TESSERACT_SETUP_URL, setup, opener=opener)
+    target = folder / "app"
+    target.mkdir(parents=True, exist_ok=True)
+    command = [str(setup), "/S", f"/D={target}"]
+    if runner is not None:
+        runner(command)
+    elif __import__("os").name == "nt":
+        import subprocess
+
+        subprocess.run(command, check=False, timeout=300)
+    exe = next(target.rglob("tesseract.exe"), None)
+    if exe is None and (folder / "tesseract.exe").is_file():
+        exe = folder / "tesseract.exe"
+    tess = (exe.parent / "tessdata") if exe is not None else (target / "tessdata")
+    tess.mkdir(parents=True, exist_ok=True)
+    for name, url in TESSDATA_URLS.items():
+        download_resume(url, tess / f"{name}.traineddata", opener=opener)
+    if exe is None:
+        raise FastAggError("Tesseract распаковался без tesseract.exe. Повторите скачивание.")
+    return {"exe": str(exe), "tessdata": str(tess), "detail": "Tesseract и языки rus+eng лежат в папке данных."}
+
+
 def ocr_text(image: bytes, *, lang: str = "rus+eng", runner=None, binary: Path | None = None) -> str:
     if runner is not None:
         return str(runner(image, lang))
@@ -302,11 +444,19 @@ def ocr_text(image: bytes, *, lang: str = "rus+eng", runner=None, binary: Path |
     src = folder / "page.png"
     src.write_bytes(image)
     try:
+        tess = binary.parent / "tessdata"
+        if not tess.is_dir():
+            found = list(binary.parent.rglob("tessdata"))
+            tess = found[0] if found else binary.parent / "tessdata"
+        env = dict(__import__("os").environ)
+        if tess.is_dir():
+            env["TESSDATA_PREFIX"] = str(tess)
         completed = subprocess.run(
             [str(binary), str(src), "stdout", "-l", lang if lang in {"rus+eng", "rus", "eng"} else "rus+eng"],
             check=False,
             capture_output=True,
             timeout=120,
+            env=env,
         )
     except Exception as exc:
         raise FastAggError(f"Распознавание текста не запустилось: {exc}") from exc
@@ -421,15 +571,18 @@ def apply_power_limit(watts: int) -> str:
 
     binary = shutil.which("nvidia-smi")
     if not binary:
-        return f"Лимит {watts} Вт записан. На этой машине нет nvidia-smi, видеокарта не задета."
+        return "Лимит питания записан. На этой машине нет nvidia-smi, видеокарта не задета."
     try:
         completed = subprocess.run([binary, "-pl", str(int(watts))], capture_output=True, text=True, timeout=15)
     except Exception as exc:
-        return f"Лимит питания не применился: {exc}"
+        return f"Лимит питания не применён: {exc}"
     if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "nvidia-smi не принял лимит").strip()
-        return detail
-    return f"Лимит питания {watts} Вт."
+        detail = (completed.stderr or completed.stdout or "").lower()
+        if any(word in detail for word in ("denied", "access", "privilege", "administrator", "permission", "недостаточно", "отказано")):
+            return "Лимит питания не применён: нет прав администратора. Кластер работает дальше."
+        text = (completed.stderr or completed.stdout or "nvidia-smi не принял лимит").strip()
+        return f"Лимит питания не применён: {text}"
+    return f"Лимит питания {int(watts)} Вт."
 
 
 def collections_path(service) -> Path:

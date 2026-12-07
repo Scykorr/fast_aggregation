@@ -4326,5 +4326,16 @@ def _default_process(argv: list[str], cwd: Path | None, log_path: Path) -> Manag
 
 
 def _ocr_binary(service) -> Path | None:
-    binary = service.data_dir / "tesseract" / ("tesseract.exe" if __import__("os").name == "nt" else "tesseract")
-    return binary if binary.is_file() else None
+    root = service.data_dir / "tesseract"
+    names = ("tesseract.exe", "tesseract")
+    if not root.is_dir():
+        return None
+    for name in names:
+        direct = root / name
+        if direct.is_file():
+            return direct
+    for name in names:
+        found = next(root.rglob(name), None)
+        if found is not None and found.is_file():
+            return found
+    return None
