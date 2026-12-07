@@ -1,0 +1,12 @@
+[Unit]
+Description=fastagg node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/fastagg/fastagg node --data-dir /var/lib/fastagg
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

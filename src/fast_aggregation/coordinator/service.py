@@ -685,6 +685,16 @@ class CoordinatorService:
         if suffix not in {"pdf", "txt", "md", "docx"}:
             raise FastAggError("Нужен файл PDF, TXT, MD или DOCX")
         pages = extract_text(safe, data)
+        if not any(str(page.get("text") or "").strip() for page in pages):
+            from fast_aggregation.cluster.v11 import ocr_text
+
+            hook = getattr(self, "_ocr", None)
+            binary = self.data_dir / "tesseract" / ("tesseract.exe" if __import__("os").name == "nt" else "tesseract")
+            try:
+                text = ocr_text(data, runner=hook, binary=_ocr_binary(self))
+            except FastAggError as exc:
+                raise FastAggError(str(exc)) from exc
+            pages = [{"page": 1, "text": text}]
         chunks = chunk_document(safe, pages)
         if not chunks:
             raise FastAggError("В файле нет текста")
@@ -696,12 +706,44 @@ class CoordinatorService:
         self._write_docs(store)
         return {"file": safe, "pages": len(pages), "chunks": len(chunks)}
 
-    def document_context(self, query: str, k: int = 4) -> dict:
+    def add_collection_file(self, name: str, filename: str, data: bytes) -> dict:
+        from fast_aggregation.cluster.documents import chunk_document, extract_text
+        from fast_aggregation.cluster.v11 import collection_docs, ocr_text, save_collection_docs
+
+        safe = Path(filename).name
+        suffix = safe.lower().rsplit(".", 1)[-1]
+        if suffix in {"png", "jpg", "jpeg", "tif", "tiff", "bmp", "webp"}:
+            text = ocr_text(data, runner=getattr(self, "_ocr", None), binary=_ocr_binary(self))
+            pages = [{"page": 1, "text": text}]
+        elif suffix in {"pdf", "txt", "md", "docx"}:
+            pages = extract_text(safe, data)
+            if not any(str(page.get("text") or "").strip() for page in pages):
+                text = ocr_text(data, runner=getattr(self, "_ocr", None), binary=_ocr_binary(self))
+                pages = [{"page": 1, "text": text}]
+        else:
+            raise FastAggError("В коллекцию можно положить PDF, TXT, MD, DOCX или картинку")
+        chunks = chunk_document(safe, pages)
+        if not chunks:
+            raise FastAggError("В файле нет текста")
+        vectors = self._embed_texts([chunk["text"] for chunk in chunks])
+        docs = [item for item in collection_docs(self, name) if item.get("file") != safe]
+        docs.append({"file": safe, "chunks": chunks, "vectors": vectors})
+        saved = save_collection_docs(self, name, docs)
+        saved["chunks"] = len(chunks)
+        return saved
+
+    def document_context(self, query: str, k: int = 4, collection: str = "") -> dict:
         from fast_aggregation.cluster.documents import apply_rerank, citation_block, top_chunks
 
         chunks: list[dict] = []
         vectors: list[list[float]] = []
-        for item in self._doc_store():
+        if collection:
+            from fast_aggregation.cluster.v11 import collection_docs
+
+            source = collection_docs(self, collection)
+        else:
+            source = self._doc_store()
+        for item in source:
             chunks.extend(item.get("chunks") or [])
             vectors.extend(item.get("vectors") or [])
         if not chunks:
@@ -1505,6 +1547,20 @@ class CoordinatorService:
                     subprocess.Popen(silent_install_argv(installer))
                     self._set_rollout(stage="restarting", detail="координатор перезапускается…")
 
+                def smoke_remote(row: dict) -> bool:
+                    hook = getattr(self, "_smoke_probe", None)
+                    if hook is not None:
+                        return bool(hook(row))
+                    method = getattr(self.client, "program_smoke", None)
+                    tracked = self.registry.get(str(row.get("node_id") or ""))
+                    if method is None or tracked is None:
+                        return True
+                    try:
+                        report = method(tracked.host, tracked.http_port)
+                    except Exception:
+                        return False
+                    return bool(report.get("ok"))
+
                 results = run_rollout(
                     rows=view["rows"],
                     target=target,
@@ -1513,6 +1569,7 @@ class CoordinatorService:
                     wait_remote=wait_remote,
                     rollback_remote=rollback_remote,
                     install_local=install_local,
+                    smoke=smoke_remote,
                 )
                 import time as time_mod
 
@@ -1969,6 +2026,8 @@ class CoordinatorService:
         lora_scale: float | None = None,
         mmproj_path: str | None = None,
         jinja: bool = False,
+        moe: bool | None = None,
+        tune: bool = False,
     ) -> dict:
         with self._lock:
             if self.phase in {"starting", "stopping"}:
@@ -2063,6 +2122,44 @@ class CoordinatorService:
                     found_mmproj = find_mmproj(model_path, [str(folder) for folder in self.model_folders()])
                     if found_mmproj:
                         self._launch["mmproj_path"] = found_mmproj
+                from fast_aggregation.cluster.fit import read_gguf_metadata
+                from fast_aggregation.cluster.v11 import (
+                    apply_tuned_weights,
+                    choose_cache_reuse,
+                    choose_parallel,
+                    detect_moe,
+                    moe_note,
+                    moe_override,
+                )
+
+                meta = {}
+                if model_path:
+                    try:
+                        meta = read_gguf_metadata(Path(model_path))
+                    except (OSError, ValueError):
+                        meta = {}
+                detected = detect_moe(Path(model_path).name if model_path else str(hf_repo or ""), meta)
+                use_moe = detected if moe is None else bool(moe)
+                rules = moe_override(plan, use_moe, detected or use_moe)
+                note = moe_note(rules, detected)
+                if note:
+                    plan.warnings.append(note)
+                if tune:
+                    plan.warnings.extend(apply_tuned_weights(plan))
+                    free = min((device.memory_mb for device in plan.devices), default=0)
+                    picked = choose_parallel(free, int(ctx_size or 4096), self.generation_queue().snapshot().get("waiting", 0))
+                    self._launch["parallel"] = picked["parallel"]
+                    self._launch["ctx_size"] = picked["ctx"]
+                    self._launch["cache_reuse"] = choose_cache_reuse(free)
+                    plan.warnings.append(picked["detail"])
+                if not self._launch.get("slot_save_path") and model_path:
+                    slot_dir = self.data_dir / "kv" / Path(model_path).stem
+                    slot_dir.mkdir(parents=True, exist_ok=True)
+                    self._launch["slot_save_path"] = str(slot_dir)
+                self._launch["moe"] = use_moe
+                self._launch["tune"] = bool(tune)
+                self._launch["override_tensors"] = rules
+                self.plan = plan
                 self._persisted_llm = dict(self._launch)
                 self._save_persisted()
                 if mode == "replica":
@@ -2081,8 +2178,8 @@ class CoordinatorService:
                     model_path=model_path,
                     hf_repo=hf_repo,
                     port=self.engine_port,
-                    ctx_size=ctx_size,
-                    parallel=parallel,
+                    ctx_size=int(self._launch.get("ctx_size") or 0) or None,
+                    parallel=int(self._launch.get("parallel") or 1),
                     local_node_id=self.node.settings.node_id if self.node else None,
                     local_rpc_host=self._local_rpc_host(),
                     cache_type=str(self._launch.get("cache_type") or "f16"),
@@ -2093,6 +2190,7 @@ class CoordinatorService:
                     lora_scale=self._launch.get("lora_scale"),
                     mmproj_path=self._launch.get("mmproj_path") or None,
                     enable_jinja=bool(self._launch.get("jinja")),
+                    override_tensors=list(self._launch.get("override_tensors") or []),
                 )
                 log_path = self.data_dir / "logs" / "llama-server.log"
                 process = self._process_factory(argv, binary.parent, log_path)
@@ -2152,9 +2250,25 @@ class CoordinatorService:
         return {"name": Path(path).name if path else repo, "path": path}
 
     def switch_model(self, model_path: str) -> dict:
+        from fast_aggregation.cluster.fit import estimate_need
+        from fast_aggregation.cluster.v11 import append_audit, can_overlap
+
         previous = (self.active_model() or {}).get("name") or "текущей"
         launch = dict(self._launch or {})
+        try:
+            need = estimate_need(model_path, ctx_size=launch.get("ctx_size"), parallel=1)
+        except OSError:
+            need = None
+        if self.phase == "running" and self.plan is not None and can_overlap(self.plan.devices, need.total_mb if need else None):
+            try:
+                return self._swap_live(model_path, launch)
+            except FastAggError:
+                raise
+            except Exception as exc:
+                append_audit(self.data_dir, "model", f"Бесшовное переключение не удалось: {exc}")
+                raise FastAggError(f"Новая модель не поднялась, старая остаётся: {exc}") from exc
         if self.phase == "running":
+            self._swap_note = "Две копии не помещаются. Переключение с короткой паузой, слабые узлы в этом не участвуют."
             self.stop_cluster(keep_launch=True)
         target = Path(model_path).name
         self._set_deploy("switch", f"Переключение с {previous} на {target}", 0)
@@ -2170,6 +2284,70 @@ class CoordinatorService:
             slot_save_path=launch.get("slot_save_path") or None,
             placement=str(launch.get("placement") or "auto"),
         )
+
+    def _swap_live(self, model_path: str, launch: dict) -> dict:
+        from fast_aggregation.cluster.v11 import append_audit
+
+        new_port = int(self.engine_port) + 100
+        binary = self._ensure_engine_binary()
+        plan = self.plan
+        argv = llama_server_argv(
+            binary,
+            plan,
+            model_path=model_path,
+            hf_repo=None,
+            port=new_port,
+            ctx_size=launch.get("ctx_size"),
+            parallel=int(launch.get("parallel") or 1),
+            local_node_id=self.node.settings.node_id if self.node else None,
+            local_rpc_host=self._local_rpc_host(),
+            cache_type=str(launch.get("cache_type") or "f16"),
+            cache_reuse=int(launch.get("cache_reuse") or 256),
+            slot_save_path=str(self.data_dir / "kv" / Path(model_path).stem),
+            draft_path=launch.get("draft_path") or None,
+            lora_path=launch.get("lora_path") or None,
+            lora_scale=launch.get("lora_scale"),
+            mmproj_path=launch.get("mmproj_path") or None,
+            enable_jinja=bool(launch.get("jinja")),
+            override_tensors=list(launch.get("override_tensors") or []),
+        )
+        (self.data_dir / "kv" / Path(model_path).stem).mkdir(parents=True, exist_ok=True)
+        process = self._process_factory(argv, binary.parent, self.data_dir / "logs" / "llama-server-next.log")
+        process.start()
+        if self._health_check is not None:
+            ok = bool(self._health_check())
+        else:
+            ok = False
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                try:
+                    response = httpx.get(f"http://127.0.0.1:{new_port}/health", timeout=1, trust_env=False)
+                    if response.status_code == 200:
+                        ok = True
+                        break
+                except httpx.HTTPError:
+                    time.sleep(0.3)
+        if ok is False:
+            try:
+                process.stop()
+            except Exception:
+                pass
+            raise FastAggError("Новая модель не ответила. Старая продолжает работать.")
+        old = self.engine
+        self.engine = process
+        self.engine_port = new_port
+        self._traffic_port = new_port
+        launch = dict(launch)
+        launch["model_path"] = model_path
+        self._launch = launch
+        self.phase = "running"
+        if old is not None:
+            try:
+                old.stop()
+            except Exception:
+                pass
+        append_audit(self.data_dir, "model", f"Трафик переключён на {Path(model_path).name}, прежний процесс остановлен")
+        return self.state()
 
     def stop_cluster(self, *, keep_launch: bool = False) -> dict:
         with self._lock:
@@ -3853,6 +4031,12 @@ class CoordinatorService:
             record_metrics(self)
         except Exception:
             log.exception("Не удалось записать график")
+        try:
+            from fast_aggregation.cluster.v11 import tick_idle
+
+            tick_idle(self)
+        except Exception:
+            log.exception("Не удалось проверить простой")
         solo = solo_mode(self.link_mode())
         for node in self.registry.cluster_nodes():
             if self.node is not None and node.node_id == self.node.settings.node_id:
@@ -4139,3 +4323,8 @@ def _read_log_tail(path: Path, limit: int = 200) -> list[str]:
 
 def _default_process(argv: list[str], cwd: Path | None, log_path: Path) -> ManagedProcess:
     return ManagedProcess(argv, cwd=cwd, log_path=log_path)
+
+
+def _ocr_binary(service) -> Path | None:
+    binary = service.data_dir / "tesseract" / ("tesseract.exe" if __import__("os").name == "nt" else "tesseract")
+    return binary if binary.is_file() else None

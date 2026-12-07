@@ -104,7 +104,7 @@
       <div id="active-model" class="muted"></div>
       <div class="muted">Локальный кластер. Интерфейс не ходит в интернет.</div>
     </div>
-      <div>Состояние: <span id="phase" class="phase">…</span><div id="pair" class="muted"></div><div id="watch-banner" class="warn" hidden></div><div id="deploy-box" hidden></div></div>
+      <div>Состояние: <span id="phase" class="phase">…</span><div id="pair" class="muted"></div><button type="button" id="lang-toggle" class="ghost">English</button><div id="watch-banner" class="warn" hidden></div><div id="deploy-box" hidden></div></div>
   </header>
   <nav>
     <button type="button" data-tab="overview" class="active">Обзор</button>
@@ -245,6 +245,11 @@
           <label>LoRA<select id="lora-pick"></select></label>
           <label>Масштаб LoRA<input id="lora-scale" type="number" step="0.1" value="1" /></label>
           <label>Шаблоны jinja<input id="use-jinja" type="checkbox" /></label>
+          <label>Подогнать разрез<input id="tune-split" type="checkbox" checked /></label>
+          <label>Эксперты MoE на CPU<input id="moe-offload" type="checkbox" /></label>
+          <button type="button" id="show-split" class="ghost">Показать разрез</button>
+          <button type="button" id="kv-save" class="ghost">Сохранить KV</button>
+          <div id="split-box" class="muted"></div>
           <p id="draft-warn" class="warn"></p>
           <button type="button" id="prepare-nodes" class="ghost">Подготовить узлы</button>
           <button type="button" id="catalog-btn" class="ghost">Каталог моделей</button>
@@ -387,6 +392,19 @@
         <div id="tg-box" class="muted"></div>
         <p class="muted">График за сутки пишется локально и переживает перезапуск. RAG только читается. Распознавание речи качается кнопкой и работает без сети после этого. Бот выключен, пока нет токена, и молчит без интернета.</p>
         <button type="button" id="whisper-get" class="ghost">Скачать распознавание</button>
+        <button type="button" id="ocr-get" class="ghost">Скачать распознавание текста</button>
+        <button type="button" id="net-test" class="ghost">Проверить сеть</button>
+        <div id="net-box" class="muted"></div>
+        <form id="power-form">
+          <label>Простой, минут<input id="idle-min" type="number" value="0" /></label>
+          <label>Лимит питания, Вт<input id="power-w" type="number" value="0" /></label>
+          <label>Ночь с<input id="night-from" placeholder="23:00" /></label>
+          <label>Ночь до<input id="night-to" placeholder="07:00" /></label>
+          <button type="submit" class="ghost">Сохранить режим</button>
+        </form>
+        <label>Журнал<input id="audit-filter" placeholder="фильтр" /></label>
+        <button type="button" id="audit-load" class="ghost">Показать журнал</button>
+        <div id="audit-box" class="muted"></div>
       </section>
     </div>
     <div id="chat" class="panel">
@@ -423,6 +441,8 @@
               <label>Общий диалог<input id="chat-shared" type="checkbox" /></label>
               <label>Картинка<input id="chat-image" type="file" accept="image/*" /></label>
               <label>Инструменты<input id="use-tools" type="checkbox" /></label>
+              <label>Коллекция<select id="collection-pick"></select></label>
+              <label>JSON-схема<textarea id="json-schema" placeholder='{"type":"object","properties":{"answer":{"type":"string"}}}'></textarea></label>
             </form>
             <div id="chat-msg" class="muted"></div>
           </div>
@@ -604,6 +624,7 @@
       renderRecovery();
       renderReplicas();
       renderChats();
+      applyLocale();
     }
 
     function cacheForm(node) {
@@ -1224,7 +1245,7 @@
       const response = await fetch(switching ? "/api/cluster/switch" : "/api/cluster/start", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({model_path: path, ctx_size: Number($("#ctx").value) || 4096, allow_cpu: $("#allow-cpu").checked, parallel: 1, reserve_mb: 512, cache_type: ($("#kv-cache") && $("#kv-cache").value) || "f16", placement: ($("#placement") && $("#placement").value) || "auto", restart: event.target.dataset.restart === "1", draft_path: ($("#draft-path") && $("#draft-path").value) || "", lora_path: ($("#lora-pick") && $("#lora-pick").value) || "", lora_scale: Number(($("#lora-scale") && $("#lora-scale").value) || 1), jinja: Boolean($("#use-jinja") && $("#use-jinja").checked)})
+        body: JSON.stringify({model_path: path, ctx_size: Number($("#ctx").value) || 4096, allow_cpu: $("#allow-cpu").checked, parallel: 1, reserve_mb: 512, cache_type: ($("#kv-cache") && $("#kv-cache").value) || "f16", placement: ($("#placement") && $("#placement").value) || "auto", restart: event.target.dataset.restart === "1", draft_path: ($("#draft-path") && $("#draft-path").value) || "", lora_path: ($("#lora-pick") && $("#lora-pick").value) || "", lora_scale: Number(($("#lora-scale") && $("#lora-scale").value) || 1), jinja: Boolean($("#use-jinja") && $("#use-jinja").checked), tune: Boolean($("#tune-split") && $("#tune-split").checked), moe: Boolean($("#moe-offload") && $("#moe-offload").checked)})
       });
       const watch = setInterval(async () => {
         try {
@@ -1342,6 +1363,13 @@
       if ($("#use-tools") && $("#use-tools").checked) {
         body.tools = [{type: "function", function: {name: "cluster_status", description: "статус кластера", parameters: {type: "object", properties: {}}}}];
       }
+      const schemaRaw = $("#json-schema") && $("#json-schema").value.trim();
+      if (schemaRaw) {
+        try {
+          const schema = JSON.parse(schemaRaw);
+          body.response_format = {type: "json_schema", json_schema: {name: "answer", schema}};
+        } catch (error) { /* схема останется пустой */ }
+      }
       if (preset.temperature != null && preset.temperature !== "") body.temperature = Number(preset.temperature);
       if (preset.top_p != null && preset.top_p !== "") body.top_p = Number(preset.top_p);
       if (preset.max_tokens != null && preset.max_tokens !== "") body.max_tokens = Number(preset.max_tokens);
@@ -1420,8 +1448,9 @@
       const chat = chats.find((item) => item.id === current);
       let content = text;
       let sources = [];
-      if ((state.documents || []).length) {
-        const looked = await fetch("/api/documents/context", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({query: text})});
+      const collection = ($("#collection-pick") && $("#collection-pick").value) || "";
+      if ((state.documents || []).length || collection) {
+        const looked = await fetch("/api/documents/context", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({query: text, collection})});
         const found = await looked.json();
         if (!looked.ok) { $("#chat-msg").textContent = found.detail || "Документы не разобраны"; return; }
         if (found.prompt) {
@@ -1860,6 +1889,78 @@
       if (!pick) return;
       pick.innerHTML = "<option value=''>без общей подсказки</option>" + (data.prompts || []).map((item) => `<option value="${esc(item.text)}">${esc(item.title)}</option>`).join("");
     }).catch(() => {});
+    const showSplit = $("#show-split");
+    if (showSplit) showSplit.onclick = async () => {
+      const response = await fetch("/api/split");
+      const data = await response.json();
+      const box = $("#split-box");
+      if (box) box.textContent = (data.tensor_split || []).join(", ") + " " + ((data.tuned && data.tuned.notes) || []).join(" ");
+    };
+    const kvSave = $("#kv-save");
+    if (kvSave) kvSave.onclick = async () => {
+      const response = await fetch("/api/kv/save", {method: "POST"});
+      const data = await response.json();
+      const box = $("#split-box");
+      if (box) box.textContent = data.detail || "";
+    };
+    const netTest = $("#net-test");
+    if (netTest) netTest.onclick = async () => {
+      const response = await fetch("/api/net/test", {method: "POST"});
+      const data = await response.json();
+      const box = $("#net-box");
+      if (box) box.textContent = (data.rows || []).map((row) => (row.name || "") + " " + (row.detail || "")).join("\n");
+    };
+    const powerForm = $("#power-form");
+    if (powerForm) powerForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      await fetch("/api/power", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({idle_minutes: Number($("#idle-min").value), power_limit_w: Number($("#power-w").value), night_from: $("#night-from").value, night_to: $("#night-to").value})});
+    });
+    const auditLoad = $("#audit-load");
+    if (auditLoad) auditLoad.onclick = async () => {
+      const text = ($("#audit-filter") && $("#audit-filter").value) || "";
+      const response = await fetch("/api/admin/audit?text=" + encodeURIComponent(text));
+      const data = await response.json();
+      const box = $("#audit-box");
+      if (box) box.textContent = (data.rows || []).map((row) => row.kind + " " + row.detail).join("\n");
+    };
+    const ocrGet = $("#ocr-get");
+    if (ocrGet) ocrGet.onclick = async () => {
+      const response = await fetch("/api/ocr/download", {method: "POST"});
+      const data = await response.json();
+      const box = $("#tg-box");
+      if (box) box.textContent = data.detail || "";
+    };
+    fetch("/api/collections").then((response) => response.json()).then((data) => {
+      const pick = $("#collection-pick");
+      if (!pick) return;
+      pick.innerHTML = "<option value=''>без коллекции</option>" + (data.collections || []).map((item) => `<option value="${esc(item.name)}">${esc(item.name)}</option>`).join("");
+    }).catch(() => {});
+    const EN = {"Обзор":"Overview","Узлы":"Nodes","Модели":"Models","Чат":"Chat","Интеграции":"Integrations","Администрирование":"Admin","English":"Русский","Русский":"English","Диагностика узла":"Check node","Каталог моделей":"Model catalog","Запустить ещё одну":"Start another","Остановить её":"Stop it","Показать разрез":"Show split","Сохранить KV":"Save KV","Скачать распознавание":"Download speech","Скачать распознавание текста":"Download OCR","Проверить сеть":"Test network","Показать журнал":"Show audit","Сохранить режим":"Save schedule","Сравнить две модели":"Compare two models","Микрофон":"Microphone","Новый диалог":"New chat"};
+    const RU = {};
+    Object.keys(EN).forEach((key) => { RU[EN[key]] = key; });
+    function applyLocale() {
+      const lang = localStorage.getItem("fastagg-lang") || "ru";
+      const map = lang === "en" ? EN : RU;
+      const walk = (node) => {
+        if (node.nodeType === 3) {
+          const raw = node.nodeValue || "";
+          const trimmed = raw.trim();
+          if (map[trimmed]) node.nodeValue = raw.replace(trimmed, map[trimmed]);
+        } else if (node.childNodes) node.childNodes.forEach(walk);
+      };
+      walk(document.body);
+      const toggle = $("#lang-toggle");
+      if (toggle) toggle.textContent = lang === "en" ? "Русский" : "English";
+    }
+    const langToggle = $("#lang-toggle");
+    if (langToggle) langToggle.onclick = async () => {
+      const next = (localStorage.getItem("fastagg-lang") || "ru") === "ru" ? "en" : "ru";
+      localStorage.setItem("fastagg-lang", next);
+      await fetch("/api/locale", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({lang: next, name: "admin"})}).catch(() => {});
+      if (next === "ru") location.reload();
+      else applyLocale();
+    };
+    applyLocale();
     const mic = $("#mic");
     if (mic) mic.onclick = async () => {
       const response = await fetch("/api/transcribe?lang=ru", {method: "POST", body: new Blob()});

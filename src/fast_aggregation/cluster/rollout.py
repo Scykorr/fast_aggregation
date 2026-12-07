@@ -188,6 +188,7 @@ def run_rollout(
     wait_remote,
     rollback_remote,
     install_local,
+    smoke=None,
 ) -> list[dict]:
     """Узлы по очереди. Недоступный узел пропускается. Отказ живого узла останавливает остальных. Координатор последний."""
 
@@ -224,6 +225,18 @@ def run_rollout(
                 item["result"] = "rolled_back"
             except Exception as roll:
                 item["detail"] = f"{exc}; откат не выполнен: {roll}"
+            results.append(item)
+            return results
+        if smoke is not None and not smoke(row):
+            try:
+                rollback_remote(row)
+            except Exception as exc:
+                item["result"] = "failed"
+                item["detail"] = f"проверка после обновления не прошла, откат не выполнен: {exc}"
+                results.append(item)
+                return results
+            item["result"] = "rolled_back"
+            item["detail"] = "проверка после обновления не прошла, узел откатан на прежнюю версию"
             results.append(item)
             return results
         item["result"] = "updated"

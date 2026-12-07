@@ -241,6 +241,11 @@ def create_node_app(
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/v1/program/smoke")
+    def program_smoke(request: Request) -> dict:
+        guard(request)
+        return service.program_smoke()
+
     @app.post("/v1/program/rollback")
     def program_rollback(request: Request) -> dict:
         guard(request)

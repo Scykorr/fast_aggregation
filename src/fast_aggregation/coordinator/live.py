@@ -461,7 +461,11 @@ def restore_backup(service, payload: bytes) -> dict:
             raise FastAggError(f"Лишний файл в архиве: {name}")
         target = service.data_dir / name
         target.write_bytes(archive.read(name))
-    return {"applied": sorted(names), "restart": True, "detail": "Настройки записаны. Перезапустите координатор, чтобы подхватить учётки и роли."}
+    if hasattr(service, "_load_persisted_roles"):
+        service._load_persisted_roles()
+    load_metrics(service)
+    service._documents = None
+    return {"applied": sorted(names), "restart": False, "detail": "Настройки уже подхвачены, перезапуск не нужен."}
 
 
 def download_whisper(service) -> dict:

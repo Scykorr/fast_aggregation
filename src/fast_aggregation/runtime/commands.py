@@ -49,6 +49,7 @@ def llama_server_argv(
     lora_scale: float | None = None,
     mmproj_path: str | None = None,
     enable_jinja: bool = False,
+    override_tensors: list[str] | None = None,
 ) -> list[str]:
     if not model_path and not hf_repo:
         raise ValueError("Нужен путь к GGUF или репозиторий Hugging Face")
@@ -106,6 +107,9 @@ def llama_server_argv(
         argv.extend(["--mmproj", mmproj_path])
     if enable_jinja:
         argv.append("--jinja")
+    for rule in override_tensors or []:
+        if rule:
+            argv.extend(["-ot", rule])
     return argv
 
 

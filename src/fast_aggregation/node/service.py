@@ -521,6 +521,23 @@ class NodeService:
         self._program_progress = {"stage": "sha256", "done": 0, "total": 0, "percent": 100}
         if sha256:
             verify_sha256(dest, sha256)
+        linux = url.endswith(".tar.gz") or url.endswith(".sh") or (
+            __import__("platform").system() != "Windows" and not url.lower().endswith(".exe")
+        )
+        if linux:
+            from fast_aggregation.cluster.v11 import install_linux_bundle
+
+            payload = folder / ("fastagg-node.tar.gz" if url.endswith(".tar.gz") else dest.name)
+            if payload != dest and dest.is_file():
+                payload.write_bytes(dest.read_bytes())
+            self._program_progress = {"stage": "install", "done": 0, "total": 0, "percent": 100}
+            installed = install_linux_bundle(
+                payload if payload.is_file() else dest,
+                self.settings.data_dir / "program",
+                self.settings.data_dir,
+                runner=getattr(self, "_linux_runner", None),
+            )
+            return {"status": "installing", "version": full_version(), "linux": installed}
         import subprocess
 
         self._program_progress = {"stage": "install", "done": 0, "total": 0, "percent": 100}
@@ -551,6 +568,36 @@ class NodeService:
             return {"stage": "idle", "done": 0, "total": 0, "percent": 0}
         return dict(current)
 
+    def program_smoke(self) -> dict:
+        import socket
+
+        hook = getattr(self, "_smoke_generate", None)
+        if hook is not None:
+            try:
+                text = str(hook())
+            except Exception as exc:
+                return {"ok": False, "detail": f"Генерация после обновления не прошла: {exc}", "generated": False}
+            return {"ok": bool(text), "detail": text or "пустой ответ", "generated": True}
+        host = "127.0.0.1"
+        port = int(getattr(self.settings, "rpc_port", 0) or 0)
+        rpc_open = False
+        if port:
+            try:
+                with socket.create_connection((host, port), 0.4):
+                    rpc_open = True
+            except OSError:
+                rpc_open = False
+        gpus = [gpu for gpu in (self.resources.gpus if self.resources is not None else []) if gpu.vram_total_mb or gpu.vram_free_mb]
+        if not gpus:
+            return {
+                "ok": True,
+                "detail": "Только CPU или без карты: health прошёл, генерация слоёв на этом узле не требуется.",
+                "generated": False,
+            }
+        if port and not rpc_open:
+            return {"ok": False, "detail": "Порт RPC после обновления закрыт", "generated": False}
+        return {"ok": True, "detail": "health и порт RPC открыты", "generated": False}
+
     def rollback_program(self) -> dict:
         from fast_aggregation.cluster.program_update import silent_install_argv
 
@@ -576,16 +623,23 @@ class NodeService:
     def _resolve_cuda_build(self, backend: str) -> str | None:
         if backend != "cuda":
             return None
+        from fast_aggregation.cluster.v11 import cuda_for_node
         from fast_aggregation.runtime.cuda_select import select_windows_cuda_build
 
         preference = self.settings.cuda_build or "auto"
-        if self.resources.os_name.lower() != "windows" or self.resources.arch != "x64":
-            return None if preference in {"", "auto"} else preference
         driver = next((gpu.driver for gpu in self.resources.gpus if gpu.vendor == "nvidia" and gpu.driver), None)
-        choice = select_windows_cuda_build(preference, driver)
-        self.cuda_build_used = choice.build
-        self.cuda_reason = choice.reason
-        return choice.build
+        gpu_name = next((gpu.name for gpu in self.resources.gpus if gpu.vendor == "nvidia"), "")
+        if preference not in {"", "auto"} and (self.resources.os_name.lower() != "windows" or self.resources.arch != "x64"):
+            return preference
+        if self.resources.os_name.lower() == "windows" and self.resources.arch == "x64" and preference not in {"", "auto"}:
+            choice = select_windows_cuda_build(preference, driver)
+            self.cuda_build_used = choice.build
+            self.cuda_reason = choice.reason
+            return choice.build
+        picked = cuda_for_node(self.resources.os_name, self.resources.arch, driver, gpu_name)
+        self.cuda_build_used = picked["build"]
+        self.cuda_reason = picked["reason"]
+        return picked["build"] or None
 
     def _fetch_runtime(
         self,

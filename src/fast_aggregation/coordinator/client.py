@@ -147,6 +147,12 @@ class HttpNodeClient:
     def rollback_program(self, host: str, port: int) -> dict:
         return self._request_path("POST", host, port, "/v1/program/rollback", timeout=600)
 
+    def program_smoke(self, host: str, port: int) -> dict:
+        try:
+            return self._request_path("POST", host, port, "/v1/program/smoke", timeout=30)
+        except Exception as exc:
+            return {"ok": False, "detail": str(exc), "generated": False}
+
     def start_replica(self, host: str, port: int, payload: dict) -> dict:
         return self._request_path("POST", host, port, "/v1/replica/start", timeout=120, json=payload)
 

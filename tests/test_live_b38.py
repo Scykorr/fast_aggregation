@@ -219,7 +219,8 @@ def test_restore_metrics_rag_and_quota(tmp_path, monkeypatch):
         archive.writestr("manifest.json", "{}")
         archive.writestr("prompts.json", json.dumps([{"title": "код", "text": "Пиши коротко"}], ensure_ascii=False))
     restored = restore_backup(service, blob.getvalue())
-    assert restored["restart"] is True
+    assert restored["restart"] is False
+    assert "подхвачены" in restored["detail"]
     assert "prompts.json" in restored["applied"]
     bad = io.BytesIO()
     with zipfile.ZipFile(bad, "w") as archive:

@@ -175,6 +175,8 @@ def _interesting(key: str) -> str | None:
         return "value_length"
     if key.endswith(".context_length"):
         return "context_length"
+    if key.endswith(".expert_count") or key.endswith(".expert_used_count"):
+        return "expert_count"
     return None
 
 

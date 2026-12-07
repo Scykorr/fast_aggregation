@@ -52,6 +52,8 @@ class StartBody(BaseModel):
     lora_path: str = ""
     lora_scale: float | None = None
     jinja: bool = False
+    moe: bool | None = None
+    tune: bool = False
 
 
 class PairBody(BaseModel):
@@ -158,15 +160,18 @@ def create_coordinator_app(
         allow_headers=["*"],
     )
 
-    user_writes = {"/api/login", "/api/logout", "/api/chats", "/api/presets", "/api/documents", "/api/documents/context", "/api/keys", "/api/account/password", "/api/prompts", "/api/transcribe", "/api/compare-models"}
+    user_writes = {"/api/login", "/api/logout", "/api/chats", "/api/presets", "/api/documents", "/api/documents/context", "/api/keys", "/api/account/password", "/api/prompts", "/api/transcribe", "/api/compare-models", "/api/collections", "/api/locale", "/api/infill"}
 
     @app.middleware("http")
     async def dashboard_roles(request: Request, call_next):
         path = request.url.path
         host = request.client.host if request.client else ""
-        if host == "testclient" or path.startswith("/v1/") or path.startswith("/updates/") or path in {"/health", "/hello", "/favicon.ico", "/", "/api/login", "/api/session"}:
+        ollama = path in {"/api/tags", "/api/generate", "/api/chat", "/api/show", "/api/embeddings", "/api/infill"}
+        if host == "testclient" or ollama or path.startswith("/v1/") or path.startswith("/updates/") or path in {"/health", "/hello", "/favicon.ico", "/", "/api/login", "/api/session"}:
             return await call_next(request)
-        token = request.cookies.get("fastagg_session") or ""
+        header = request.headers.get("authorization") or ""
+        bearer = header.split(" ", 1)[1].strip() if header.lower().startswith("bearer ") else ""
+        token = request.cookies.get("fastagg_session") or bearer
         actor = (getattr(service, "_sessions", {}) or {}).get(token)
         if actor is None and path.startswith("/api/"):
             return JSONResponse({"detail": "Нужен вход"}, status_code=401)
@@ -187,7 +192,10 @@ def create_coordinator_app(
         token = _secrets.token_hex(16)
         service._sessions = getattr(service, "_sessions", {})
         service._sessions[token] = actor
-        response = JSONResponse(actor)
+        from fast_aggregation.cluster.v11 import append_audit
+
+        append_audit(service.data_dir, "login", "вход", actor.get("name") or "")
+        response = JSONResponse({**actor, "token": token})
         response.set_cookie("fastagg_session", token, httponly=True, samesite="lax")
         return response
 
@@ -353,7 +361,7 @@ def create_coordinator_app(
     @app.post("/api/documents/context")
     def documents_context(body: dict) -> dict:
         try:
-            return service.document_context(str(body.get("query") or ""))
+            return service.document_context(str(body.get("query") or ""), collection=str(body.get("collection") or ""))
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -541,6 +549,163 @@ def create_coordinator_app(
             return download_whisper(service)
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/split")
+    def split_view() -> dict:
+        from fast_aggregation.cluster.v11 import tune_split
+
+        plan = service.plan
+        devices = []
+        if plan is not None:
+            devices = [
+                {"name": device.name, "node_name": device.node_name, "memory_mb": device.memory_mb, "kind": device.kind}
+                for device in plan.devices
+            ]
+        tuned = tune_split(devices)
+        return {"tensor_split": list(plan.tensor_split) if plan is not None else [], "tuned": tuned}
+
+    @app.post("/api/split/tune")
+    def split_tune(body: dict) -> dict:
+        from fast_aggregation.cluster.v11 import apply_tuned_weights, tune_split
+
+        if service.plan is None:
+            raise HTTPException(status_code=400, detail="Сначала пересчитайте план")
+        samples = body.get("samples") if isinstance(body.get("samples"), list) else None
+        notes = apply_tuned_weights(service.plan, samples)
+        devices = [
+            {"name": device.name, "node_name": device.node_name, "memory_mb": device.memory_mb, "kind": device.kind}
+            for device in service.plan.devices
+        ]
+        return {"tensor_split": list(service.plan.tensor_split), "tuned": tune_split(devices, samples=samples), "notes": notes}
+
+    @app.get("/api/moe")
+    def moe_view(path: str = "") -> dict:
+        from fast_aggregation.cluster.fit import read_gguf_metadata
+        from fast_aggregation.cluster.v11 import detect_moe
+
+        meta = {}
+        if path:
+            try:
+                meta = read_gguf_metadata(Path(path))
+            except (OSError, ValueError):
+                meta = {}
+        found = detect_moe(Path(path).name if path else "", meta)
+        return {"moe": found, "detail": "Файл похож на MoE. Эксперты можно увести на CPU." if found else "Это не MoE. Флаг -ot не нужен."}
+
+    @app.post("/api/kv/save")
+    def kv_save() -> dict:
+        launch = service._launch or {}
+        folder = str(launch.get("slot_save_path") or "")
+        if not folder:
+            raise HTTPException(status_code=400, detail="Кэш KV ещё не задан. Запустите модель, папка создастся сама.")
+        hook = getattr(service, "_slot_save", None)
+        if hook is not None:
+            hook(folder)
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        return {"path": folder, "detail": "Папка слота сохранена. При следующем запуске той же модели llama-server прочитает её."}
+
+    @app.get("/api/collections")
+    def collections_get() -> dict:
+        from fast_aggregation.cluster.v11 import list_collections
+
+        return {"collections": list_collections(service)}
+
+    @app.post("/api/collections")
+    async def collections_add(request: Request) -> dict:
+        name = request.query_params.get("name") or ""
+        filename = request.headers.get("x-file-name") or "document.txt"
+        try:
+            return service.add_collection_file(name, filename, await request.body())
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/net/test")
+    def net_test() -> dict:
+        from fast_aggregation.cluster.v11 import append_audit, link_advice
+
+        rows = []
+        for node in service.listed_nodes():
+            host = node.get("host")
+            if not host:
+                continue
+            measured = None
+            method = getattr(service.client, "measure", None)
+            if method is not None:
+                try:
+                    measured = method(host, int(node.get("http_port") or 0))
+                except Exception as exc:
+                    rows.append({"name": node.get("label") or node.get("name"), "detail": f"Замер не удался: {exc}"})
+                    continue
+            mbps = None if not measured else measured.get("bandwidth_mbps")
+            if mbps is not None:
+                service.registry.upsert_details(str(node.get("node_id")), bandwidth_mbps=float(mbps), seen=False)
+            split = bool(service.plan and len({device.node_id for device in service.plan.devices}) > 1)
+            rows.append({"name": node.get("label") or node.get("name"), "mbps": mbps, "detail": link_advice(mbps, split=split)})
+        append_audit(service.data_dir, "settings", "замер сети")
+        return {"rows": rows}
+
+    @app.post("/api/power")
+    def power_save(body: dict) -> dict:
+        from fast_aggregation.cluster.v11 import append_audit, save_power_settings
+
+        saved = save_power_settings(service.data_dir, body if isinstance(body, dict) else {})
+        append_audit(service.data_dir, "settings", "режим простоя и питания")
+        return saved
+
+    @app.get("/api/power")
+    def power_get() -> dict:
+        from fast_aggregation.cluster.v11 import power_settings
+
+        return power_settings(service.data_dir)
+
+    @app.get("/api/admin/audit")
+    def audit_get(kind: str = "", text: str = "") -> dict:
+        from fast_aggregation.cluster.v11 import read_audit
+
+        return {"rows": read_audit(service.data_dir, kind, text)}
+
+    @app.post("/api/locale")
+    def locale_save(body: dict) -> dict:
+        import json
+
+        from fast_aggregation.cluster.v11 import append_audit, load_json
+
+        lang = "en" if str(body.get("lang") or "ru").lower().startswith("en") else "ru"
+        path = service.data_dir / "locales.json"
+        data = load_json(path, {})
+        if not isinstance(data, dict):
+            data = {}
+        name = str(body.get("name") or "admin")
+        data[name] = lang
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        append_audit(service.data_dir, "settings", f"язык {lang}", name)
+        return {"lang": lang}
+
+    @app.post("/api/grammar")
+    def grammar_route(body: dict) -> dict:
+        from fast_aggregation.cluster.v11 import schema_to_gbnf
+
+        schema = body.get("schema") if isinstance(body.get("schema"), dict) else {}
+        grammar = schema_to_gbnf(schema)
+        return {"grammar": grammar, "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}}
+
+    @app.post("/api/infill")
+    def infill(body: dict) -> dict:
+        return _infill(service, body)
+
+    @app.post("/api/ocr")
+    async def ocr_route(request: Request) -> dict:
+        from fast_aggregation.cluster.v11 import ocr_text
+
+        try:
+            text = ocr_text(await request.body(), lang=str(request.query_params.get("lang") or "rus+eng"), runner=getattr(service, "_ocr", None), binary=_ocr_binary_app(service))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"text": text}
+
+    @app.post("/api/ocr/download")
+    def ocr_download() -> dict:
+        return _download_tesseract(service)
 
     @app.get("/api/whisper")
     def whisper_job() -> dict:
@@ -855,6 +1020,8 @@ def create_coordinator_app(
                 lora_path=body.lora_path or None,
                 lora_scale=body.lora_scale,
                 jinja=bool(body.jinja),
+                moe=body.moe,
+                tune=bool(body.tune),
             )
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -933,6 +1100,45 @@ def create_coordinator_app(
             except FastAggError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/v1/infill")
+    def v1_infill(body: dict) -> dict:
+        return _infill(service, body)
+
+    @app.get("/api/tags")
+    def ollama_tags(request: Request) -> dict:
+        _ollama_auth(service, request)
+        data = service.openai_models()
+        return {"models": [{"name": item["id"], "model": item["id"], "details": {"family": "llama"}} for item in data.get("data") or []]}
+
+    @app.post("/api/show")
+    def ollama_show(body: dict, request: Request) -> dict:
+        _ollama_auth(service, request)
+        name = str(body.get("name") or body.get("model") or "local")
+        plan = service.plan
+        return {
+            "model": name,
+            "details": {"family": "llama", "parameter_size": ""},
+            "parameters": "tensor_split " + ",".join(str(part) for part in (plan.tensor_split if plan else [])),
+        }
+
+    @app.post("/api/embeddings")
+    def ollama_embeddings(body: dict, request: Request) -> dict:
+        _ollama_auth(service, request)
+        text = body.get("prompt") or body.get("input") or ""
+        try:
+            vectors = service._embed_texts([text] if isinstance(text, str) else [str(item) for item in text])
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return {"embedding": vectors[0] if vectors else []}
+
+    @app.post("/api/generate")
+    async def ollama_generate(request: Request) -> StreamingResponse:
+        return await _ollama_stream(service, request, chat=False)
+
+    @app.post("/api/chat")
+    async def ollama_chat(request: Request) -> StreamingResponse:
+        return await _ollama_stream(service, request, chat=True)
+
     @app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
     async def proxy_openai(path: str, request: Request) -> StreamingResponse:
         if not service.authorize_api(request.headers.get("authorization")):
@@ -988,6 +1194,33 @@ def create_coordinator_app(
             if blocked:
                 raise HTTPException(status_code=400, detail=blocked)
         chosen_port = slot_port(service, model_name)
+        if path in {"chat/completions", "completions"}:
+            service._last_request = __import__("time").time()
+        if service.phase != "running" and chosen_port is None and getattr(service, "_idle_hold", None):
+            hold = dict(service._idle_hold)
+            service._idle_hold = None
+            try:
+                service.start_cluster(
+                    model_path=hold.get("model_path"),
+                    hf_repo=hold.get("hf_repo"),
+                    ctx_size=hold.get("ctx_size"),
+                    parallel=int(hold.get("parallel") or 1),
+                    allow_cpu=bool(hold.get("allow_cpu")),
+                    reserve_mb=int(hold.get("reserve_mb") or 512),
+                    cache_type=str(hold.get("cache_type") or "f16"),
+                    cache_reuse=int(hold.get("cache_reuse") or 256),
+                    slot_save_path=hold.get("slot_save_path") or None,
+                    placement=str(hold.get("placement") or "auto"),
+                    draft_path=hold.get("draft_path") or None,
+                    lora_path=hold.get("lora_path") or None,
+                    lora_scale=hold.get("lora_scale"),
+                    mmproj_path=hold.get("mmproj_path") or None,
+                    jinja=bool(hold.get("jinja")),
+                    moe=hold.get("moe"),
+                    tune=bool(hold.get("tune")),
+                )
+            except FastAggError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
         if service.phase != "running" and chosen_port is None:
             raise HTTPException(
                 status_code=503,
@@ -1013,10 +1246,10 @@ def create_coordinator_app(
             replica_id = str(replica["node_id"])
             url = f"http://{replica['host']}:{replica['port']}/v1/{path}"
         else:
-            url = f"http://127.0.0.1:{chosen_port or service.engine_port}/v1/{path}"
+            url = f"http://127.0.0.1:{chosen_port or getattr(service, '_traffic_port', None) or service.engine_port}/v1/{path}"
         body = body_peek
         if path in {"chat/completions", "completions"} and body:
-            body = _with_prompt_cache(body)
+            body = _with_prompt_cache(body, service)
         headers = {
             key: value
             for key, value in request.headers.items()
@@ -1132,8 +1365,147 @@ def _remember_node_cert(service: CoordinatorService, node_id: str, pem: str) -> 
             handle.write("\n" + pem.strip() + "\n")
 
 
-def _with_prompt_cache(body: bytes) -> bytes:
+def _ollama_auth(service, request: Request) -> None:
+    if not service.authorize_api(request.headers.get("authorization")):
+        raise HTTPException(status_code=401, detail="Нужен ключ API")
+
+
+def _ocr_binary_app(service):
+    binary = service.data_dir / "tesseract" / ("tesseract.exe" if __import__("os").name == "nt" else "tesseract")
+    return binary if binary.is_file() else None
+
+
+def _download_tesseract(service) -> dict:
+    from fast_aggregation.cluster.hetero import heavy_gate
+    from fast_aggregation.coordinator.live import _nodes_for_mix
+
+    gate = heavy_gate("whisper", _nodes_for_mix(service))
+    if not gate["ok"]:
+        raise HTTPException(status_code=400, detail="Для распознавания текста мало памяти. Кластер при этом работает.")
+    folder = service.data_dir / "tesseract"
+    folder.mkdir(parents=True, exist_ok=True)
+    job = {"status": "running", "detail": "Скачивание Tesseract"}
+    service._ocr_job = job
+
+    def work() -> None:
+        from fast_aggregation.cluster.fetchfile import download_resume
+
+        name = "tesseract.exe" if __import__("os").name == "nt" else "tesseract"
+        dest = folder / name
+        url = "https://github.com/tesseract-ocr/tesseract/releases/download/5.5.0/tesseract-ocr-w64-setup-5.5.0.20241111.exe"
+        try:
+            opener = getattr(service, "_ocr_opener", None)
+            if opener is not None:
+                download_resume(url, dest, opener=opener)
+            else:
+                download_resume(url, dest)
+            job["status"] = "done"
+            job["detail"] = "Tesseract скачан. Картинки и сканы можно класть в коллекцию."
+        except Exception as exc:
+            job["status"] = "error"
+            job["detail"] = f"Tesseract не скачался: {exc}"
+        service._ocr_job = dict(job)
+
+    __import__("threading").Thread(target=work, name="fa-ocr", daemon=True).start()
+    return job
+
+
+def _infill(service, body: dict) -> dict:
+    from fast_aggregation.cluster.hetero import heavy_gate
+    from fast_aggregation.coordinator.live import _nodes_for_mix, slot_port
+
+    gate = heavy_gate("several", _nodes_for_mix(service))
+    if not gate["ok"]:
+        raise HTTPException(status_code=400, detail=gate["detail"])
+    prefix = str(body.get("prefix") or body.get("prompt") or "")
+    suffix = str(body.get("suffix") or "")
+    model = str(body.get("model") or "coder")
+    hook = getattr(service, "_infill", None)
+    if hook is not None:
+        return hook(prefix, suffix, model)
+    port = slot_port(service, model) or (service.engine_port if service.phase == "running" else None)
+    if port is None:
+        raise HTTPException(status_code=503, detail="Модель для дополнения кода не запущена. Кластер при этом жив.")
+    try:
+        response = httpx.post(
+            f"http://127.0.0.1:{port}/infill",
+            json={"prompt": prefix, "suffix": suffix, "n_predict": int(body.get("n_predict") or 64)},
+            timeout=60,
+            trust_env=False,
+        )
+        data = response.json()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Дополнение кода не ответило: {exc}") from exc
+    text = ""
+    if isinstance(data, dict):
+        text = str(data.get("content") or "")
+        if not text:
+            try:
+                text = data["choices"][0]["text"]
+            except (KeyError, IndexError, TypeError):
+                text = str(data)[:500]
+    return {"content": text, "model": model}
+
+
+async def _ollama_stream(service, request: Request, *, chat: bool) -> StreamingResponse:
     import json
+
+    _ollama_auth(service, request)
+    if service.phase != "running" and not getattr(service, "_model_slots", None):
+        raise HTTPException(status_code=503, detail="Модель не запущена")
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Нужен JSON") from exc
+    model = str(payload.get("model") or "local")
+    if chat:
+        messages = payload.get("messages") or []
+    else:
+        messages = [{"role": "user", "content": str(payload.get("prompt") or "")}]
+    body = json.dumps({"model": model, "messages": messages, "stream": True}).encode("utf-8")
+    port = getattr(service, "_traffic_port", None) or service.engine_port
+
+    async def generate():
+        hook = getattr(service, "_ollama_chunks", None)
+        if hook is not None:
+            for piece in hook(payload):
+                yield (json.dumps(piece, ensure_ascii=False) + "\n").encode("utf-8")
+            return
+        client = httpx.AsyncClient(timeout=None)
+        try:
+            upstream = await client.send(
+                client.build_request("POST", f"http://127.0.0.1:{port}/v1/chat/completions", content=body),
+                stream=True,
+            )
+            async for line in upstream.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if raw == "[DONE]":
+                    yield json.dumps({"model": model, "done": True}).encode("utf-8") + b"\n"
+                    break
+                try:
+                    chunk = json.loads(raw)
+                    delta = chunk["choices"][0]["delta"].get("content") or ""
+                except (KeyError, IndexError, TypeError, json.JSONDecodeError):
+                    delta = ""
+                if delta:
+                    piece = {"model": model, "done": False}
+                    if chat:
+                        piece["message"] = {"role": "assistant", "content": delta}
+                    else:
+                        piece["response"] = delta
+                    yield json.dumps(piece, ensure_ascii=False).encode("utf-8") + b"\n"
+        finally:
+            await client.aclose()
+
+    return StreamingResponse(generate(), media_type="application/x-ndjson")
+
+
+def _with_prompt_cache(body: bytes, service=None) -> bytes:
+    import json
+
+    from fast_aggregation.cluster.v11 import prefix_key
 
     try:
         payload = json.loads(body)
@@ -1142,6 +1514,12 @@ def _with_prompt_cache(body: bytes) -> bytes:
     if not isinstance(payload, dict):
         return body
     payload.setdefault("cache_prompt", True)
+    if service is not None:
+        key = prefix_key(payload.get("messages") or [])
+        if key and key == getattr(service, "_prefix", ""):
+            payload["cache_prompt"] = True
+        if key:
+            service._prefix = key
     return json.dumps(payload).encode("utf-8")
 
 
