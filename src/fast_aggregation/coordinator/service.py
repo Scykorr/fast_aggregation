@@ -97,6 +97,9 @@ class CoordinatorService:
         self.allow_download = False
         self._rollout_job = None
         self._load_rollout_job()
+        from fast_aggregation.coordinator.live import load_metrics
+
+        load_metrics(self)
 
     def _reap_orphans(self) -> None:
         try:
@@ -807,7 +810,14 @@ class CoordinatorService:
     def openai_models(self) -> dict:
         active = self.active_model() or {}
         name = str(active.get("name") or "local")
-        return {"object": "list", "data": [{"id": name, "object": "model", "owned_by": "fastagg"}]}
+        rows = [{"id": name, "object": "model", "owned_by": "fastagg"}]
+        seen = {name}
+        for slot in getattr(self, "_model_slots", []) or []:
+            slot_name = str(slot.get("name") or "")
+            if slot.get("running") and slot_name and slot_name not in seen:
+                rows.append({"id": slot_name, "object": "model", "owned_by": "fastagg"})
+                seen.add(slot_name)
+        return {"object": "list", "data": rows}
 
     def compare_placement_modes(self) -> dict:
         from fast_aggregation.cluster.modebench import compare_modes
@@ -961,6 +971,29 @@ class CoordinatorService:
             seen.add(device.node_id)
             share = sum(item.share for item in plan.devices if item.node_id == device.node_id)
             tracked = self.registry.get(device.node_id)
+            if tracked is not None and tracked.resources is not None and tracked.resources.device_class == "phone":
+                parts.append(
+                    {
+                        "name": device.node_name,
+                        "share": 0,
+                        "weight_mb": 0,
+                        "bandwidth_mbps": tracked.bandwidth_mbps,
+                        "cache_mb": 0,
+                        "free_mb": None,
+                        "skip": "телефон не прогревается: мало памяти, остальные узлы готовятся дальше",
+                    }
+                )
+                continue
+            if device.kind == "cpu":
+                parts.append(
+                    {
+                        "name": device.node_name,
+                        "share": 0,
+                        "weight_mb": 0,
+                        "skip": "только CPU, прогрев весов пропускается, пока не включены CPU-узлы",
+                    }
+                )
+                continue
             cache = tracked.rpc_cache if tracked is not None and isinstance(tracked.rpc_cache, dict) else {}
             parts.append(
                 {
@@ -2024,6 +2057,12 @@ class CoordinatorService:
                     "mmproj_path": mmproj_path or "",
                     "jinja": bool(jinja),
                 }
+                if not self._launch.get("mmproj_path") and model_path:
+                    from fast_aggregation.cluster.v10 import find_mmproj
+
+                    found_mmproj = find_mmproj(model_path, [str(folder) for folder in self.model_folders()])
+                    if found_mmproj:
+                        self._launch["mmproj_path"] = found_mmproj
                 self._persisted_llm = dict(self._launch)
                 self._save_persisted()
                 if mode == "replica":
@@ -2193,6 +2232,8 @@ class CoordinatorService:
             "cluster_panel": self.cluster_panel(),
             "watchdog": self.watchdog_view(),
             "prepare": getattr(self, "_prepare_job", None),
+            "metrics_count": len(getattr(self, "_metrics", []) or []),
+            "slots": list(getattr(self, "_model_slots", []) or []),
             "mode_compare": getattr(self, "_mode_compare", None),
             "documents": self.documents_view(),
             "route_warnings": self._route_warnings(),
@@ -3806,6 +3847,12 @@ class CoordinatorService:
             self.registry.expire()
         self._watchdog()
         self._maybe_run_scheduled_prepare()
+        try:
+            from fast_aggregation.coordinator.live import record_metrics
+
+            record_metrics(self)
+        except Exception:
+            log.exception("Не удалось записать график")
         solo = solo_mode(self.link_mode())
         for node in self.registry.cluster_nodes():
             if self.node is not None and node.node_id == self.node.settings.node_id:

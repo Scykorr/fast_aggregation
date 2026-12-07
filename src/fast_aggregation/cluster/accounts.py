@@ -62,6 +62,30 @@ def authenticate(rows: list[dict], name: str, password: str) -> dict | None:
     return None
 
 
+def upsert_user(rows: list[dict], name: str, *, password: str = "", role: str = "", disabled: bool | None = None) -> list[dict]:
+    found = next((row for row in rows if row.get("name") == name), None)
+    if found is None:
+        if not password:
+            password = "user"
+        rows.append({"name": name, "role": role or "user", "disabled": bool(disabled), "must_change": False, **hash_password(password)})
+        return rows
+    if password:
+        found.update(hash_password(password))
+        found["must_change"] = False
+    if role:
+        found["role"] = role
+    if disabled is not None:
+        found["disabled"] = bool(disabled)
+    return rows
+
+
+def delete_user(rows: list[dict], name: str) -> list[dict]:
+    admins = [row for row in rows if row.get("role") == "admin" and not row.get("disabled") and row.get("name") != name]
+    if not admins and any(row.get("name") == name and row.get("role") == "admin" for row in rows):
+        raise ValueError("Нельзя удалить последнего администратора")
+    return [row for row in rows if row.get("name") != name]
+
+
 def reset_admin(path: Path, password: str = "admin") -> None:
     rows = [row for row in load_accounts(path) if row.get("name") != "admin"]
     rows.insert(0, {"name": "admin", "role": "admin", "disabled": False, "must_change": password == "admin", **hash_password(password)})

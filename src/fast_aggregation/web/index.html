@@ -125,6 +125,7 @@
         <h2>Состояние кластера</h2>
         <div id="cluster-live" class="muted">Ждём снимок узлов.</div>
         <button type="button" id="diagnostics" class="ghost">Собрать диагностику</button>
+        <label>Узел для проверки<select id="diagnose-name"></select></label>
         <button type="button" id="diagnose-node" class="ghost">Диагностика узла</button>
         <pre id="diagnose-out"></pre>
       </section>
@@ -241,11 +242,20 @@
           <p id="ctx-hint" class="muted"></p>
           <button type="button" id="auto-ctx" class="ghost">Подобрать контекст</button>
           <label>Черновик<input id="draft-path" placeholder="маленький GGUF той же семьи" /></label>
+          <label>LoRA<select id="lora-pick"></select></label>
+          <label>Масштаб LoRA<input id="lora-scale" type="number" step="0.1" value="1" /></label>
+          <label>Шаблоны jinja<input id="use-jinja" type="checkbox" /></label>
           <p id="draft-warn" class="warn"></p>
           <button type="button" id="prepare-nodes" class="ghost">Подготовить узлы</button>
           <button type="button" id="catalog-btn" class="ghost">Каталог моделей</button>
           <button type="button" id="draft-compare" class="ghost">Сравнить с черновиком</button>
           <div id="catalog-box" class="muted"></div>
+          <div id="slots-box">
+            <label>Ещё одна модель<input id="slot-path" placeholder="путь к GGUF" /></label>
+            <button type="button" id="slot-start" class="ghost">Запустить ещё одну</button>
+            <button type="button" id="slot-stop" class="ghost">Остановить её</button>
+            <div id="slot-list" class="muted"></div>
+          </div>
           <label>Когда<input id="prepare-when" placeholder="23:00" /></label>
           <div id="prepare-box" class="muted"></div>
           <p id="kv-hint" class="muted"></p>
@@ -331,11 +341,52 @@
     <div id="admin" class="panel">
       <section>
         <h2>Администрирование</h2>
-        <p class="muted">Учётки, общий архив настроек, лимиты, общие подсказки и бот. Пользователь видит чат и свои ключи. Узлы ходят к координатору без этой страницы.</p>
+        <p class="muted">Учётки, архив настроек, лимиты, общие подсказки и бот. Пользователь видит чат и свои ключи. Узлы ходят к координатору без этой страницы.</p>
         <p>Если админ потерял пароль, на компьютере координатора: <code>fastagg admin-reset</code></p>
+        <form id="user-form">
+          <label>Имя<input id="user-name" /></label>
+          <label>Пароль<input id="user-pass" type="password" /></label>
+          <label>Роль<select id="user-role"><option value="user">пользователь</option><option value="admin">администратор</option></select></label>
+          <button type="submit">Сохранить пользователя</button>
+          <button type="button" id="user-delete" class="ghost">Удалить</button>
+          <button type="button" id="user-disable" class="ghost">Выключить</button>
+        </form>
+        <form id="own-pass">
+          <label>Старый пароль<input id="own-old" type="password" /></label>
+          <label>Новый пароль<input id="own-new" type="password" /></label>
+          <button type="submit" class="ghost">Сменить свой пароль</button>
+        </form>
+        <div id="user-list"></div>
+        <form id="limit-form">
+          <label>Кому<input id="limit-name" placeholder="имя или префикс ключа" /></label>
+          <label>Запросов в день<input id="limit-req" type="number" value="100" /></label>
+          <label>Токенов в день<input id="limit-tok" type="number" value="100000" /></label>
+          <button type="submit" class="ghost">Сохранить лимит</button>
+        </form>
+        <div id="usage-box" class="muted"></div>
         <button type="button" id="backup-btn" class="ghost">Скачать резервную копию</button>
+        <label>Восстановить<input id="backup-file" type="file" /></label>
         <div id="metrics-box" class="muted"></div>
-        <p class="muted">График за сутки пишется локально и прореживается. RAG только читается, репозиторий RAG не меняется. Whisper и Telegram выключены, пока нет файла модели и токена. Без интернета бот молчит.</p>
+        <form id="rag-link-form">
+          <label>Адрес RAG<input id="rag-url" placeholder="адрес страницы health" /></label>
+          <button type="submit" class="ghost">Проверить RAG</button>
+        </form>
+        <div id="rag-link-box" class="muted"></div>
+        <form id="prompt-lib">
+          <label>Название подсказки<input id="prompt-title" /></label>
+          <label>Текст<textarea id="prompt-text"></textarea></label>
+          <button type="submit" class="ghost">Сохранить подсказку</button>
+        </form>
+        <div id="prompt-list"></div>
+        <form id="tg-form">
+          <label>Токен бота<input id="tg-token" type="password" /></label>
+          <label>Кому можно писать<input id="tg-allowed" placeholder="имена через запятую" /></label>
+          <label>Включить<input id="tg-on" type="checkbox" /></label>
+          <button type="submit" class="ghost">Сохранить бота</button>
+        </form>
+        <div id="tg-box" class="muted"></div>
+        <p class="muted">График за сутки пишется локально и переживает перезапуск. RAG только читается. Распознавание речи качается кнопкой и работает без сети после этого. Бот выключен, пока нет токена, и молчит без интернета.</p>
+        <button type="button" id="whisper-get" class="ghost">Скачать распознавание</button>
       </section>
     </div>
     <div id="chat" class="panel">
@@ -364,6 +415,14 @@
               <button type="button" id="stop" class="ghost" disabled>Стоп</button>
               <button type="button" id="retry" class="ghost">Повторить</button>
               <button type="button" id="export-chat" class="ghost">Скачать .md</button>
+              <button type="button" id="mic" class="ghost">Микрофон</button>
+              <label>Модель<select id="chat-model"></select></label>
+              <label>Вторая модель<select id="chat-model-b"></select></label>
+              <button type="button" id="side-by-side" class="ghost">Сравнить две модели</button>
+              <label>Общая подсказка<select id="prompt-pick"></select></label>
+              <label>Общий диалог<input id="chat-shared" type="checkbox" /></label>
+              <label>Картинка<input id="chat-image" type="file" accept="image/*" /></label>
+              <label>Инструменты<input id="use-tools" type="checkbox" /></label>
             </form>
             <div id="chat-msg" class="muted"></div>
           </div>
@@ -458,6 +517,21 @@
       if (docs) docs.textContent = (state.documents || []).map((item) => item.file + " (" + item.chunks + ")").join(", ");
       $("#header-version").textContent = shown;
       $("#app-version").textContent = shown ? "fastagg " + shown : "";
+      const diagnosePick = $("#diagnose-name");
+      if (diagnosePick && document.activeElement !== diagnosePick) {
+        const current = diagnosePick.value;
+        diagnosePick.innerHTML = (state.nodes || []).map((node) => `<option value="${esc(node.name)}">${esc(node.label || node.name)}</option>`).join("");
+        if (current) diagnosePick.value = current;
+      }
+      const modelPick = $("#chat-model");
+      const modelPickB = $("#chat-model-b");
+      if (modelPick) {
+        const options = (models || []).map((item) => `<option value="${esc(item.name)}">${esc(item.name)}</option>`).join("");
+        if (modelPick.dataset.sig !== options) { modelPick.innerHTML = options; modelPick.dataset.sig = options; }
+        if (modelPickB && modelPickB.dataset.sig !== options) { modelPickB.innerHTML = options; modelPickB.dataset.sig = options; }
+      }
+      const metricsBox = $("#metrics-box");
+      if (metricsBox && state.metrics) metricsBox.textContent = "Точек графика: " + state.metrics.length;
       const mismatches = (state.nodes || []).filter((node) => node.version_mismatch);
       const warn = $("#version-warn");
       warn.hidden = mismatches.length === 0;
@@ -499,7 +573,8 @@
           ["Узлов в плане", capacity.node_count],
           ["Медленный канал", capacity.slowest_mbps == null ? "н/д" : capacity.slowest_mbps + " Мбит/с"]
         ].map((item) => `<div class="card"><span class="muted">${esc(item[0])}</span><b>${esc(item[1])}</b></div>`).join("");
-        $("#notes").textContent = (capacity.notes || []).join(" ");
+        const planNotes = (state.plan && state.plan.warnings) || [];
+        $("#notes").textContent = (capacity.notes || []).concat(planNotes).join(" ");
         const localRows = (capacity.local || []).map((row) => `<tr>
           <td>${esc(row.label)} <span class="muted">${row.size_mib != null ? row.size_mib + " МиБ" : ""}</span></td>
           <td class="${row.fits ? "ok" : "bad"}">${row.fits ? "влезет" : "не влезет"}</td>
@@ -795,7 +870,7 @@
         saveChats();
       }
       $("#chat-list").innerHTML = chats.map((chat) =>
-        `<div class="chat-row"><button type="button" class="ghost" data-chat="${esc(chat.id)}">${esc(chat.title)}</button><button type="button" class="ghost" data-rename="${esc(chat.id)}">Имя</button><button type="button" class="ghost" data-delete="${esc(chat.id)}">Удалить</button></div>`
+        `<div class="chat-row"><button type="button" class="ghost" data-chat="${esc(chat.id)}">${esc(chat.title)}${chat.shared ? " · общий" : ""}</button><button type="button" class="ghost" data-rename="${esc(chat.id)}">Имя</button><button type="button" class="ghost" data-delete="${esc(chat.id)}">Удалить</button></div>`
       ).join("");
       const chat = chats.find((item) => item.id === current);
       paintMessages(chat);
@@ -1149,7 +1224,7 @@
       const response = await fetch(switching ? "/api/cluster/switch" : "/api/cluster/start", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({model_path: path, ctx_size: Number($("#ctx").value) || 4096, allow_cpu: $("#allow-cpu").checked, parallel: 1, reserve_mb: 512, cache_type: ($("#kv-cache") && $("#kv-cache").value) || "f16", placement: ($("#placement") && $("#placement").value) || "auto", restart: event.target.dataset.restart === "1", draft_path: ($("#draft-path") && $("#draft-path").value) || ""})
+        body: JSON.stringify({model_path: path, ctx_size: Number($("#ctx").value) || 4096, allow_cpu: $("#allow-cpu").checked, parallel: 1, reserve_mb: 512, cache_type: ($("#kv-cache") && $("#kv-cache").value) || "f16", placement: ($("#placement") && $("#placement").value) || "auto", restart: event.target.dataset.restart === "1", draft_path: ($("#draft-path") && $("#draft-path").value) || "", lora_path: ($("#lora-pick") && $("#lora-pick").value) || "", lora_scale: Number(($("#lora-scale") && $("#lora-scale").value) || 1), jinja: Boolean($("#use-jinja") && $("#use-jinja").checked)})
       });
       const watch = setInterval(async () => {
         try {
@@ -1254,9 +1329,19 @@
     }
     async function streamAnswer(chat) {
       const preset = presets[activeModelName()] || {};
-      const messages = chat.messages.slice(0, -1).map((item) => ({role: item.role, content: item.prompt || item.content}));
+      const messages = chat.messages.slice(0, -1).map((item) => {
+        if (item.image) {
+          return {role: item.role, content: [{type: "text", text: item.prompt || item.content}, {type: "image_url", image_url: {url: item.image}}]};
+        }
+        return {role: item.role, content: item.prompt || item.content};
+      });
       if (preset.system) messages.unshift({role: "system", content: preset.system});
-      const body = {model: "local", messages, stream: true};
+      const picked = $("#prompt-pick") && $("#prompt-pick").value;
+      if (picked) messages.unshift({role: "system", content: picked});
+      const body = {model: ($("#chat-model") && $("#chat-model").value) || "local", messages, stream: true};
+      if ($("#use-tools") && $("#use-tools").checked) {
+        body.tools = [{type: "function", function: {name: "cluster_status", description: "статус кластера", parameters: {type: "object", properties: {}}}}];
+      }
       if (preset.temperature != null && preset.temperature !== "") body.temperature = Number(preset.temperature);
       if (preset.top_p != null && preset.top_p !== "") body.top_p = Number(preset.top_p);
       if (preset.max_tokens != null && preset.max_tokens !== "") body.max_tokens = Number(preset.max_tokens);
@@ -1297,6 +1382,9 @@
           try {
             const json = JSON.parse(payload);
             const delta = json.choices && json.choices[0] && json.choices[0].delta;
+            if (delta && delta.tool_calls) {
+              target.content += "\n[инструмент] " + JSON.stringify(delta.tool_calls);
+            }
             if (delta && delta.content) {
               if (!sawToken) { sawToken = true; target.stats.ttft_ms = performance.now() - started; }
               target.content += delta.content;
@@ -1341,7 +1429,18 @@
           sources = found.chunks || [];
         }
       }
-      chat.messages.push({role: "user", content: text, sources, prompt: content});
+      let image = "";
+      const imageFile = $("#chat-image") && $("#chat-image").files && $("#chat-image").files[0];
+      if (imageFile) {
+        image = await new Promise((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => resolve("");
+          reader.readAsDataURL(imageFile);
+        });
+      }
+      if ($("#chat-shared")) chat.shared = $("#chat-shared").checked;
+      chat.messages.push({role: "user", content: text, sources, prompt: content, image});
       chat.messages.push({role: "assistant", content: ""});
       if (chat.title === "Диалог") chat.title = text.slice(0, 32);
       $("#prompt").value = "";
@@ -1625,18 +1724,29 @@
     };
     const diagnoseNode = $("#diagnose-node");
     if (diagnoseNode) diagnoseNode.onclick = async () => {
-      const response = await fetch("/api/diagnose", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({host: "10.32.237.50", ping_ok: true, local: false})});
+      const name = ($("#diagnose-name") && $("#diagnose-name").value) || "";
+      const response = await fetch("/api/diagnose", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name})});
       const data = await response.json();
       const box = $("#diagnose-out");
-      if (box) box.textContent = (data.verdict || "") + "\n" + (data.commands || []).join("\n");
+      if (box) box.textContent = data.detail || ((data.name || "") + " " + (data.verdict || "") + "\n" + (data.notes || []).join("\n") + "\n" + (data.commands || []).join("\n"));
     };
     const catalogBtn = $("#catalog-btn");
     if (catalogBtn) catalogBtn.onclick = async () => {
       const response = await fetch("/api/catalog");
       const data = await response.json();
       const box = $("#catalog-box");
-      if (box) box.textContent = (data.models || []).map((item) => item.name + (item.fits ? " влезет" : " не влезет")).join("; ");
+      if (!box) return;
+      box.innerHTML = (data.models || []).map((item) => `<div>${esc(item.name)} ${item.fits ? "влезет" : "не влезет"} ${esc(item.where || "")} <button type="button" class="ghost" data-catalog="${esc(item.id)}">Скачать</button></div>`).join("") + "<div>" + esc((data.notes || []).join(" ")) + "</div><div id='catalog-job'></div>";
     };
+    const catalogBox = $("#catalog-box");
+    if (catalogBox) catalogBox.addEventListener("click", async (event) => {
+      const id = event.target.dataset && event.target.dataset.catalog;
+      if (!id) return;
+      const response = await fetch("/api/catalog/download", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({id})});
+      const data = await response.json();
+      const job = document.querySelector("#catalog-job");
+      if (job) job.textContent = data.detail || data.status || "";
+    });
     const draftCompare = $("#draft-compare");
     if (draftCompare) draftCompare.onclick = async () => {
       const response = await fetch("/api/draft/compare", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({draft: ($("#draft-path") && $("#draft-path").value) || ""})});
@@ -1646,6 +1756,125 @@
     };
     const backupBtn = $("#backup-btn");
     if (backupBtn) backupBtn.onclick = () => { window.location.href = "/api/backup"; };
+    const backupFile = $("#backup-file");
+    if (backupFile) backupFile.addEventListener("change", async () => {
+      const file = backupFile.files && backupFile.files[0];
+      if (!file) return;
+      const response = await fetch("/api/backup", {method: "POST", body: file});
+      const data = await response.json();
+      const box = $("#usage-box");
+      if (box) box.textContent = data.detail || data.status || "";
+    });
+    const userForm = $("#user-form");
+    if (userForm) userForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const response = await fetch("/api/admin/users", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name: $("#user-name").value, password: $("#user-pass").value, role: $("#user-role").value})});
+      const data = await response.json();
+      const box = $("#user-list");
+      if (box) box.textContent = (data.users || []).map((item) => item.name + " " + item.role).join(", ") || data.detail || "";
+    });
+    const userDelete = $("#user-delete");
+    if (userDelete) userDelete.onclick = async () => {
+      const name = $("#user-name").value;
+      if (!name || !confirm("Удалить пользователя " + name + "?")) return;
+      const response = await fetch("/api/admin/users/" + encodeURIComponent(name), {method: "DELETE"});
+      const data = await response.json();
+      const box = $("#user-list");
+      if (box) box.textContent = data.detail || (data.users || []).map((item) => item.name).join(", ");
+    };
+    const userDisable = $("#user-disable");
+    if (userDisable) userDisable.onclick = async () => {
+      await fetch("/api/admin/users", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name: $("#user-name").value, role: $("#user-role").value, disabled: true})});
+    };
+    const ownPass = $("#own-pass");
+    if (ownPass) ownPass.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const response = await fetch("/api/account/password", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name: $("#login-name").value || "admin", old: $("#own-old").value, new: $("#own-new").value})});
+      const data = await response.json();
+      const box = $("#usage-box");
+      if (box) box.textContent = data.detail || (data.ok ? "Пароль изменён" : "");
+    });
+    const limitForm = $("#limit-form");
+    if (limitForm) limitForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const response = await fetch("/api/admin/limits", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({kind: "user", name: $("#limit-name").value, requests_per_day: Number($("#limit-req").value), tokens_per_day: Number($("#limit-tok").value)})});
+      const data = await response.json();
+      const box = $("#usage-box");
+      if (box) box.textContent = JSON.stringify(data.usage || {});
+    });
+    const ragLink = $("#rag-link-form");
+    if (ragLink) ragLink.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const response = await fetch("/api/rag/link", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({url: $("#rag-url").value})});
+      const data = await response.json();
+      const box = $("#rag-link-box");
+      if (box) box.textContent = data.detail || "";
+    });
+    const promptLib = $("#prompt-lib");
+    if (promptLib) promptLib.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const response = await fetch("/api/prompts", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({title: $("#prompt-title").value, text: $("#prompt-text").value})});
+      const data = await response.json();
+      const box = $("#prompt-list");
+      if (box) box.textContent = (data.prompts || []).map((item) => item.title).join(", ");
+    });
+    const tgForm = $("#tg-form");
+    if (tgForm) tgForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const response = await fetch("/api/admin/telegram", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({enabled: $("#tg-on").checked, token: $("#tg-token").value, allowed: ($("#tg-allowed").value || "").split(",").map((item) => item.trim()).filter(Boolean)})});
+      const data = await response.json();
+      const box = $("#tg-box");
+      if (box) box.textContent = data.detail || "";
+    });
+    const side = $("#side-by-side");
+    if (side) side.onclick = async () => {
+      const response = await fetch("/api/compare-models", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({prompt: $("#prompt").value, left: $("#chat-model").value, right: $("#chat-model-b").value})});
+      const data = await response.json();
+      const box = $("#chat-msg");
+      if (box) box.textContent = data.detail || ((data.left && data.left.name) + ": " + (data.left && data.left.text) + " | " + (data.right && data.right.name) + ": " + (data.right && data.right.text));
+    };
+    const slotStart = $("#slot-start");
+    if (slotStart) slotStart.onclick = async () => {
+      const response = await fetch("/api/slots", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name: ($("#slot-path").value.split(/[\\/]/).pop()) || "модель", path: $("#slot-path").value})});
+      const data = await response.json();
+      const box = $("#slot-list");
+      if (box) box.textContent = data.detail || (data.slots || []).map((item) => item.name + " " + (item.reason || "")).join("; ");
+    };
+    const slotStop = $("#slot-stop");
+    if (slotStop) slotStop.onclick = async () => {
+      const name = ($("#slot-path").value.split(/[\\/]/).pop()) || "";
+      const response = await fetch("/api/slots", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({stop: true, name})});
+      const data = await response.json();
+      const box = $("#slot-list");
+      if (box) box.textContent = data.detail || "остановлено";
+    };
+    const whisperGet = $("#whisper-get");
+    if (whisperGet) whisperGet.onclick = async () => {
+      const response = await fetch("/api/whisper/download", {method: "POST"});
+      const data = await response.json();
+      const box = $("#tg-box");
+      if (box) box.textContent = data.detail || data.status || "";
+    };
+    fetch("/api/prompts").then((response) => response.json()).then((data) => {
+      const pick = $("#prompt-pick");
+      if (!pick) return;
+      pick.innerHTML = "<option value=''>без общей подсказки</option>" + (data.prompts || []).map((item) => `<option value="${esc(item.text)}">${esc(item.title)}</option>`).join("");
+    }).catch(() => {});
+    const mic = $("#mic");
+    if (mic) mic.onclick = async () => {
+      const response = await fetch("/api/transcribe?lang=ru", {method: "POST", body: new Blob()});
+      const data = await response.json();
+      if (data.text && $("#prompt")) $("#prompt").value = data.text;
+      else if ($("#chat-msg")) $("#chat-msg").textContent = data.detail || "";
+    };
+    fetch("/api/loras").then((response) => response.json()).then((data) => {
+      const pick = $("#lora-pick");
+      if (pick) pick.innerHTML = "<option value=''>без LoRA</option>" + (data.loras || []).map((item) => `<option value="${esc(item)}">${esc(item.split(/[\\/]/).pop())}</option>`).join("");
+    }).catch(() => {});
+    fetch("/api/metrics").then((response) => response.json()).then((data) => {
+      const box = $("#metrics-box");
+      if (box) box.textContent = "Точек графика: " + ((data.samples || []).length);
+    }).catch(() => {});
     const loginForm = $("#login-form");
     if (loginForm) loginForm.addEventListener("submit", async (event) => {
       event.preventDefault();

@@ -49,6 +49,9 @@ class StartBody(BaseModel):
     slot_save_path: str = ""
     restart: bool = False
     draft_path: str = ""
+    lora_path: str = ""
+    lora_scale: float | None = None
+    jinja: bool = False
 
 
 class PairBody(BaseModel):
@@ -155,7 +158,7 @@ def create_coordinator_app(
         allow_headers=["*"],
     )
 
-    user_writes = {"/api/login", "/api/logout", "/api/chats", "/api/presets", "/api/documents", "/api/documents/context", "/api/keys"}
+    user_writes = {"/api/login", "/api/logout", "/api/chats", "/api/presets", "/api/documents", "/api/documents/context", "/api/keys", "/api/account/password", "/api/prompts", "/api/transcribe", "/api/compare-models"}
 
     @app.middleware("http")
     async def dashboard_roles(request: Request, call_next):
@@ -395,34 +398,44 @@ def create_coordinator_app(
 
     @app.post("/api/diagnose")
     def diagnose(body: dict) -> dict:
-        from fast_aggregation.cluster.v10 import diagnose_node, wizard_commands
+        from fast_aggregation.coordinator.live import diagnose_live
 
-        host = str(body.get("host") or "10.32.237.50")
-        probe = {"host": host, "http_port": 47000, "rpc_port": 50052, "discovery_port": 45221, "ports": body.get("ports") or {}, "ping_ok": body.get("ping_ok", True), "version_mismatch": bool(body.get("version_mismatch")), "link_mbps": body.get("link_mbps"), "service_running": body.get("service_running", True), "local": bool(body.get("local"))}
-        result = diagnose_node(probe)
-        result["commands"] = wizard_commands(host)
-        return result
+        try:
+            return diagnose_live(service, str(body.get("name") or body.get("host") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/catalog")
     def catalog() -> dict:
-        from fast_aggregation.cluster.v10 import catalog_with_fit, load_catalog
+        from fast_aggregation.coordinator.live import catalog_view
 
-        rows = load_catalog(service.data_dir / "catalog.json")
-        usable = 0
-        for node in service.listed_nodes():
-            for gpu in ((node.get("resources") or {}).get("gpus") or []):
-                usable += int(gpu.get("vram_free_mb") or 0)
-        return {"models": catalog_with_fit(usable or 16000, rows)}
+        return catalog_view(service)
+
+    @app.post("/api/catalog/download")
+    def catalog_download(body: dict) -> dict:
+        from fast_aggregation.coordinator.live import download_catalog
+
+        try:
+            return download_catalog(service, str(body.get("id") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/slots")
+    def slots_get() -> dict:
+        from fast_aggregation.coordinator.live import slot_state
+
+        return slot_state(service)
 
     @app.post("/api/slots")
     def slots(body: dict) -> dict:
-        from fast_aggregation.cluster.v10 import slot_plan
+        from fast_aggregation.coordinator.live import start_model_slot, stop_model_slot
 
-        models = body.get("models") if isinstance(body.get("models"), list) else []
-        usable = float(body.get("usable_mib") or 16000)
-        plan = slot_plan(models, usable)
-        service._slots = plan
-        return plan
+        try:
+            if body.get("stop"):
+                return stop_model_slot(service, str(body.get("name") or ""))
+            return start_model_slot(service, str(body.get("name") or ""), str(body.get("path") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/backup")
     def backup_export() -> Response:
@@ -439,6 +452,15 @@ def create_coordinator_app(
             archive.writestr("manifest.json", json.dumps({"version": "1.0.0"}, ensure_ascii=False))
         return Response(content=buffer.getvalue(), media_type="application/zip", headers={"Content-Disposition": "attachment; filename=fastagg-backup.zip"})
 
+    @app.post("/api/backup")
+    async def backup_restore(request: Request) -> dict:
+        from fast_aggregation.coordinator.live import restore_backup
+
+        try:
+            return restore_backup(service, await request.body())
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/metrics")
     def metrics() -> dict:
         from fast_aggregation.cluster.v10 import downsample
@@ -447,7 +469,119 @@ def create_coordinator_app(
 
     @app.get("/api/rag/link")
     def rag_link() -> dict:
-        return {"alive": False, "detail": "Проверка RAG выключена, пока не задан адрес в настройках. Репозиторий RAG не меняется.", "embedding": "не проверялся", "rerank": "не проверялся"}
+        from fast_aggregation.coordinator.live import probe_rag
+
+        return probe_rag(service)
+
+    @app.post("/api/rag/link")
+    def rag_link_save(body: dict) -> dict:
+        from fast_aggregation.coordinator.live import save_rag_url
+
+        return save_rag_url(service, str(body.get("url") or ""))
+
+    @app.get("/api/admin/users")
+    def admin_users() -> dict:
+        from fast_aggregation.coordinator.live import admin_users as list_users
+
+        return list_users(service)
+
+    @app.post("/api/admin/users")
+    def admin_user_save(body: dict) -> dict:
+        from fast_aggregation.coordinator.live import admin_save_user
+
+        try:
+            disabled = body.get("disabled")
+            return admin_save_user(
+                service,
+                str(body.get("name") or ""),
+                password=str(body.get("password") or ""),
+                role=str(body.get("role") or "user"),
+                disabled=None if disabled is None else bool(disabled),
+            )
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/admin/users/{name}")
+    def admin_user_delete(name: str) -> dict:
+        from fast_aggregation.coordinator.live import admin_delete_user
+
+        try:
+            return admin_delete_user(service, name)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/account/password")
+    def own_password(body: dict) -> dict:
+        from fast_aggregation.coordinator.live import change_own_password
+
+        try:
+            return change_own_password(service, str(body.get("name") or "admin"), str(body.get("old") or ""), str(body.get("new") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/admin/limits")
+    def admin_limits(body: dict) -> dict:
+        from fast_aggregation.coordinator.live import quota_view, set_quota
+
+        if body.get("name"):
+            set_quota(service, str(body.get("kind") or "user"), str(body.get("name")), int(body.get("requests_per_day") or 0), int(body.get("tokens_per_day") or 0))
+        return quota_view(service)
+
+    @app.get("/api/loras")
+    def loras() -> dict:
+        from fast_aggregation.coordinator.live import lora_list
+
+        return {"loras": lora_list(service)}
+
+    @app.post("/api/whisper/download")
+    def whisper_download() -> dict:
+        from fast_aggregation.coordinator.live import download_whisper
+
+        try:
+            return download_whisper(service)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/whisper")
+    def whisper_job() -> dict:
+        return getattr(service, "_whisper_job", None) or {"status": "idle", "detail": "Распознавание ещё не скачивалось"}
+
+    @app.post("/api/transcribe")
+    async def transcribe(request: Request) -> dict:
+        from fast_aggregation.coordinator.live import transcribe as run_transcribe
+
+        try:
+            return run_transcribe(service, await request.body(), str(request.query_params.get("lang") or "ru"))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/compare-models")
+    def compare_models(body: dict) -> dict:
+        from fast_aggregation.coordinator.live import ask_slots
+
+        try:
+            return ask_slots(service, str(body.get("prompt") or ""), str(body.get("left") or ""), str(body.get("right") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/prompts")
+    def prompts_get() -> dict:
+        from fast_aggregation.coordinator.live import prompt_library
+
+        return {"prompts": prompt_library(service)}
+
+    @app.post("/api/prompts")
+    def prompts_save(body: dict) -> dict:
+        from fast_aggregation.coordinator.live import save_prompt
+
+        return {"prompts": save_prompt(service, str(body.get("title") or ""), str(body.get("text") or ""))}
+
+    @app.post("/api/admin/telegram")
+    def telegram_save(body: dict) -> dict:
+        from fast_aggregation.coordinator.live import save_telegram, telegram_tick
+
+        save_telegram(service, bool(body.get("enabled")), str(body.get("token") or ""), list(body.get("allowed") or []))
+        return telegram_tick(service)
 
     @app.post("/api/draft/compare")
     def draft_compare(body: dict) -> dict:
@@ -718,6 +852,9 @@ def create_coordinator_app(
                 slot_save_path=body.slot_save_path or None,
                 restart=bool(body.restart),
                 draft_path=body.draft_path or None,
+                lora_path=body.lora_path or None,
+                lora_scale=body.lora_scale,
+                jinja=bool(body.jinja),
             )
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -819,7 +956,39 @@ def create_coordinator_app(
                     "data": [{"object": "embedding", "index": index, "embedding": vector} for index, vector in enumerate(vectors)],
                 }
             )
-        if service.phase != "running":
+        import json
+
+        body_peek = await request.body()
+        model_name = ""
+        token_guess = 256
+        parsed: dict = {}
+        if body_peek:
+            try:
+                parsed = json.loads(body_peek)
+                model_name = str(parsed.get("model") or "")
+                token_guess = int(parsed.get("max_tokens") or 256)
+            except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
+                parsed = {}
+        from fast_aggregation.coordinator.live import enforce_quota, image_gate, slot_port
+
+        identities = []
+        header = request.headers.get("authorization") or ""
+        if header.lower().startswith("bearer "):
+            identities.append(header.split(" ", 1)[1].strip()[:12])
+        cookie = request.cookies.get("fastagg_session") or ""
+        actor = (getattr(service, "_sessions", {}) or {}).get(cookie) or {}
+        if actor.get("name"):
+            identities.append(str(actor["name"]))
+        if path in {"chat/completions", "completions"}:
+            for identity in identities:
+                denied = enforce_quota(service, identity, token_guess)
+                if denied:
+                    raise HTTPException(status_code=429, detail=denied)
+            blocked = image_gate(service, parsed if isinstance(parsed, dict) else {})
+            if blocked:
+                raise HTTPException(status_code=400, detail=blocked)
+        chosen_port = slot_port(service, model_name)
+        if service.phase != "running" and chosen_port is None:
             raise HTTPException(
                 status_code=503,
                 detail="Кластер не запущен. На вкладке «Модели» выберите локальный GGUF и нажмите «Запустить».",
@@ -844,8 +1013,8 @@ def create_coordinator_app(
             replica_id = str(replica["node_id"])
             url = f"http://{replica['host']}:{replica['port']}/v1/{path}"
         else:
-            url = f"http://127.0.0.1:{service.engine_port}/v1/{path}"
-        body = await request.body()
+            url = f"http://127.0.0.1:{chosen_port or service.engine_port}/v1/{path}"
+        body = body_peek
         if path in {"chat/completions", "completions"} and body:
             body = _with_prompt_cache(body)
         headers = {

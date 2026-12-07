@@ -62,6 +62,9 @@ def warmup_plan(nodes: list[dict]) -> list[dict]:
 
     rows = []
     for node in nodes:
+        if node.get("skip"):
+            rows.append({"name": str(node.get("name") or "узел"), "status": str(node["skip"]), "percent": 0, "need_mb": 0, "eta_sec": 0})
+            continue
         share = float(node.get("share") or 0)
         need = max(0.0, float(node.get("weight_mb") or 0)) * share
         name = str(node.get("name") or "узел")
