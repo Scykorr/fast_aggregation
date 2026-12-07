@@ -98,7 +98,7 @@
       <div id="active-model" class="muted"></div>
       <div class="muted">Локальный кластер. Интерфейс не ходит в интернет.</div>
     </div>
-    <div>Состояние: <span id="phase" class="phase">…</span><div id="pair" class="muted"></div><div id="deploy-box" hidden></div></div>
+      <div>Состояние: <span id="phase" class="phase">…</span><div id="pair" class="muted"></div><div id="watch-banner" class="warn" hidden></div><div id="deploy-box" hidden></div></div>
   </header>
   <nav>
     <button type="button" data-tab="overview" class="active">Обзор</button>
@@ -160,6 +160,25 @@
         <h2>Журнал llama-server</h2>
         <pre id="log">Процесс ещё не запускался.</pre>
       </section>
+      <section>
+        <h2>Журналы</h2>
+        <form id="log-form">
+          <label>Машина<input id="log-name" placeholder="координатор" /></label>
+          <label>Роль
+            <select id="log-role">
+              <option value="llama">llama-server</option>
+              <option value="rpc">rpc-server</option>
+              <option value="embedding">эмбеддинги</option>
+              <option value="rerank">реранкер</option>
+            </select>
+          </label>
+          <label>Только ошибки<input id="log-errors" type="checkbox" /></label>
+          <button type="submit" class="ghost">Показать</button>
+          <button type="button" id="log-copy" class="ghost">Копировать</button>
+          <button type="button" id="log-download" class="ghost">Скачать</button>
+        </form>
+        <pre id="role-log"></pre>
+      </section>
     </div>
     <div id="nodes" class="panel">
       <section>
@@ -210,6 +229,13 @@
             </select>
           </label>
           <p class="muted">Одна машина быстрее для одного диалога. Разрез нужен, когда модель не влезает в одну карту. Копии дают больше одновременных запросов; пока поднимается одна копия, если файл модели есть только на координаторе.</p>
+          <p id="ctx-hint" class="muted"></p>
+          <button type="button" id="auto-ctx" class="ghost">Подобрать контекст</button>
+          <label>Черновик<input id="draft-path" placeholder="маленький GGUF той же семьи" /></label>
+          <p id="draft-warn" class="warn"></p>
+          <button type="button" id="prepare-nodes" class="ghost">Подготовить узлы</button>
+          <label>Когда<input id="prepare-when" placeholder="23:00" /></label>
+          <div id="prepare-box" class="muted"></div>
           <p id="kv-hint" class="muted"></p>
           <p><button type="button" id="compare-modes" class="ghost">Сравнить разделение и копии</button></p>
           <div id="mode-compare" class="muted"></div>
@@ -413,14 +439,24 @@
       const mismatches = (state.nodes || []).filter((node) => node.version_mismatch);
       const warn = $("#version-warn");
       warn.hidden = mismatches.length === 0;
-      warn.textContent = mismatches.map((node) => (node.name || node.node_id) + ": " + (node.version_detail || "другая версия")).join(" · ");
+      warn.textContent = mismatches.map((node) => (node.label || node.name || node.host || "узел") + ": " + (node.version_detail || "другая версия")).join(" · ");
+      const watch = $("#watch-banner");
+      if (watch) {
+        const text = (state.watchdog && state.watchdog.banner) || "";
+        watch.hidden = !text;
+        watch.textContent = text;
+      }
+      const prep = $("#prepare-box");
+      if (prep && state.prepare && state.prepare.rows) {
+        prep.textContent = state.prepare.rows.map((row) => row.name + ": " + row.status).join("; ");
+      }
       const deployBox = $("#deploy-box");
       const deploy = state.deploy;
       if (deployBox) {
         if (deploy && deploy.stage && deploy.stage !== "idle") {
           deployBox.hidden = false;
           const pct = deploy.percent == null ? 0 : deploy.percent;
-          const nodes = (deploy.nodes || []).map((item) => esc(item.name || item.node_id) + " " + esc(item.status || "")).join(", ");
+          const nodes = (deploy.nodes || []).map((item) => esc(item.name || "") + " " + esc(item.status || "")).join(", ");
           deployBox.innerHTML = "<div>" + esc(deploy.label || "") + (deploy.detail ? " — " + esc(deploy.detail) : "") + "</div>"
             + "<div class='bar'><span style='width:" + pct + "%'></span></div>"
             + (nodes ? "<div class='muted'>" + nodes + "</div>" : "");
@@ -1091,7 +1127,7 @@
       const response = await fetch(switching ? "/api/cluster/switch" : "/api/cluster/start", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({model_path: path, ctx_size: Number($("#ctx").value) || 4096, allow_cpu: $("#allow-cpu").checked, parallel: 1, reserve_mb: 512, cache_type: ($("#kv-cache") && $("#kv-cache").value) || "f16", placement: ($("#placement") && $("#placement").value) || "auto", restart: event.target.dataset.restart === "1"})
+        body: JSON.stringify({model_path: path, ctx_size: Number($("#ctx").value) || 4096, allow_cpu: $("#allow-cpu").checked, parallel: 1, reserve_mb: 512, cache_type: ($("#kv-cache") && $("#kv-cache").value) || "f16", placement: ($("#placement") && $("#placement").value) || "auto", restart: event.target.dataset.restart === "1", draft_path: ($("#draft-path") && $("#draft-path").value) || ""})
       });
       const watch = setInterval(async () => {
         try {
@@ -1510,6 +1546,60 @@
       const response = await fetch("/api/updates/check", {method: "POST"});
       state.cluster_update = await response.json();
       renderClusterUpdate();
+    };
+    const autoCtx = $("#auto-ctx");
+    if (autoCtx) autoCtx.onclick = async () => {
+      const file = (models[0] && models[0].path) || "";
+      const response = await fetch("/api/context", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({path: file, cache: ($("#kv-cache") && $("#kv-cache").value) || "f16"})});
+      const data = await response.json();
+      if (data.ctx) $("#ctx").value = data.ctx;
+      const hint = $("#ctx-hint");
+      if (hint) hint.textContent = data.explanation || data.detail || "";
+    };
+    const prepareBtn = $("#prepare-nodes");
+    if (prepareBtn) prepareBtn.onclick = async () => {
+      const file = (models[0] && models[0].path) || "";
+      const response = await fetch("/api/prepare", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({path: file, when: ($("#prepare-when") && $("#prepare-when").value) || ""})});
+      const data = await response.json();
+      const box = $("#prepare-box");
+      if (box) box.textContent = data.detail || (data.rows || []).map((row) => row.name + ": " + row.status).join("; ");
+    };
+    const draftInput = $("#draft-path");
+    if (draftInput) draftInput.addEventListener("change", () => {
+      const main = (models[0] && models[0].name) || "";
+      const draft = draftInput.value || "";
+      const warn = $("#draft-warn");
+      if (!warn) return;
+      const left = main.toLowerCase().replace(/q[0-9].*/, "");
+      const right = draft.toLowerCase().replace(/q[0-9].*/, "");
+      warn.textContent = left && right && left.slice(0, 6) !== right.slice(0, 6) ? "Похоже на другой токенизатор. llama-server может отвергнуть черновик." : "";
+    });
+    async function loadLogs() {
+      const name = ($("#log-name") && $("#log-name").value) || "";
+      const role = ($("#log-role") && $("#log-role").value) || "llama";
+      const errors = $("#log-errors") && $("#log-errors").checked ? 1 : 0;
+      const response = await fetch("/api/logs?name=" + encodeURIComponent(name) + "&role=" + encodeURIComponent(role) + "&errors=" + errors);
+      const data = await response.json();
+      const box = $("#role-log");
+      if (box) box.textContent = data.detail || (data.lines || []).join("\n");
+    }
+    const logForm = $("#log-form");
+    if (logForm) logForm.addEventListener("submit", async (event) => { event.preventDefault(); await loadLogs(); });
+    setInterval(() => { if ($("#log-errors") && document.querySelector("#overview.panel.on")) loadLogs().catch(() => {}); }, 2000);
+    const logCopy = $("#log-copy");
+    if (logCopy) logCopy.onclick = async () => {
+      const text = ($("#role-log") && $("#role-log").textContent) || "";
+      try { await navigator.clipboard.writeText(text); logCopy.textContent = "Скопировано"; }
+      catch (error) { logCopy.textContent = "Не скопировано"; }
+    };
+    const logDownload = $("#log-download");
+    if (logDownload) logDownload.onclick = () => {
+      const text = ($("#role-log") && $("#role-log").textContent) || "";
+      const blob = new Blob([text], {type: "text/plain"});
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = "fastagg-log.txt";
+      link.click();
     };
     const cancelUpdate = $("#cancel-update");
     if (cancelUpdate) cancelUpdate.onclick = async () => {

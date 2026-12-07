@@ -931,6 +931,179 @@ class CoordinatorService:
     def clear_node_rpc_cache(self, name: str) -> dict:
         return self._push_rpc_cache(name, "clear")
 
+    def suggest_context(self, path: str, *, cache: str = "f16", parallel: int = 1, allow_cpu: bool = False, reserve_mb: int = 512) -> dict:
+        from fast_aggregation.cluster.fit import kv_bytes_per_token, read_gguf_metadata
+        from fast_aggregation.cluster.launch_extras import largest_context
+
+        file = Path(path)
+        weight = file.stat().st_size / (1024 * 1024) if file.is_file() else 0
+        try:
+            meta = read_gguf_metadata(file) if file.is_file() else {}
+        except (OSError, ValueError):
+            meta = {}
+        per = kv_bytes_per_token(meta, cache)
+        plan = self.preview_plan(allow_cpu=allow_cpu, reserve_mb=reserve_mb, need_mb=weight or None)
+        usable = sum(device.memory_mb for device in plan.devices)
+        return largest_context(usable_mib=usable, weight_mib=weight, bytes_per_token=per, parallel=parallel)
+
+    def prepare_nodes(self, model_path: str, when: str = "") -> dict:
+        from fast_aggregation.cluster.fit import estimate_need
+        from fast_aggregation.cluster.launch_extras import warmup_plan
+
+        need = estimate_need(model_path, ctx_size=4096, parallel=1)
+        weight = need.weight_mb if need else 0
+        plan = self.preview_plan(allow_cpu=False, reserve_mb=512, need_mb=weight or None)
+        parts = []
+        seen: set[str] = set()
+        for device in plan.devices:
+            if device.node_id in seen:
+                continue
+            seen.add(device.node_id)
+            share = sum(item.share for item in plan.devices if item.node_id == device.node_id)
+            tracked = self.registry.get(device.node_id)
+            cache = tracked.rpc_cache if tracked is not None and isinstance(tracked.rpc_cache, dict) else {}
+            parts.append(
+                {
+                    "name": device.node_name,
+                    "share": share,
+                    "weight_mb": weight,
+                    "bandwidth_mbps": tracked.bandwidth_mbps if tracked is not None else None,
+                    "cache_mb": cache.get("size_mb") or 0,
+                    "free_mb": cache.get("free_mb"),
+                }
+            )
+        rows = warmup_plan(parts)
+        job = {"model": Path(model_path).name, "when": (when or "").strip(), "rows": rows, "status": "scheduled" if (when or "").strip() else "ready"}
+        self._prepare_job = job
+        if job["when"]:
+            import json
+
+            (self.data_dir / "prepare.json").write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        return job
+
+    def read_logs(self, name: str, role: str, *, errors_only: bool = False) -> dict:
+        from fast_aggregation.cluster.identity import resolve_node
+        from fast_aggregation.cluster.launch_extras import filter_log_lines
+
+        role_name = (role or "llama").strip().lower()
+        files = {
+            "llama": self.data_dir / "logs" / "llama-server.log",
+            "rpc": self.data_dir / "logs" / "rpc-server.log",
+            "embedding": self.data_dir / "logs" / "aux-embedding.log",
+            "rerank": self.data_dir / "logs" / "aux-rerank.log",
+        }
+        target = (name or "").strip()
+        own = ""
+        if self.node is not None:
+            own = self.node.settings.name
+        local = not target or target in {own, "координатор", "coordinator"}
+        lines: list[str] = []
+        if local and self.node is not None and role_name in {"rpc", "embedding", "rerank"}:
+            path = self.node.settings.data_dir / "logs" / files[role_name].name
+            lines = _read_log_tail(path)
+        elif local:
+            lines = _read_log_tail(files.get(role_name, files["llama"]))
+        else:
+            found = resolve_node(self.registry.cluster_nodes(), target)
+            if found is None:
+                raise FastAggError("Узел не найден. Выберите его по имени компьютера.")
+            progress = getattr(self.client, "read_logs", None)
+            if progress is None:
+                raise FastAggError(f"{found.name} ещё не отдаёт журнал. Обновите узел.")
+            try:
+                payload = progress(found.host, found.http_port, role_name, errors_only)
+            except FastAggError as exc:
+                if "404" in str(exc):
+                    raise FastAggError(f"{found.name} ещё не отдаёт журнал. Обновите узел.") from exc
+                raise
+            lines = list((payload or {}).get("lines") or [])
+        return {"name": target or own or "координатор", "role": role_name, "lines": filter_log_lines(lines, errors_only=errors_only)}
+
+    def watchdog_view(self) -> dict:
+        return {
+            "banner": getattr(self, "_watch_banner", "") or "",
+            "history": list(getattr(self, "_watch_history", []) or [])[-20:],
+        }
+
+    def _watchdog(self) -> None:
+        import time
+
+        from fast_aggregation.cluster.launch_extras import watchdog_delay
+
+        if getattr(self, "_user_stop", False) or self.phase != "running":
+            return
+        now = time.time()
+        if now < float(getattr(self, "_watch_not_before", 0) or 0):
+            return
+        dead: list[str] = []
+        if self.engine is not None and not self.engine.running():
+            dead.append("llama-server")
+        if self.node is not None:
+            proc = self.node._process
+            if proc is not None and not proc.running():
+                dead.append("rpc-server")
+            for role, item in (getattr(self.node, "_aux", {}) or {}).items():
+                process = item.get("process") if isinstance(item, dict) else None
+                if process is not None and not process.running():
+                    dead.append(role)
+        if not dead:
+            self._watch_attempts = 0
+            return
+        attempt = int(getattr(self, "_watch_attempts", 0) or 0) + 1
+        self._watch_attempts = attempt
+        delay = watchdog_delay(attempt)
+        self._watch_not_before = now + delay
+        text = f"{', '.join(dead)} остановился. Повтор {attempt} через {int(delay)} с."
+        if attempt > 3:
+            text = f"{', '.join(dead)} остановился. Лимит повторов исчерпан."
+        self._watch_banner = text
+        history = list(getattr(self, "_watch_history", []) or [])
+        history.append({"text": text, "attempt": attempt})
+        self._watch_history = history[-20:]
+        if attempt > 3 or "llama-server" not in dead or not self._launch:
+            return
+        launch = dict(self._launch)
+        try:
+            self.start_cluster(
+                model_path=launch.get("model_path"),
+                hf_repo=launch.get("hf_repo"),
+                ctx_size=launch.get("ctx_size"),
+                parallel=int(launch.get("parallel") or 1),
+                allow_cpu=bool(launch.get("allow_cpu")),
+                reserve_mb=int(launch.get("reserve_mb") or 512),
+                cache_type=str(launch.get("cache_type") or "f16"),
+                cache_reuse=int(launch.get("cache_reuse") or 256),
+                slot_save_path=launch.get("slot_save_path") or None,
+                placement=str(launch.get("placement") or "auto"),
+                restart=True,
+                draft_path=launch.get("draft_path") or None,
+            )
+        except FastAggError as exc:
+            self._watch_banner = str(exc)
+
+    def _maybe_run_scheduled_prepare(self) -> None:
+        import json
+        from datetime import datetime
+
+        path = self.data_dir / "prepare.json"
+        if not path.is_file():
+            return
+        try:
+            job = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        when = str(job.get("when") or "")
+        if len(when) < 4 or ":" not in when:
+            return
+        now = datetime.now().strftime("%H:%M")
+        today = datetime.now().strftime("%Y-%m-%d")
+        if now != when or job.get("ran_on") == today:
+            return
+        job["ran_on"] = today
+        job["status"] = "started"
+        path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        self._prepare_job = job
+
     def wake_node(self, node_id: str, automatic: bool = False) -> dict:
         tracked = self.registry.get(node_id)
         if tracked is None:
@@ -1659,6 +1832,7 @@ class CoordinatorService:
         slot_save_path: str | None = None,
         placement: str = "auto",
         restart: bool = False,
+        draft_path: str | None = None,
     ) -> dict:
         with self._lock:
             if self.phase in {"starting", "stopping"}:
@@ -1669,6 +1843,7 @@ class CoordinatorService:
                 if same:
                     raise FastAggError("Модель уже запущена. Нажмите «Перезапустить», чтобы поднять её заново.")
                 raise FastAggError("Кластер уже запущен. Сначала остановите его.")
+            self._user_stop = False
             self.phase = "starting"
             self.error = None
             self._started_remote = []
@@ -1740,6 +1915,7 @@ class CoordinatorService:
                     "cache_reuse": cache_reuse or 256,
                     "slot_save_path": slot_save_path or "",
                     "placement": placement or "auto",
+                    "draft_path": draft_path or "",
                 }
                 self._persisted_llm = dict(self._launch)
                 self._save_persisted()
@@ -1766,6 +1942,7 @@ class CoordinatorService:
                     cache_type=str(self._launch.get("cache_type") or "f16"),
                     cache_reuse=int(self._launch.get("cache_reuse") or 256),
                     slot_save_path=self._launch.get("slot_save_path") or None,
+                    draft_path=self._launch.get("draft_path") or None,
                 )
                 log_path = self.data_dir / "logs" / "llama-server.log"
                 process = self._process_factory(argv, binary.parent, log_path)
@@ -1850,6 +2027,7 @@ class CoordinatorService:
             return self.state()
 
     def _stop_unlocked(self, *, keep_launch: bool = False) -> None:
+        self._user_stop = True
         self.phase = "stopping"
         run = getattr(self, "_bench", None)
         if run is not None:
@@ -1902,6 +2080,8 @@ class CoordinatorService:
             "program_update": self.program_update_status(),
             "cluster_update": self.cluster_update_view(),
             "cluster_panel": self.cluster_panel(),
+            "watchdog": self.watchdog_view(),
+            "prepare": getattr(self, "_prepare_job", None),
             "mode_compare": getattr(self, "_mode_compare", None),
             "documents": self.documents_view(),
             "route_warnings": self._route_warnings(),
@@ -2586,27 +2766,37 @@ class CoordinatorService:
         detail += f", {speed_text}{eta}"
         if mbps:
             detail += f", канал {mbps:.0f} Мбит/с"
+        from fast_aggregation.cluster.launch_extras import cache_hit_from_log, node_transfer_rows
+
         nodes = []
         plan = self.plan
         if plan is not None:
             local = self.node.settings.node_id if self.node is not None else None
+            log_text = "\n".join((self.engine.tail(40) if self.engine is not None else []))
+            parts = []
             seen: set[str] = set()
             for device in plan.devices:
                 if device.node_id in seen:
                     continue
                 seen.add(device.node_id)
                 share = sum(item.share for item in plan.devices if item.node_id == device.node_id)
-                piece = sent_total * share
-                goal = weight * share
-                if device.node_id == local:
-                    status = "локально"
-                else:
-                    status = f"{piece / (1024 * 1024):.0f}"
-                    if goal:
-                        status += f"/{goal / (1024 * 1024):.0f} МиБ"
-                    else:
-                        status += " МиБ"
-                nodes.append({"node_id": device.node_id, "name": device.node_name, "status": status})
+                tracked = self.registry.get(device.node_id)
+                cache_mb = 0.0
+                if tracked is not None and isinstance(tracked.rpc_cache, dict):
+                    cache_mb = float(tracked.rpc_cache.get("size_mb") or 0)
+                parts.append(
+                    {
+                        "name": device.node_name,
+                        "share": share,
+                        "cache_bytes": cache_mb * 1024 * 1024,
+                        "cache_hit": device.node_id != local and cache_hit_from_log(log_text),
+                        "local": device.node_id == local,
+                    }
+                )
+            rows = node_transfer_rows(weight, sent_total, parts, elapsed_sec=elapsed)
+            for part, row in zip(parts, rows):
+                status = "локально " + row["status"] if part.get("local") else row["status"]
+                nodes.append({"name": row["name"], "status": status, "percent": row["percent"], "cache_hit": row["cache_hit"]})
         self._set_deploy("load", "Передача весов на узлы", percent, detail=detail, nodes=nodes)
 
     def _wait_until_healthy(self) -> bool:
@@ -3503,6 +3693,8 @@ class CoordinatorService:
             self.registry.expire(keep={self.node.settings.node_id})
         else:
             self.registry.expire()
+        self._watchdog()
+        self._maybe_run_scheduled_prepare()
         solo = solo_mode(self.link_mode())
         for node in self.registry.cluster_nodes():
             if self.node is not None and node.node_id == self.node.settings.node_id:
@@ -3775,6 +3967,16 @@ def parse_address(value: str) -> tuple[str, int]:
     if not host or port is None or not (1 <= port <= 65535):
         raise FastAggError("Адрес нужен в виде host:port")
     return host, port
+
+
+def _read_log_tail(path: Path, limit: int = 200) -> list[str]:
+    if not path.is_file():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return lines[-limit:]
 
 
 def _default_process(argv: list[str], cwd: Path | None, log_path: Path) -> ManagedProcess:

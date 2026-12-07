@@ -120,6 +120,15 @@ class HttpNodeClient:
 
         raise FastAggError(errors[-1] if errors else f"Нет связи с узлом {host}:{port}")
 
+    def read_logs(self, host: str, port: int, role: str, errors_only: bool = False) -> dict:
+        return self._request_path(
+            "GET",
+            host,
+            port,
+            f"/v1/logs?role={role}&errors={1 if errors_only else 0}",
+            timeout=5,
+        )
+
     def program_progress(self, host: str, port: int) -> dict | None:
         from fast_aggregation.errors import FastAggError
 

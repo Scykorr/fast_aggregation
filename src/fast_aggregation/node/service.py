@@ -527,6 +527,24 @@ class NodeService:
         subprocess.Popen(silent_install_argv(dest))
         return {"status": "installing", "version": full_version()}
 
+    def read_logs(self, role: str, *, errors_only: bool = False) -> dict:
+        from fast_aggregation.cluster.launch_extras import filter_log_lines
+
+        names = {
+            "rpc": "rpc-server.log",
+            "embedding": "aux-embedding.log",
+            "rerank": "aux-rerank.log",
+            "llama": "replica.log",
+        }
+        path = self.settings.data_dir / "logs" / names.get(role, "rpc-server.log")
+        lines: list[str] = []
+        if path.is_file():
+            try:
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                lines = []
+        return {"role": role, "lines": filter_log_lines(lines, errors_only=errors_only)}
+
     def program_progress(self) -> dict:
         current = getattr(self, "_program_progress", None)
         if not isinstance(current, dict):

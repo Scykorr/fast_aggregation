@@ -223,6 +223,11 @@ def create_node_app(
         size = max(1, min(int(nbytes), 8 * 1024 * 1024))
         return Response(content=b"\0" * size, media_type="application/octet-stream")
 
+    @app.get("/v1/logs")
+    def logs(request: Request, role: str = "rpc", errors: int = 0) -> dict:
+        guard(request)
+        return service.read_logs(role, errors_only=bool(errors))
+
     @app.get("/v1/program/progress")
     def program_progress(request: Request) -> dict:
         guard(request)

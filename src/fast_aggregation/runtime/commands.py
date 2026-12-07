@@ -43,6 +43,8 @@ def llama_server_argv(
     cache_type: str = "f16",
     cache_reuse: int = 256,
     slot_save_path: str | None = None,
+    draft_path: str | None = None,
+    draft_max: int = 8,
 ) -> list[str]:
     if not model_path and not hf_repo:
         raise ValueError("Нужен путь к GGUF или репозиторий Hugging Face")
@@ -90,6 +92,8 @@ def llama_server_argv(
         argv.extend(["--cache-reuse", str(int(cache_reuse))])
     if slot_save_path:
         argv.extend(["--slot-save-path", slot_save_path])
+    if draft_path:
+        argv.extend(["--model-draft", draft_path, "--draft-max", str(max(1, int(draft_max or 8)))])
     return argv
 
 

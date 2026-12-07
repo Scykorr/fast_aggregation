@@ -48,6 +48,7 @@ class StartBody(BaseModel):
     placement: str = "auto"
     slot_save_path: str = ""
     restart: bool = False
+    draft_path: str = ""
 
 
 class PairBody(BaseModel):
@@ -321,6 +322,33 @@ def create_coordinator_app(
     def keys_revoke(key_id: str) -> dict:
         return service.revoke_api_key(key_id)
 
+    @app.post("/api/context")
+    def context_hint(body: dict) -> dict:
+        try:
+            return service.suggest_context(
+                str(body.get("path") or ""),
+                cache=str(body.get("cache") or "f16"),
+                parallel=int(body.get("parallel") or 1),
+                allow_cpu=bool(body.get("allow_cpu")),
+                reserve_mb=int(body.get("reserve_mb") or 512),
+            )
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/prepare")
+    def prepare(body: dict) -> dict:
+        try:
+            return service.prepare_nodes(str(body.get("path") or ""), str(body.get("when") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/logs")
+    def logs(name: str = "", role: str = "llama", errors: int = 0) -> dict:
+        try:
+            return service.read_logs(name, role, errors_only=bool(errors))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/bench/modes")
     def bench_modes() -> dict:
         return service.compare_placement_modes()
@@ -582,6 +610,7 @@ def create_coordinator_app(
                 placement=body.placement or "auto",
                 slot_save_path=body.slot_save_path or None,
                 restart=bool(body.restart),
+                draft_path=body.draft_path or None,
             )
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
