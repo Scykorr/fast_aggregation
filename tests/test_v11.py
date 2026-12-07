@@ -35,12 +35,13 @@ def _device(name, memory, kind="gpu", node="n"):
 
 
 def test_moe_and_split_follow_the_weaker_card():
-    assert detect_moe("mixtral-8x7b.gguf", {}) is True
+    assert detect_moe("mixtral-8x7b.gguf", {}) is False
     assert detect_moe("qwen.gguf", {"expert_count": 8}) is True
     assert detect_moe("qwen.gguf", {}) is False
     plan = PlacementPlan(devices=[_device("RTX 5060 Ti", 16000, node="strong"), _device("RTX 3050", 3500, node="laptop")])
-    rules = moe_override(plan, True, True)
+    rules = moe_override(plan, True, True, ["CPU", "RPC0[10.0.0.2:50052]"])
     assert rules and rules[0].endswith("=CPU")
+    assert moe_override(plan, False, True, ["CPU", "RPC0[10.0.0.2:50052]"]) == []
     tuned = tune_split(
         [
             {"name": "RTX 5060 Ti", "node_name": "strong-pc", "memory_mb": 16000, "kind": "gpu"},

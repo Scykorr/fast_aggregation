@@ -450,5 +450,8 @@
   "Лимит питания пропущен: нет видеокарты, кластер работает дальше.": "The power limit was skipped: there is no GPU. The cluster keeps running.",
   "Tesseract и языки rus+eng лежат в папке данных.": "Tesseract and the rus+eng languages are in the data folder.",
   "Недостаточно прав": "Not enough rights",
+  "Флаг -ot не подошёл к буферам llama-server. Модель запущена без выгрузки экспертов.": "The -ot flag did not match llama-server buffers. The model started without expert offload.",
+  "Эксперты MoE уходят на CPU, чтобы слабая карта не остановила кластер.": "MoE experts go to the CPU so a weak card does not stall the cluster.",
+  "MoE найден, выгрузка экспертов выключена.": "MoE was found, expert offload is off.",
   "Одна машина быстрее для одного диалога. Разрез нужен, когда модель не влезает в одну карту. Копии дают больше одновременных запросов; пока поднимается одна копия, если файл модели есть только на координаторе.": "One machine is faster for a single chat. A split is for a model that does not fit on one card. Copies serve more people at once; one copy comes up first if the file exists only on the coordinator."
 }

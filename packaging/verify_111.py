@@ -82,6 +82,14 @@ def verify_llama(folder: Path) -> None:
     from fast_aggregation.cluster.fetchfile import download_resume
 
     exe = _cpu_server(folder)
+    import subprocess
+
+    help_run = subprocess.run([str(exe), "--help"], capture_output=True, text=True, timeout=30)
+    help_text = (help_run.stdout or "") + (help_run.stderr or "")
+    for flag in ("--model", "--port", "--ctx-size", "--gpu-layers", "--cache-reuse", "--parallel", "--jinja"):
+        if flag not in help_text:
+            raise SystemExit(f"llama-server --help не содержит {flag}")
+    print("help-ok")
     model = folder / "stories260K.gguf"
     download_resume(
         "https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf",

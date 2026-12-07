@@ -14,14 +14,60 @@ from fast_aggregation.errors import FastAggError
 
 
 EXPERT_PATTERN = r"blk\.[0-9]+\.ffn_(gate|up|down)_exps\.weight"
+_BUFFER_TOKEN = re.compile(r"CPU|CUDA\d+|RPC\d+\[[^\]]+\]")
 
 
 def detect_moe(name: str, metadata: dict | None = None) -> bool:
+    """Только заголовок GGUF. Имя файла само по себе MoE не включает."""
+
     meta = metadata or {}
-    if int(meta.get("expert_count") or 0) > 1:
-        return True
-    text = (name or "").lower()
-    return any(token in text for token in ("moe", "mixtral", "qwen3-30b", "qwen2-moe", "expert"))
+    try:
+        return int(meta.get("expert_count") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def parse_buffer_types(text: str) -> list[str]:
+    """Строка llama-server: Available buffer types: CPU RPC0[host:port] RPC1[host:port]."""
+
+    match = re.search(r"Available buffer types:\s*(.+)", text or "", re.IGNORECASE)
+    chunk = match.group(1) if match else ""
+    found: list[str] = []
+    for token in _BUFFER_TOKEN.findall(chunk):
+        if token not in found:
+            found.append(token)
+    return found
+
+
+def rpc_buffer_names(endpoints: list[str]) -> list[str]:
+    names = ["CPU"]
+    for index, endpoint in enumerate(endpoints):
+        if endpoint:
+            names.append(f"RPC{index}[{endpoint}]")
+    return names
+
+
+def moe_override(plan, enabled: bool, detected: bool, buffers: list[str] | None = None) -> list[str]:
+    """Цель -ot только из реальных буферов. Голое RPC0 и CUDA0 не отправляются."""
+
+    if not enabled or not detected:
+        return []
+    names = list(buffers or [])
+    if not names and plan is not None:
+        from fast_aggregation.runtime.commands import plan_rpc_endpoints
+
+        names = rpc_buffer_names(plan_rpc_endpoints(plan))
+    if "CPU" not in names:
+        return []
+    rpc = [item for item in names if item.startswith("RPC")]
+    if not rpc:
+        return []
+    return [f"{EXPERT_PATTERN}=CPU"]
+
+
+def ot_argument_error(text: str) -> bool:
+    low = (text or "").lower()
+    return "unknown buffer type" in low or 'argument "-ot"' in low or "argument '-ot'" in low or "error while handling argument \"-ot\"" in low
 
 
 def generation_factor(gpu_name: str) -> float:
@@ -84,20 +130,6 @@ def apply_tuned_weights(plan, samples: list[dict] | None = None) -> list[str]:
         device.weight = weight
         device.share = weight / (sum(weights) or 1)
     return tuned["notes"]
-
-
-def moe_override(plan, enabled: bool, detected: bool) -> list[str]:
-    if not enabled or not detected:
-        return []
-    gpus = [device for device in plan.devices if device.kind != "cpu"]
-    if not gpus:
-        return [f"{EXPERT_PATTERN}=CPU"]
-    weakest = min(gpus, key=lambda device: device.memory_mb)
-    if weakest.memory_mb < 8000:
-        target = "CPU"
-    else:
-        target = f"RPC{plan.devices.index(weakest)}"
-    return [f"{EXPERT_PATTERN}={target}"]
 
 
 def moe_note(rules: list[str], detected: bool) -> str:

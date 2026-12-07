@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from fast_aggregation.models import PlacementPlan
@@ -25,6 +26,50 @@ def rpc_server_argv(
     if cache:
         argv.append("--cache")
     return argv
+
+
+def plan_rpc_endpoints(plan: PlacementPlan, *, local_node_id: str | None = None, local_rpc_host: str = "127.0.0.1") -> list[str]:
+    endpoints: list[str] = []
+    for device in plan.devices:
+        host_for_device = device.host
+        if local_node_id and device.node_id == local_node_id:
+            host_for_device = local_rpc_host or "127.0.0.1"
+        endpoint = f"{host_for_device}:{device.rpc_port}"
+        if endpoint not in endpoints:
+            endpoints.append(endpoint)
+    return endpoints
+
+
+def flags_in_help(text: str) -> set[str]:
+    return set(re.findall(r"--[a-z0-9][a-z0-9-]*", text or ""))
+
+
+def filter_argv_by_help(argv: list[str], help_text: str) -> list[str]:
+    """Убирает флаги, которых нет в `llama-server --help` этой сборки."""
+
+    known = flags_in_help(help_text)
+    if not known:
+        return list(argv)
+    aliases = {"-ot": "--override-tensor", "--override-tensor": "--override-tensor"}
+    cleaned: list[str] = []
+    index = 1 if argv else 0
+    if argv:
+        cleaned.append(argv[0])
+    while index < len(argv):
+        token = argv[index]
+        if token.startswith("-"):
+            long = aliases.get(token, token if token.startswith("--") else "")
+            if token == "-ot" and "-ot" in (help_text or ""):
+                long = "-ot"
+            if long and long not in known and token not in known:
+                if index + 1 < len(argv) and not argv[index + 1].startswith("-"):
+                    index += 2
+                    continue
+                index += 1
+                continue
+        cleaned.append(token)
+        index += 1
+    return cleaned
 
 
 def llama_server_argv(
@@ -53,14 +98,7 @@ def llama_server_argv(
 ) -> list[str]:
     if not model_path and not hf_repo:
         raise ValueError("Нужен путь к GGUF или репозиторий Hugging Face")
-    endpoints = []
-    for device in plan.devices:
-        host_for_device = device.host
-        if local_node_id and device.node_id == local_node_id:
-            host_for_device = local_rpc_host or "127.0.0.1"
-        endpoint = f"{host_for_device}:{device.rpc_port}"
-        if endpoint not in endpoints:
-            endpoints.append(endpoint)
+    endpoints = plan_rpc_endpoints(plan, local_node_id=local_node_id, local_rpc_host=local_rpc_host)
     argv = [
         str(binary),
         "--host",

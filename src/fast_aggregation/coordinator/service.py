@@ -1193,6 +1193,7 @@ class CoordinatorService:
     def watchdog_view(self) -> dict:
         return {
             "banner": getattr(self, "_watch_banner", "") or "",
+            "stopped": bool(getattr(self, "_watch_stopped", False)),
             "history": list(getattr(self, "_watch_history", []) or [])[-20:],
         }
 
@@ -1218,18 +1219,24 @@ class CoordinatorService:
                 if process is not None and not process.running():
                     dead.append(role)
         if not dead:
-            self._watch_attempts = 0
+            if not getattr(self, "_watch_stopped", False):
+                self._watch_attempts = 0
+            return
+        if getattr(self, "_watch_stopped", False):
             return
         attempt = int(getattr(self, "_watch_attempts", 0) or 0) + 1
         self._watch_attempts = attempt
         delay = watchdog_delay(attempt)
         self._watch_not_before = now + delay
-        text = f"{', '.join(dead)} остановился. Повтор {attempt} через {int(delay)} с."
+        stamp = time.strftime("%H:%M:%S")
+        text = f"{stamp} {', '.join(dead)} остановился. Повтор {attempt} через {int(delay)} с."
         if attempt > 3:
-            text = f"{', '.join(dead)} остановился. Лимит повторов исчерпан."
+            last = (self.error or getattr(self, "_moe_note", "") or "").strip()
+            text = f"{stamp} {', '.join(dead)} остановился. Лимит повторов исчерпан. {last}".rstrip()
+            self._watch_stopped = True
         self._watch_banner = text
         history = list(getattr(self, "_watch_history", []) or [])
-        history.append({"text": text, "attempt": attempt})
+        history.append({"text": text, "attempt": attempt, "at": stamp})
         self._watch_history = history[-20:]
         if attempt > 3 or "llama-server" not in dead or not self._launch:
             return
@@ -2030,6 +2037,10 @@ class CoordinatorService:
         tune: bool = False,
     ) -> dict:
         with self._lock:
+            if not restart:
+                self._ot_retried = False
+                self._watch_stopped = False
+                self._watch_attempts = 0
             if self.phase in {"starting", "stopping"}:
                 raise FastAggError("Кластер уже меняет состояние")
             active = self.active_model()
@@ -2138,9 +2149,23 @@ class CoordinatorService:
                         meta = read_gguf_metadata(Path(model_path))
                     except (OSError, ValueError):
                         meta = {}
-                detected = detect_moe(Path(model_path).name if model_path else str(hf_repo or ""), meta)
-                use_moe = detected if moe is None else bool(moe)
-                rules = moe_override(plan, use_moe, detected or use_moe)
+                detected = detect_moe("", meta)
+                use_moe = bool(moe) and detected
+                from fast_aggregation.runtime.commands import plan_rpc_endpoints
+                from fast_aggregation.cluster.v11 import parse_buffer_types, rpc_buffer_names
+
+                built = rpc_buffer_names(
+                    plan_rpc_endpoints(
+                        plan,
+                        local_node_id=self.node.settings.node_id if self.node else None,
+                        local_rpc_host=self._local_rpc_host(),
+                    )
+                )
+                probed = parse_buffer_types(getattr(self, "_buffer_listing", "") or "")
+                buffers = [item for item in built if item in probed] if probed else built
+                if probed and "CPU" in probed and "CPU" not in buffers:
+                    buffers = ["CPU", *buffers]
+                rules = moe_override(plan, use_moe, detected, buffers)
                 note = moe_note(rules, detected)
                 if note:
                     plan.warnings.append(note)
@@ -2200,6 +2225,34 @@ class CoordinatorService:
                 self._set_deploy("load", "Передача весов на узлы", 0)
                 if not self._wait_until_healthy():
                     tail = "\n".join(process.tail(40))
+                    from fast_aggregation.cluster.v11 import ot_argument_error, parse_buffer_types
+
+                    listed = parse_buffer_types(tail)
+                    if listed:
+                        self._buffer_listing = tail
+                    if rules and ot_argument_error(tail) and not getattr(self, "_ot_retried", False):
+                        self._ot_retried = True
+                        try:
+                            process.stop()
+                        except Exception:
+                            pass
+                        self._launch["override_tensors"] = []
+                        self._moe_note = "Флаг -ot не подошёл к буферам llama-server. Модель запущена без выгрузки экспертов."
+                        argv = [item for item in argv]
+                        while "-ot" in argv:
+                            at = argv.index("-ot")
+                            del argv[at : at + 2]
+                        process = self._process_factory(argv, binary.parent, log_path)
+                        self._stamp_engine_env(process)
+                        self.engine = process
+                        process.start()
+                        if self._wait_until_healthy():
+                            self.phase = "running"
+                            self.error = None
+                            self._set_deploy("ready", self._moe_note, 100)
+                            self.schedule_bench()
+                            return self.state()
+                        tail = "\n".join(process.tail(40))
                     code = process.exit_code()
                     reason = getattr(self, "_load_reason", "") or "нет ответа /health"
                     code_text = f" Код выхода: {code}." if code not in (None, 0) else ""
@@ -3428,11 +3481,15 @@ class CoordinatorService:
                         cache_reuse=int(llm.get("cache_reuse") or 256),
                         slot_save_path=llm.get("slot_save_path") or None,
                         placement=str(llm.get("placement") or "auto"),
+                        moe=bool(llm.get("moe")),
+                        tune=bool(llm.get("tune")),
                     )
                 except FastAggError as exc:
                     self._llm_restore_error = str(exc)
-                    if "не найден" in str(exc):
-                        self._llm_restore_give_up = True
+                    self._llm_restore_give_up = True
+                    stamp = time.strftime("%H:%M:%S")
+                    self._watch_banner = f"{stamp} {exc}"
+                    self._watch_stopped = True
                     log.info("Повторный запуск модели не удался: %s", exc)
         self.reconcile_aux()
 
