@@ -403,6 +403,17 @@ TESSDATA_URLS = {
 }
 
 
+def _find_tesseract(folder: Path, target: Path) -> Path | None:
+    roots = [target, folder, Path(r"C:\Program Files\Tesseract-OCR"), Path(r"C:\Program Files (x86)\Tesseract-OCR")]
+    for root in roots:
+        if not root.exists():
+            continue
+        found = next(root.rglob("tesseract.exe"), None)
+        if found is not None and found.is_file():
+            return found
+    return None
+
+
 def install_tesseract(folder: Path, *, opener=None, runner=None) -> dict:
     """Тихая распаковка Tesseract в папку данных и языки rus+eng. Установщик пользователю не показывается."""
 
@@ -420,9 +431,17 @@ def install_tesseract(folder: Path, *, opener=None, runner=None) -> dict:
         import subprocess
 
         subprocess.run(command, check=False, timeout=300)
-    exe = next(target.rglob("tesseract.exe"), None)
-    if exe is None and (folder / "tesseract.exe").is_file():
-        exe = folder / "tesseract.exe"
+        if not any(target.rglob("tesseract.exe")):
+            subprocess.run([str(setup), "/S"], check=False, timeout=300)
+    exe = _find_tesseract(folder, target)
+    if exe is not None and target not in exe.parents and exe.parent != target:
+        import shutil
+
+        staged = folder / "app"
+        if staged.exists():
+            shutil.rmtree(staged, ignore_errors=True)
+        shutil.copytree(exe.parent, staged)
+        exe = staged / "tesseract.exe"
     tess = (exe.parent / "tessdata") if exe is not None else (target / "tessdata")
     tess.mkdir(parents=True, exist_ok=True)
     for name, url in TESSDATA_URLS.items():
