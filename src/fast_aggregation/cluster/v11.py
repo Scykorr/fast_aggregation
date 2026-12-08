@@ -70,6 +70,20 @@ def ot_argument_error(text: str) -> bool:
     return "unknown buffer type" in low or 'argument "-ot"' in low or "argument '-ot'" in low or "error while handling argument \"-ot\"" in low
 
 
+def restore_should_give_up(message: str, *, ot_retried: bool) -> bool:
+    """Сдаваться только на повторной ошибке -ot и на отсутствующем файле модели."""
+
+    text = message or ""
+    low = text.lower()
+    if ot_argument_error(text) and ot_retried:
+        return True
+    if "файл модели не найден" in low:
+        return True
+    if "укажите либо путь к gguf" in low:
+        return True
+    return False
+
+
 def generation_factor(gpu_name: str) -> float:
     text = (gpu_name or "").lower()
     if any(token in text for token in ("5090", "5080", "5070", "5060")):

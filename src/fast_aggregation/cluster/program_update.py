@@ -9,18 +9,54 @@ def silent_install_argv(installer: Path) -> list[str]:
     return [str(installer), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
 
 
-def local_installer(folder: Path) -> Path | None:
+def _light_setups(folder: Path) -> list[Path]:
     if not folder.is_dir():
-        return None
-    files = [
+        return []
+    return [
         path
         for path in folder.glob("fastagg-setup*.exe")
         if path.is_file() and "cuda" not in path.name.lower() and path.name.lower() != "previous.exe"
     ]
+
+
+def local_installer(folder: Path) -> Path | None:
+    files = _light_setups(folder)
     if not files:
         return None
     files.sort(key=lambda path: path.stat().st_mtime)
     return files[-1]
+
+
+def find_light_installer(data_dir: Path, extra: list[Path] | None = None, home: Path | None = None) -> Path | None:
+    """Самый новый маленький установщик: updates, загрузки, рабочий стол и папка программы."""
+
+    from fast_aggregation.cluster.rollout import version_from_installer_name
+    from fast_aggregation.version import version_parts
+
+    root = home or Path.home()
+    folders = [data_dir / "updates", root / "Downloads", root / "Desktop"]
+    import sys
+
+    if getattr(sys, "frozen", False):
+        folders.append(Path(sys.executable).resolve().parent)
+    folders.extend(extra or [])
+    found: list[Path] = []
+    seen: set[str] = set()
+    for folder in folders:
+        for path in _light_setups(folder):
+            key = str(path.resolve()) if path.exists() else str(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(path)
+    if not found:
+        return None
+
+    def rank(path: Path) -> tuple:
+        parsed = version_parts(version_from_installer_name(path.name))
+        return (parsed, path.stat().st_mtime)
+
+    return max(found, key=rank)
 
 
 def select_installer_release(releases: list) -> dict:

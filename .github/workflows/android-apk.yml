@@ -8,6 +8,8 @@ on:
 
 jobs:
   apk:
+    # 1.1.3: на этой ветке APK не собирается. Снять условие, когда снова нужен Android.
+    if: ${{ github.head_ref != 'cursor/lan-llm-mvp-7fd0' && github.ref_name != 'cursor/lan-llm-mvp-7fd0' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -349,7 +349,19 @@ class NodeService:
                 self._touch_announce()
                 return self.describe()["rpc"]
             cuda_build = self._resolve_cuda_build(chosen)
-            folder = self._fetch_runtime(release, chosen, cuda_build)
+            cpu_note = ""
+            try:
+                folder = self._fetch_runtime(release, chosen, cuda_build)
+            except RuntimeError_ as exc:
+                if chosen == "cuda" and _missing_runtime(str(exc)):
+                    cpu_note = (
+                        "Архив CUDA llama.cpp не найден. Узел работает на CPU. "
+                        "Уже лежащие сборки CUDA в профиле не удаляются."
+                    )
+                    chosen = "cpu"
+                    folder = self._fetch_runtime(release, "cpu", None)
+                else:
+                    raise
             binary = executable(folder, self.resources.os_name, "rpc")
             self._stop_locked()
             log_path = self.settings.data_dir / "logs" / "rpc-server.log"
@@ -387,7 +399,7 @@ class NodeService:
                 suffix = f" Код выхода: {code}." if code not in (None, 0) else ""
                 raise RuntimeError_(self.rpc_error + suffix)
             self.rpc_backend = chosen
-            self.rpc_error = None
+            self.rpc_error = cpu_note or None
             self._applied_cache = signature
             self._touch_announce()
             return self.describe()["rpc"]

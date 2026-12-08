@@ -659,6 +659,21 @@ class CoordinatorService:
                         archive.writestr("coordinator/logs/" + path.name, redact(path.read_text(encoding="utf-8", errors="replace")[-20000:]))
                     except OSError:
                         continue
+            from fast_aggregation.instance import log_dir
+
+            program_logs = log_dir()
+            if program_logs.is_dir():
+                for name in ("coordinator.log", "node.log"):
+                    path = program_logs / name
+                    if not path.is_file():
+                        continue
+                    try:
+                        archive.writestr(
+                            "program-logs/" + name,
+                            redact(path.read_text(encoding="utf-8", errors="replace")[-20000:]),
+                        )
+                    except OSError:
+                        continue
             for name in ("coordinator.json", "roles.json", "membership.json", "node.json", "limits.json"):
                 file = self.data_dir / name
                 if file.is_file():
@@ -1224,6 +1239,10 @@ class CoordinatorService:
             return
         if getattr(self, "_watch_stopped", False):
             return
+        if "llama-server" in dead and self._remote_nodes_offline():
+            stamp = time.strftime("%H:%M:%S")
+            self._watch_banner = f"{stamp} Узел ещё не ответил. Повтор не считается в лимит."
+            return
         attempt = int(getattr(self, "_watch_attempts", 0) or 0) + 1
         self._watch_attempts = attempt
         delay = watchdog_delay(attempt)
@@ -1258,6 +1277,13 @@ class CoordinatorService:
             )
         except FastAggError as exc:
             self._watch_banner = str(exc)
+
+    def _remote_nodes_offline(self) -> bool:
+        own = self.node.settings.node_id if self.node is not None else ""
+        remotes = [node for node in self.registry.cluster_nodes() if node.node_id != own]
+        if not remotes:
+            return False
+        return all(not node.online for node in remotes)
 
     def _maybe_run_scheduled_prepare(self) -> None:
         import json
@@ -1460,7 +1486,11 @@ class CoordinatorService:
                     if latest.get("sha256"):
                         verify_sha256(installer, latest["sha256"])
                 if installer is None or not installer.is_file():
-                    raise FastAggError("Установщик не найден. Положите его в папку updates или проверьте выпуск.")
+                    from fast_aggregation.cluster.program_update import find_light_installer
+
+                    installer = find_light_installer(self.data_dir)
+                if installer is None or not installer.is_file():
+                    raise FastAggError("Установщик не найден в папке updates, в загрузках и рядом с программой. Повторная установка маленького setup сама кладёт файл в updates.")
                 self._set_rollout(stage="backup", detail="Резервная копия")
                 digest = file_sha256(installer)
                 url = f"http://{self.public_host}:{getattr(self, 'public_port', 47080)}/v1/updates/installer"
@@ -3459,13 +3489,35 @@ class CoordinatorService:
                 return False
         return True
 
+    def _resume_after_node(self, name: str) -> None:
+        """Узел, которого не было, снова на связи: временная ошибка запускается заново."""
+
+        if self.phase != "error" or getattr(self, "_retry_on_return", False):
+            return
+        from fast_aggregation.cluster.v11 import restore_should_give_up
+
+        self._retry_on_return = True
+        self._restarts = 0
+        if not restore_should_give_up(str(getattr(self, "_llm_restore_error", "") or ""), ot_retried=True):
+            self._llm_restore_give_up = False
+            self._watch_stopped = False
+            self._restore_not_before = 0
+            self._restore_attempts = 0
+        self._note_recovery("узел вернулся", name, "ok", "связь есть, пробую план ещё раз")
+        try:
+            self.restore_once()
+        except FastAggError as exc:
+            self._note_recovery("повтор плана", name, "failed", str(exc), hint=str(exc))
+
     def restore_once(self) -> None:
         """Поднимает сохранённые роли. Пока узлов нет, LLM остаётся assigned и попытка повторяется."""
 
         self.publish_local()
         llm = getattr(self, "_persisted_llm", None)
         if llm and self.phase in {"idle", "error"} and not getattr(self, "_llm_restore_give_up", False):
-            if not self.registry.cluster_nodes():
+            if time.time() < float(getattr(self, "_restore_not_before", 0) or 0):
+                pass
+            elif not self.registry.cluster_nodes():
                 self._llm_restore_error = "Ждём появления узла"
             else:
                 self._llm_restore_error = None
@@ -3485,11 +3537,23 @@ class CoordinatorService:
                         tune=bool(llm.get("tune")),
                     )
                 except FastAggError as exc:
+                    from fast_aggregation.cluster.v11 import restore_should_give_up
+
                     self._llm_restore_error = str(exc)
-                    self._llm_restore_give_up = True
                     stamp = time.strftime("%H:%M:%S")
-                    self._watch_banner = f"{stamp} {exc}"
-                    self._watch_stopped = True
+                    fatal = restore_should_give_up(str(exc), ot_retried=bool(getattr(self, "_ot_retried", False)))
+                    if fatal:
+                        self._llm_restore_give_up = True
+                        self._watch_stopped = True
+                        self._watch_banner = f"{stamp} {exc}"
+                    else:
+                        self._restore_attempts = int(getattr(self, "_restore_attempts", 0) or 0) + 1
+                        from fast_aggregation.cluster.launch_extras import watchdog_delay
+
+                        delay = watchdog_delay(self._restore_attempts)
+                        self._restore_not_before = time.time() + delay
+                        self._watch_stopped = False
+                        self._watch_banner = f"{stamp} Повтор запуска через {int(delay)} с. {exc}"
                     log.info("Повторный запуск модели не удался: %s", exc)
         self.reconcile_aux()
 
@@ -4135,14 +4199,8 @@ class CoordinatorService:
             self.registry.mark_error(node.node_id, "")
             self.registry.upsert_details(node.node_id, reach={}, seen=False)
             self._sync_replica_link(node.node_id, True)
-            if was_down and self.phase == "error" and not getattr(self, "_retry_on_return", False):
-                self._retry_on_return = True
-                self._restarts = 0
-                self._note_recovery("узел вернулся", node.name, "ok", "связь есть, пробую план ещё раз")
-                try:
-                    self.restore_once()
-                except FastAggError as exc:
-                    self._note_recovery("повтор плана", node.name, "failed", str(exc), hint=str(exc))
+            if was_down:
+                self._resume_after_node(node.name)
             self._poll_ticks += 1
             self.reconcile_adapter()
             measurer = getattr(self.client, "measure", None)

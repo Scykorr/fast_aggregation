@@ -123,6 +123,7 @@
       </section>
       <section>
         <h2>Состояние кластера</h2>
+        <div id="overview-error" class="bad"></div>
         <div id="cluster-live" class="muted">Ждём снимок узлов.</div>
         <button type="button" id="diagnostics" class="ghost">Собрать диагностику</button>
         <label>Узел для проверки<select id="diagnose-name"></select></label>
@@ -193,6 +194,7 @@
     <div id="nodes" class="panel">
       <section>
         <h2>Узлы</h2>
+        <div id="nodes-error" class="bad"></div>
         <div id="node-table">Загрузка…</div>
         <form id="manual">
           <label>Подключить по адресу<input id="address" type="text" placeholder="192.168.1.20:47000" /></label>
@@ -297,6 +299,7 @@
         </form>
         <p id="models-dir" class="muted">Папка моделей координатора. Её можно сменить флагом --models-dir.</p>
         <div id="file-msg" class="bad"></div>
+        <div id="models-error" class="bad"></div>
         <div id="files">Папка не задана.</div>
       </section>
     </div>
@@ -997,12 +1000,30 @@
       return esc(code).replace(/\b(def|class|return|if|else|for|while|import|from|const|let|function|async|await)\b/g, "<span class='tok'>$1</span>");
     }
 
+    function showFetchError(id, response, data) {
+      const box = $(id);
+      if (!box) return;
+      let detail = data && (data.detail || data.error);
+      if (!detail) detail = response ? "Запрос не удался, код " + response.status : "Нет ответа координатора";
+      box.textContent = typeof detail === "string" ? detail : "Запрос не удался";
+    }
+    function clearFetchError(id) {
+      const box = $(id);
+      if (box) box.textContent = "";
+    }
     async function refresh() {
       let response;
       try {
         response = await fetch("/api/state");
-        if (!response.ok) throw new Error("state");
+        if (!response.ok) {
+          const failed = await response.json().catch(() => ({}));
+          showFetchError("#overview-error", response, failed);
+          showFetchError("#nodes-error", response, failed);
+          return;
+        }
       } catch (error) {
+        showFetchError("#overview-error", null, {detail: "Нет ответа координатора"});
+        showFetchError("#nodes-error", null, {detail: "Нет ответа координатора"});
         if (window.__updateBusy) {
           const stage = $("#update-stage");
           const box = $("#update-progress");
@@ -1011,22 +1032,34 @@
         }
         return;
       }
+      clearFetchError("#overview-error");
+      clearFetchError("#nodes-error");
       state = await response.json();
       const ctx = Number($("#ctx").value) || 4096;
       const allow = $("#allow-cpu").checked;
       const cap = await fetch(`/api/capacity?ctx=${ctx}&allow_cpu=${allow}`);
-      capacity = await cap.json();
+      if (cap.ok) {
+        capacity = await cap.json();
+        clearFetchError("#overview-error");
+      } else {
+        showFetchError("#overview-error", cap, await cap.json().catch(() => ({})));
+      }
       const eng = await fetch("/api/engine");
-      engine = await eng.json();
+      if (eng.ok) engine = await eng.json();
       const files = await fetch(`/api/models?ctx=${ctx}&allow_cpu=${allow}`);
-      const body = await files.json();
-      models = body.models || [];
-      modelsAdvice = body.advice || [];
-      if (body.directories && $("#models-dirs") && !$("#models-dirs").value) $("#models-dirs").value = body.directories.join("\n");
-      if (body.directory) {
-        $("#models-dir").textContent = "Папка: " + body.directory;
-        const input = $("#models-dir-input");
-        if (input && !input.value) input.value = body.directory;
+      if (!files.ok) {
+        showFetchError("#models-error", files, await files.json().catch(() => ({})));
+      } else {
+        clearFetchError("#models-error");
+        const body = await files.json();
+        models = body.models || [];
+        modelsAdvice = body.advice || [];
+        if (body.directories && $("#models-dirs") && !$("#models-dirs").value) $("#models-dirs").value = body.directories.join("\n");
+        if (body.directory) {
+          $("#models-dir").textContent = "Папка: " + body.directory;
+          const input = $("#models-dir-input");
+          if (input && !input.value) input.value = body.directory;
+        }
       }
       render();
     }

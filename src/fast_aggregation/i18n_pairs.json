@@ -451,6 +451,12 @@
   "Tesseract и языки rus+eng лежат в папке данных.": "Tesseract and the rus+eng languages are in the data folder.",
   "Недостаточно прав": "Not enough rights",
   "Флаг -ot не подошёл к буферам llama-server. Модель запущена без выгрузки экспертов.": "The -ot flag did not match llama-server buffers. The model started without expert offload.",
+  "Запрос не удался, код": "The request failed, code",
+  "Запрос не удался": "The request failed",
+  "Нет ответа координатора": "The coordinator did not answer",
+  "Установщик не найден в папке updates, в загрузках и рядом с программой. Повторная установка маленького setup сама кладёт файл в updates.": "The installer was not found in the updates folder, in Downloads, or next to the program. Running the small setup again places the file in updates.",
+  "Архив CUDA llama.cpp не найден. Узел работает на CPU. Уже лежащие сборки CUDA в профиле не удаляются.": "The CUDA llama.cpp archive was not found. The node stays on CPU. CUDA builds already in the profile are left in place.",
+  "Узел ещё не ответил. Повтор не считается в лимит.": "The node has not answered yet. This retry does not count toward the limit.",
   "Эксперты MoE уходят на CPU, чтобы слабая карта не остановила кластер.": "MoE experts go to the CPU so a weak card does not stall the cluster.",
   "MoE найден, выгрузка экспертов выключена.": "MoE was found, expert offload is off.",
   "Одна машина быстрее для одного диалога. Разрез нужен, когда модель не влезает в одну карту. Копии дают больше одновременных запросов; пока поднимается одна копия, если файл модели есть только на координаторе.": "One machine is faster for a single chat. A split is for a model that does not fit on one card. Copies serve more people at once; one copy comes up first if the file exists only on the coordinator."

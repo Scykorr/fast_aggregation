@@ -3,13 +3,13 @@
 
 #define MyAppName "fastagg"
 #ifndef MyAppVersion
-#define MyAppVersion "1.1.2"
+#define MyAppVersion "1.1.3"
 #endif
 #ifndef MyAppVersionFull
-#define MyAppVersionFull "1.1.2"
+#define MyAppVersionFull "1.1.3"
 #endif
 #ifndef MyAppVersionQuad
-#define MyAppVersionQuad "1.1.2.0"
+#define MyAppVersionQuad "1.1.3.0"
 #endif
 #define MyAppExe "fastagg.exe"
 
@@ -23,7 +23,7 @@ DefaultDirName={autopf}\fastagg
 DefaultGroupName=fastagg
 OutputDir=..\dist\installer
 #ifndef SetupBaseName
-#define SetupBaseName "fastagg-setup-1.1.2"
+#define SetupBaseName "fastagg-setup-1.1.3"
 #endif
 OutputBaseFilename={#SetupBaseName}
 Compression=lzma2
@@ -51,6 +51,8 @@ Source: "..\integrations\rag5060\start-stack.ps1"; DestDir: "{app}"; Flags: igno
 Source: "..\integrations\rag5060\docker-compose.fastagg.yml"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 ; Каталог данных пользователя не чистится. Повторная установка обычного
 ; установщика поверх CUDA не удаляет уже лежащие архивы llama.cpp.
+; Сам setup копируется в updates, чтобы «Обновить кластер» нашёл его без рук.
+Source: "{srcexe}"; DestDir: "{%USERPROFILE}\.fast_aggregation\updates"; Flags: external ignoreversion uninsneveruninstall
 Source: "runtimes\*"; DestDir: "{%USERPROFILE}\.fast_aggregation\runtimes\b12359"; Flags: ignoreversion recursesubdirs skipifsourcedoesntexist uninsneveruninstall
 #ifdef BundleCuda
 Source: "cuda\*.zip"; DestDir: "{%USERPROFILE}\.fast_aggregation\runtimes\b12359"; Flags: ignoreversion uninsneveruninstall
