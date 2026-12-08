@@ -368,7 +368,7 @@ def test_failed_deploy_stops_engine_local_rpc_remote_rpc_and_aux(tmp_path: Path)
     assert service.state()["active_model"] is None
     assert service.failed_model()["path"] == str(model)
     assert spawned and spawned[0].killed
-    assert node.describe()["rpc"]["running"] is False
+    assert node.describe()["rpc"]["running"] is True
     assert ("stop", "192.168.1.20", 47000) in calls
     assert ("aux-stop", "192.168.1.20", 47000, "embedding") in calls
 

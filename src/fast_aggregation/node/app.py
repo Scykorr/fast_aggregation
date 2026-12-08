@@ -104,6 +104,11 @@ def create_node_app(
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        import asyncio
+
+        from fast_aggregation.runtime.loop import install_quiet_reset
+
+        install_quiet_reset(asyncio.get_running_loop())
         if discovery is not None:
             discovery.start()
         try:
@@ -290,6 +295,11 @@ def create_node_app(
             return service.start_rpc(body.release, body.backend, body.cache)
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/models/exists")
+    def models_exists(body: dict, request: Request) -> dict:
+        guard(request)
+        return service.model_exists(str(body.get("path") or ""))
 
     @app.post("/v1/models/status")
     def model_status(body: dict, request: Request) -> dict:

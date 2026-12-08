@@ -633,6 +633,7 @@ def _run_coordinator(
             "api_bind": plan.api_bind,
             "rpc_port": plan.rpc_port,
             "rpc_host": plan.rpc_host,
+            "rpc_bind": "127.0.0.1",
             "discovery_port": plan.discovery_port,
             "adapter": plan.adapter_name,
             "advertise": advertise,

@@ -3,6 +3,28 @@
 from __future__ import annotations
 
 
+def speed_from_samples(
+    samples: list[tuple[float, int]],
+    *,
+    min_span_sec: float = 3.0,
+    min_bytes: int = 8 * 1024 * 1024,
+    window_sec: float = 10.0,
+) -> float | None:
+    """Скорость по последнему окну. None, пока мало времени или мало байт: рано считать ETA."""
+
+    if len(samples) < 2:
+        return None
+    end_t = samples[-1][0]
+    window = [item for item in samples if item[0] >= end_t - window_sec]
+    if len(window) < 2:
+        window = list(samples)
+    span = window[-1][0] - window[0][0]
+    delta = window[-1][1] - window[0][1]
+    if span < min_span_sec or delta < min_bytes:
+        return None
+    return delta / span
+
+
 def cache_hit_from_log(text: str) -> bool:
     lowered = (text or "").lower()
     return "cache hit" in lowered or "loaded from cache" in lowered or "using cached" in lowered

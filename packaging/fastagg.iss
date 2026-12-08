@@ -3,13 +3,13 @@
 
 #define MyAppName "fastagg"
 #ifndef MyAppVersion
-#define MyAppVersion "1.1.3"
+#define MyAppVersion "1.1.4"
 #endif
 #ifndef MyAppVersionFull
-#define MyAppVersionFull "1.1.3"
+#define MyAppVersionFull "1.1.4"
 #endif
 #ifndef MyAppVersionQuad
-#define MyAppVersionQuad "1.1.3.0"
+#define MyAppVersionQuad "1.1.4.0"
 #endif
 #define MyAppExe "fastagg.exe"
 
@@ -23,7 +23,7 @@ DefaultDirName={autopf}\fastagg
 DefaultGroupName=fastagg
 OutputDir=..\dist\installer
 #ifndef SetupBaseName
-#define SetupBaseName "fastagg-setup-1.1.3"
+#define SetupBaseName "fastagg-setup-1.1.4"
 #endif
 OutputBaseFilename={#SetupBaseName}
 Compression=lzma2

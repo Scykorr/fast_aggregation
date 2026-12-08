@@ -34,8 +34,8 @@ def test_context_comes_from_gguf_and_args_use_it(tmp_path: Path):
     assert aux_context({"context_length": 100000}) == 8192
     argv = aux_server_args(["--embedding", "--pooling", "mean", "-ngl", "0"], 8192, 99)
     assert argv[argv.index("-c") + 1] == "8192"
-    assert argv[argv.index("-b") + 1] == "8192"
-    assert argv[argv.index("-ub") + 1] == "8192"
+    assert argv[argv.index("-b") + 1] == "512"
+    assert argv[argv.index("-ub") + 1] == "512"
     assert argv[argv.index("-ngl") + 1] == "99"
     assert argv.count("-ngl") == 1
 
@@ -52,7 +52,8 @@ def test_gpu_when_vram_fits_cpu_when_it_does_not():
     assert tight.device == "cpu" and tight.ngl == 0
     spec = {"argv": ["--embedding", "-ngl", "0"]}
     apply_placement(spec, fits)
-    assert spec["n_ctx"] == spec["n_batch"] == spec["n_ubatch"] == 8192
+    assert spec["n_ctx"] == 8192
+    assert spec["n_batch"] == spec["n_ubatch"] == 512
     assert spec["device"] == "gpu" and spec["placement"] == "cuda"
     assert reserve_mb({"embedding": spec | {"node_id": "n", "status": "starting", "need_mb": fits.need_mb}})["n"] == fits.need_mb
 
@@ -79,6 +80,7 @@ def test_gpu_start_falls_back_to_cpu_without_touching_llm(tmp_path: Path):
             raise __import__("fast_aggregation.errors", fromlist=["FastAggError"]).FastAggError("CUDA out of memory")
 
     service = CoordinatorService(registry=registry, data_dir=tmp_path, node=None, background=False)
+    service.client.model_exists = lambda *_args: {"present": True}
     service.aux_starter = starter
     service.phase = "running"
     service._launch = {"model_path": str(tmp_path / "qwen.gguf")}
@@ -90,8 +92,8 @@ def test_gpu_start_falls_back_to_cpu_without_touching_llm(tmp_path: Path):
     assert view["state"] == "available"
     assert view["device"] == "cpu"
     assert view["n_ctx"] == 8192
-    assert view["n_batch"] == 8192
-    assert view["n_ubatch"] == 8192
+    assert view["n_batch"] == 512
+    assert view["n_ubatch"] == 512
     assert "GPU не поднялся" in (view["error"] or "")
     assert service.phase == "running"
     assert any(row["event"] == "роль на GPU" and row["result"] == "failed" for row in service.recovery_view())
@@ -120,6 +122,7 @@ def test_restart_rechecks_vram_and_keeps_cpu_when_gpu_no_longer_fits(tmp_path: P
         seen.append(args[args.index("-ngl") + 1])
 
     service = CoordinatorService(registry=registry, data_dir=tmp_path, node=None, background=False)
+    service.client.model_exists = lambda *_args: {"present": True}
     service.aux_starter = starter
     spec = dict(SUGGESTED_ROLES["embedding"])
     spec.update(

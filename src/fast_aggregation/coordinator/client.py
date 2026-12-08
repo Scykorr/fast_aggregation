@@ -68,6 +68,10 @@ class HttpNodeClient:
     def start_aux(self, host: str, port: int, payload: dict) -> dict:
         return self._request_path("POST", host, port, "/v1/aux/start", timeout=60, json=payload)
 
+    def model_exists(self, host: str, port: int, path: str) -> dict:
+        data = self._request_path("POST", host, port, "/v1/models/exists", timeout=5, json={"path": path})
+        return data if isinstance(data, dict) else {"present": False, "path": path}
+
     def stop_aux(self, host: str, port: int, payload: dict) -> dict:
         return self._request_path("POST", host, port, "/v1/aux/stop", timeout=60, json=payload)
 

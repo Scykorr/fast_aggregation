@@ -91,7 +91,9 @@ def test_own_node_aux_uses_loopback_and_cert_failure_is_failed(tmp_path: Path):
         background=False,
     )
     service.aux_starter = starter
-    service.assign_role("embedding", "local-1", "bge-m3-Q8_0.gguf")
+    model = tmp_path / "bge-m3-Q8_0.gguf"
+    model.write_bytes(b"GGUF")
+    service.assign_role("embedding", "local-1", str(model))
     service.reconcile_aux()
     assert calls == [("127.0.0.1", 47080, "embedding")]
     assert service.integration_view()["embedding"]["state"] == "available"
@@ -124,7 +126,9 @@ def test_aux_http_400_marks_failed_and_stops_retries(tmp_path: Path):
         background=False,
     )
     service.aux_starter = starter
-    service.assign_role("embedding", "local-1", r"D:\programms\fast_aggregation\user-data\models\bge-m3-Q8_0.gguf")
+    model = tmp_path / "bge-m3-Q8_0.gguf"
+    model.write_bytes(b"GGUF")
+    service.assign_role("embedding", "local-1", str(model))
     service.reconcile_aux()
     view = service.integration_view()["embedding"]
     assert view["state"] == "failed"

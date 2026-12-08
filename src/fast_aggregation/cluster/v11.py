@@ -28,7 +28,7 @@ def detect_moe(name: str, metadata: dict | None = None) -> bool:
 
 
 def parse_buffer_types(text: str) -> list[str]:
-    """Строка llama-server: Available buffer types: CPU RPC0[host:port] RPC1[host:port]."""
+    """Строка llama-server. В b12359 каждый RPC называется RPC0[адрес:порт], не RPC1."""
 
     match = re.search(r"Available buffer types:\s*(.+)", text or "", re.IGNORECASE)
     chunk = match.group(1) if match else ""
@@ -39,16 +39,50 @@ def parse_buffer_types(text: str) -> list[str]:
     return found
 
 
+_BARE_BUFFER = re.compile(r"^(?:RPC|CUDA)\d+$")
+_FULL_BUFFER = re.compile(r"^(?:CPU|CUDA\d+|RPC\d+\[[^\]]+\])$")
+
+
 def rpc_buffer_names(endpoints: list[str]) -> list[str]:
+    """Имена как у llama b12359: у каждого адреса свой RPC0[адрес:порт]."""
+
     names = ["CPU"]
-    for index, endpoint in enumerate(endpoints):
-        if endpoint:
-            names.append(f"RPC{index}[{endpoint}]")
+    for endpoint in endpoints:
+        if not endpoint:
+            continue
+        token = f"RPC0[{endpoint}]"
+        if token not in names:
+            names.append(token)
     return names
 
 
-def moe_override(plan, enabled: bool, detected: bool, buffers: list[str] | None = None) -> list[str]:
-    """Цель -ot только из реальных буферов. Голое RPC0 и CUDA0 не отправляются."""
+def sanitize_override_tensors(rules: list[str] | None, buffers: list[str] | None = None) -> list[str]:
+    """Убирает голое RPC0/CUDA0 и цели, которых нет среди буферов llama-server."""
+
+    known = [item for item in (buffers or []) if item]
+    kept: list[str] = []
+    for rule in rules or []:
+        text = str(rule or "").strip()
+        if "=" not in text:
+            continue
+        pattern, target = text.rsplit("=", 1)
+        target = target.strip()
+        if not pattern.strip() or _BARE_BUFFER.match(target) or not _FULL_BUFFER.match(target):
+            continue
+        if known and target not in known:
+            continue
+        kept.append(f"{pattern.strip()}={target}")
+    return kept
+
+
+def moe_override(
+    plan,
+    enabled: bool,
+    detected: bool,
+    buffers: list[str] | None = None,
+    offload_pattern: str | None = None,
+) -> list[str]:
+    """Цель -ot — CPU, реальное имя буфера. Пустой шаблон значит, что снимать нечего."""
 
     if not enabled or not detected:
         return []
@@ -59,6 +93,10 @@ def moe_override(plan, enabled: bool, detected: bool, buffers: list[str] | None 
         names = rpc_buffer_names(plan_rpc_endpoints(plan))
     if "CPU" not in names:
         return []
+    if offload_pattern is not None:
+        if not offload_pattern:
+            return []
+        return [f"{offload_pattern}=CPU"]
     rpc = [item for item in names if item.startswith("RPC")]
     if not rpc:
         return []

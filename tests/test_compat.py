@@ -173,6 +173,7 @@ def test_role_failover_moves_then_stops_after_three_tries(tmp_path):
         now=now,
     )
     service = CoordinatorService(registry=registry, data_dir=tmp_path, node=None, background=False)
+    service.client.model_exists = lambda *_args: {"present": True}
     calls: list[str] = []
 
     def starter(host, port, payload):

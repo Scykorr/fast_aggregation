@@ -133,6 +133,17 @@ def cache_rpc_dir(folder: str) -> Path:
     return path / "rpc"
 
 
+def maybe_adopt_legacy_cache(folder: str) -> dict | None:
+    """Переносит старый %LOCALAPPDATA%\\llama.cpp\\rpc в новую папку, если там ещё пусто или не хватает файлов."""
+
+    if not str(folder or "").strip():
+        return None
+    legacy = legacy_rpc_dir()
+    if folder_size_bytes(legacy) <= 0:
+        return None
+    return move_rpc_cache(legacy, folder)
+
+
 def move_rpc_cache(source: Path, folder: str) -> dict:
     """Переносит %LOCALAPPDATA%\\llama.cpp\\rpc в LLAMA_CACHE/rpc."""
 

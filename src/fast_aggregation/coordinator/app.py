@@ -142,6 +142,11 @@ def create_coordinator_app(
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        import asyncio
+
+        from fast_aggregation.runtime.loop import install_quiet_reset
+
+        install_quiet_reset(asyncio.get_running_loop())
         service.start_background()
         if discovery is not None:
             discovery.start()
@@ -857,8 +862,8 @@ def create_coordinator_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/models")
-    def models(ctx: int = 4096, allow_cpu: bool = False, reserve_mb: int = DEFAULT_VRAM_RESERVE_MB) -> dict:
-        rows = service.list_local_models(ctx, allow_cpu, reserve_mb)
+    def models(ctx: int = 4096, allow_cpu: bool = False, reserve_mb: int = DEFAULT_VRAM_RESERVE_MB, moe: bool = False) -> dict:
+        rows = service.list_local_models(ctx, allow_cpu, reserve_mb, moe=moe)
         usable = sum(int(device.get("memory_mb") or 0) for device in ((service.plan.to_dict() if service.plan else {}).get("devices") or []))
         if not usable:
             for node in service.registry.public_nodes():

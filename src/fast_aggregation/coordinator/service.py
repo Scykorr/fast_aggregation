@@ -143,12 +143,22 @@ class CoordinatorService:
             if host and tracked.host == host and tracked.node_id != own:
                 self.registry.remove(tracked.node_id)
         self.apply_payload(described, manual=False)
+        if own:
+            self.registry.mark_error(own, "")
 
     def listed_nodes(self) -> list[dict]:
         from fast_aggregation.cluster.rollout import collapse_nodes
 
         own = self.node.settings.node_id if self.node is not None else ""
-        return collapse_nodes(self.registry.public_nodes(), own, str(getattr(self, "public_host", "") or ""))
+        rows = collapse_nodes(self.registry.public_nodes(), own, str(getattr(self, "public_host", "") or ""))
+        for row in rows:
+            if own and str(row.get("node_id") or "") == own:
+                row["local"] = True
+                rpc = row.get("rpc") if isinstance(row.get("rpc"), dict) else {}
+                if not rpc.get("running"):
+                    row["availability"] = "starting"
+                    row["online"] = True
+        return rows
 
     def apply_payload(self, payload: dict, *, manual: bool) -> None:
         resources = None
@@ -271,6 +281,29 @@ class CoordinatorService:
             return "127.0.0.1"
         host = self.node.settings.bind_host
         return host if host and host != "0.0.0.0" else "127.0.0.1"
+
+    def _prepare_local_for_plan(self) -> None:
+        """Свой RPC должен успеть открыть порт. Иначе план теряет видеокарту координатора."""
+
+        if self.node is None:
+            return
+        deadline = time.monotonic() + 12
+        while True:
+            self.publish_local()
+            process = self.node._process
+            if process is not None and process.running():
+                return
+            try:
+                self.node.ensure_rpc_once(online=False)
+            except Exception as exc:
+                log.info("Локальный RPC ещё не поднялся: %s", exc)
+            process = self.node._process
+            if process is not None and process.running():
+                self.publish_local()
+                return
+            if time.monotonic() >= deadline:
+                raise FastAggError("Локальный RPC ещё запускается. План без этой видеокарты не строю.")
+            time.sleep(0.4)
 
     def set_models_dir(self, path: str) -> dict:
         from fast_aggregation.instance import read_state, write_state
@@ -2082,6 +2115,9 @@ class CoordinatorService:
             self._user_stop = False
             self.phase = "starting"
             self.error = None
+            self._watch_banner = ""
+            self._llm_restore_error = None
+            self._prepare_local_for_plan()
             self._started_remote = []
             self._set_deploy("check", "Проверка сборки", 0)
             try:
@@ -2115,6 +2151,11 @@ class CoordinatorService:
                         raise PlacementError(
                             "Модель не помещается на один узел. Выберите режим «Разделить между узлами»."
                         )
+                need, expert = self._fit_experts(model_path, need, plan, enabled=bool(moe))
+                if expert.get("error"):
+                    raise PlacementError(str(expert["error"]))
+                self._expert_active = bool(expert.get("active"))
+                self._expert_pattern = str(expert.get("pattern") or "")
                 credit = 0.0
                 if same and restart and need is not None:
                     from fast_aggregation.recovery import releasable_weight_mb
@@ -2195,7 +2236,13 @@ class CoordinatorService:
                 buffers = [item for item in built if item in probed] if probed else built
                 if probed and "CPU" in probed and "CPU" not in buffers:
                     buffers = ["CPU", *buffers]
-                rules = moe_override(plan, use_moe, detected, buffers)
+                from fast_aggregation.cluster.v11 import sanitize_override_tensors
+
+                offload = self._expert_pattern if getattr(self, "_expert_active", False) else None
+                rules = sanitize_override_tensors(
+                    moe_override(plan, use_moe, detected, buffers, offload_pattern=offload),
+                    buffers,
+                )
                 note = moe_note(rules, detected)
                 if note:
                     plan.warnings.append(note)
@@ -2279,6 +2326,8 @@ class CoordinatorService:
                         if self._wait_until_healthy():
                             self.phase = "running"
                             self.error = None
+                            self._watch_banner = ""
+                            self._llm_restore_error = None
                             self._set_deploy("ready", self._moe_note, 100)
                             self.schedule_bench()
                             return self.state()
@@ -2290,6 +2339,9 @@ class CoordinatorService:
                         f"llama-server не ответил на /health. Причина: {reason}.{code_text} {tail}".rstrip()
                     )
                 self.phase = "running"
+                self.error = None
+                self._watch_banner = ""
+                self._llm_restore_error = None
                 self._set_deploy("ready", "Готово", 100)
                 self.schedule_bench()
                 return self.state()
@@ -2299,7 +2351,7 @@ class CoordinatorService:
                 stage = str(self.deploy.get("label") or "запуск")
                 self._set_deploy("error", stage, self.deploy.get("percent"), detail=str(exc))
                 log.info("Запуск не удался, останавливаю процессы этого развёртывания")
-                self._stop_processes(force=True)
+                self._stop_processes(force=True, keep_local_rpc=True)
                 self._reap_orphans()
                 if isinstance(exc, FastAggError):
                     raise
@@ -2605,7 +2657,26 @@ class CoordinatorService:
             )
         return rows
 
-    def list_local_models(self, ctx: int, allow_cpu: bool, reserve_mb: int) -> list[dict]:
+    def _coordinator_ram_mb(self) -> int:
+        node = self.node
+        resources = getattr(node, "resources", None) if node is not None else None
+        if resources is None:
+            return 0
+        return int(getattr(resources, "ram_available_mb", 0) or 0)
+
+    def _fit_experts(self, path: str | None, need, plan, *, enabled: bool) -> tuple:
+        from fast_aggregation.cluster.fit import apply_moe_fit
+
+        have = sum(float(device.memory_mb) for device in plan.devices) if plan is not None else 0.0
+        return apply_moe_fit(
+            path,
+            need,
+            enabled=enabled,
+            have_vram_mb=have,
+            ram_free_mb=float(self._coordinator_ram_mb()),
+        )
+
+    def list_local_models(self, ctx: int, allow_cpu: bool, reserve_mb: int, moe: bool = False) -> list[dict]:
         folders = [folder for folder in self.model_folders() if folder.is_dir()]
         if not folders:
             return []
@@ -2624,7 +2695,7 @@ class CoordinatorService:
         for parts in group_local_gguf(files):
             primary = parts[0]
             try:
-                row = self.describe_model(str(primary), ctx=ctx, allow_cpu=allow_cpu, reserve_mb=reserve_mb)
+                row = self.describe_model(str(primary), ctx=ctx, allow_cpu=allow_cpu, reserve_mb=reserve_mb, moe=moe)
             except (MemoryError, OSError, ValueError) as exc:
                 log.error("Файл модели не разобран: %s: %s", primary, exc)
                 rows.append(_unreadable_model(primary, exc))
@@ -2638,19 +2709,24 @@ class CoordinatorService:
                 need = ModelNeed(weight_mb, kv_mb, weight_mb + kv_mb, row.get("note") or "")
                 try:
                     plan = self.preview_plan(allow_cpu=allow_cpu, reserve_mb=reserve_mb, need_mb=need.total_mb)
-                    row["note"] = assert_fits(plan, need)
+                    need, expert = self._fit_experts(str(primary), need, plan, enabled=moe)
+                    if expert.get("error"):
+                        raise FastAggError(str(expert["error"]))
+                    row["note"] = expert.get("fit_text") or assert_fits(plan, need)
+                    row["fit_text"] = expert.get("fit_text") or ""
                     row["fits"] = True
                     row["error"] = None
                     row["plan"] = plan.to_dict()
                 except FastAggError as exc:
                     row["fits"] = False
                     row["error"] = str(exc)
+                    row["fit_text"] = ""
                 row["weight_mib"] = round(weight_mb, 1)
                 row["need_mib"] = round(need.total_mb, 1)
             rows.append(row)
         return rows
 
-    def describe_model(self, path: str, *, ctx: int, allow_cpu: bool, reserve_mb: int) -> dict:
+    def describe_model(self, path: str, *, ctx: int, allow_cpu: bool, reserve_mb: int, moe: bool = False) -> dict:
         file = Path(path)
         try:
             need = estimate_need(str(file), ctx_size=ctx, parallel=1) if file.is_file() else None
@@ -2670,7 +2746,10 @@ class CoordinatorService:
                     reserve_mb=reserve_mb,
                     need_mb=need.total_mb if need else None,
                 )
-            note = assert_fits(plan, need, breakdown=breakdown)
+            need, expert = self._fit_experts(str(file), need, plan, enabled=moe)
+            if expert.get("error"):
+                raise FastAggError(str(expert["error"]))
+            note = expert.get("fit_text") or assert_fits(plan, need, breakdown=breakdown)
             if need is not None and plan.devices:
                 transfer = self._transfer_note(plan, need.weight_mb)
                 if transfer:
@@ -2679,11 +2758,13 @@ class CoordinatorService:
             fits = True
             error = None
             placement = plan.to_dict()
+            fit_text = str(expert.get("fit_text") or "")
         except FastAggError as exc:
             fits = False
             error = str(exc) if breakdown in str(exc) else f"{exc} {breakdown}".strip()
             note = None
             placement = None
+            fit_text = ""
         return {
             "path": str(file),
             "name": file.name,
@@ -2694,6 +2775,7 @@ class CoordinatorService:
             "note": note,
             "transfer": transfer if need is not None else "",
             "fits": fits,
+            "fit_text": fit_text,
             "error": error,
             "plan": placement,
         }
@@ -3159,20 +3241,23 @@ class CoordinatorService:
         if sent > 0:
             sent_total += sent
         self._load_sent = sent_total
-        elapsed = max(float(tick.get("elapsed") or 0), 0.001)
-        speed = sent_total / elapsed
-        speed_mib = speed / (1024 * 1024)
+        samples = list(getattr(self, "_load_samples", []) or [])
+        samples.append((time.monotonic(), sent_total))
+        self._load_samples = samples[-30:]
+        from fast_aggregation.cluster.launch_extras import speed_from_samples
+
+        speed = speed_from_samples(self._load_samples)
         target = weight if weight > 0 else 0
         percent = None
-        if target > 0 and sent_total > 0:
+        if target > 0 and sent_total > 0 and speed:
             percent = min(99, int(sent_total / target * 100))
         remaining = max(0.0, target - sent_total)
         eta = ""
-        if speed > 0 and remaining > 0:
+        if speed and remaining > 0:
             from fast_aggregation.cluster.loadwait import format_duration
 
             eta = ", ещё около " + format_duration(remaining / speed)
-        speed_text = f"{speed_mib:.1f} МиБ/с" if sent_total else "скорость ещё не видна"
+        speed_text = f"{speed / (1024 * 1024):.1f} МиБ/с" if speed else "оценка…"
         detail = f"отправлено {sent_total / (1024 * 1024):.0f} МиБ"
         if target:
             detail += f" из {target / (1024 * 1024):.0f}"
@@ -3206,6 +3291,7 @@ class CoordinatorService:
                         "local": device.node_id == local,
                     }
                 )
+            elapsed = max(float(tick.get("elapsed") or 0), 0.001)
             rows = node_transfer_rows(weight, sent_total, parts, elapsed_sec=elapsed)
             for part, row in zip(parts, rows):
                 status = "локально " + row["status"] if part.get("local") else row["status"]
@@ -3219,6 +3305,7 @@ class CoordinatorService:
         from fast_aggregation.cluster.loadwait import LoadPolicy, watch_load
 
         self._load_sent = 0
+        self._load_samples = []
         weight, mbps = self._transfer_budget()
         url = f"http://127.0.0.1:{self.engine_port}/health"
 
@@ -3260,15 +3347,16 @@ class CoordinatorService:
         self._load_reason = outcome.reason
         return outcome.status == "ready"
 
-    def _stop_processes(self, *, force: bool = False) -> None:
+    def _stop_processes(self, *, force: bool = False, keep_local_rpc: bool = False) -> None:
         if self.engine is not None:
             _halt(self.engine, force=force)
             self.engine = None
         if self.node is not None:
-            try:
-                self.node.stop_rpc(force=force)
-            except Exception:
-                log.exception("Не удалось остановить локальный RPC")
+            if not keep_local_rpc:
+                try:
+                    self.node.stop_rpc(force=force)
+                except Exception:
+                    log.exception("Не удалось остановить локальный RPC")
             for role in list(getattr(self.node, "_aux", {}) or {}):
                 try:
                     self.node.stop_aux(role, force=force)
@@ -3443,7 +3531,15 @@ class CoordinatorService:
         if not isinstance(payload, dict):
             return
         llm = payload.get("llm")
+        sanitized = False
         if isinstance(llm, dict) and (llm.get("model_path") or llm.get("hf_repo")):
+            from fast_aggregation.cluster.v11 import sanitize_override_tensors
+
+            raw_rules = list(llm.get("override_tensors") or [])
+            clean_rules = sanitize_override_tensors(raw_rules)
+            if clean_rules != raw_rules:
+                llm["override_tensors"] = clean_rules
+                sanitized = True
             self._persisted_llm = llm
         from fast_aggregation.cluster.roles import SUGGESTED_ROLES
 
@@ -3464,6 +3560,8 @@ class CoordinatorService:
             spec["tries"] = 0
             spec.setdefault("detail", "Роль восстановлена, ждём узел")
             roles[key] = spec
+        if sanitized:
+            self._save_persisted()
 
     def _schedule_restore(self) -> None:
         if getattr(self, "_restore_thread", None) is not None:
@@ -3701,9 +3799,95 @@ class CoordinatorService:
         )
         spec["error"] = f"GPU не поднялся: {message}"
 
+    def _node_has_model(self, node, path: str) -> bool:
+        if not path:
+            return False
+        local = self.node.settings.node_id if self.node is not None else ""
+        if local and node.node_id == local:
+            return Path(path).is_file()
+        method = getattr(self.client, "model_exists", None)
+        if method is None:
+            return True
+        try:
+            data = method(node.host, node.http_port, path)
+        except FastAggError:
+            return True
+        return bool(isinstance(data, dict) and data.get("present"))
+
+    def _move_aux_role(self, spec: dict, node, path: str, detail: str) -> None:
+        spec["node_id"] = node.node_id
+        spec["host"] = node.host
+        spec["node"] = node.node_id
+        spec["node_label"] = f"{node.name} · {node.host}" if node.host else node.name
+        spec["model_path"] = path
+        spec["detail"] = detail
+        spec["error"] = None
+        spec["status"] = "assigned"
+        spec["state"] = "assigned"
+
+    def _upload_aux_model(self, node, path: str) -> str:
+        upload = getattr(self.client, "upload_model", None)
+        status = getattr(self.client, "model_status", None)
+        file = Path(path)
+        if upload is None or status is None or not file.is_file():
+            return ""
+        import hashlib
+
+        digest = hashlib.sha256(file.read_bytes()).hexdigest()
+        name = file.name
+        try:
+            info = status(node.host, node.http_port, {"name": name, "size": file.stat().st_size, "sha256": digest})
+        except FastAggError:
+            info = {}
+        if isinstance(info, dict) and info.get("present") and info.get("path"):
+            return str(info["path"])
+        try:
+            upload(node.host, node.http_port, file, digest)
+            info = status(node.host, node.http_port, {"name": name, "size": file.stat().st_size, "sha256": digest})
+        except FastAggError as exc:
+            log.info("Не удалось отправить %s на %s: %s", name, node.name, exc)
+            return ""
+        return str(info.get("path") or "") if isinstance(info, dict) else ""
+
+    def _retarget_aux_model(self, spec: dict, node):
+        path = str(spec.get("model_path") or "")
+        if self._node_has_model(node, path):
+            return node
+        for other in self.registry.cluster_nodes():
+            if other.node_id == node.node_id or not other.online:
+                continue
+            if self._node_has_model(other, path):
+                self._move_aux_role(spec, other, path, "Файл модели есть на этой машине, роль перенесена сюда.")
+                return other
+        if Path(path).is_file():
+            uploaded = self._upload_aux_model(node, path)
+            if uploaded:
+                self._move_aux_role(spec, node, uploaded, "Файл модели отправлен на узел, роль запускается там.")
+                return node
+            local_id = self.node.settings.node_id if self.node is not None else ""
+            local = self.registry.get(local_id) if local_id else None
+            if local is not None:
+                self._move_aux_role(
+                    spec,
+                    local,
+                    path,
+                    "На узле нет файла модели. Роль запущена на координаторе, где файл лежит.",
+                )
+                return local
+        spec["status"] = "failed"
+        spec["state"] = "failed"
+        spec["replacing"] = False
+        spec["error"] = f"Файл модели не найден на узле {node.name}: {path}. Роль не запущена, кластер продолжает работу."
+        spec["detail"] = spec["error"]
+        self._save_persisted()
+        return None
+
     def _try_launch_assigned(self, spec: dict, node) -> None:
         if not spec.get("model_path"):
             spec["detail"] = "Узел выбран. Укажите model_path к GGUF на этом узле."
+            return
+        node = self._retarget_aux_model(spec, node)
+        if node is None:
             return
         self._apply_aux_placement(spec, node)
         spec["replacing"] = True
@@ -3739,6 +3923,8 @@ class CoordinatorService:
                     self._save_persisted()
                     return
             message = str(exc)
+            if _missing_model_text(message):
+                message = f"Файл модели не найден на узле {node.name}. Роль не запущена, кластер продолжает работу."
             spec["replacing"] = False
             spec["error"] = message
             spec["detail"] = message
@@ -4315,7 +4501,14 @@ def _certificate_error(text: str) -> bool:
     return "certificate_verify_failed" in lowered or "certificate verify failed" in lowered
 
 
+def _missing_model_text(text: str) -> bool:
+    lowered = text.lower()
+    return "no such file" in lowered or "failed to open gguf" in lowered or "файл модели не найден" in lowered
+
+
 def _gpu_runtime_failure(text: str) -> bool:
+    if _missing_model_text(text):
+        return False
     lowered = text.lower()
     return any(marker in lowered for marker in ("out of memory", "oom", "cuda", "не открыл", "health"))
 

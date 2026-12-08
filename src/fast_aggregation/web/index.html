@@ -664,7 +664,7 @@
           <td>${gpus}${rpcLine}</td>
           <td>${res.temperature_c != null ? Math.round(res.temperature_c) + " °C" : "н/д"}<div class="muted">${res.battery_percent != null ? "батарея " + Math.round(res.battery_percent) + "%" : esc(res.device_class || "")}</div></td>
           <td>${node.bandwidth_mbps != null ? node.bandwidth_mbps + " Мбит/с" : "н/д"}${node.bandwidth_mbps != null && node.bandwidth_mbps < 1000 ? `<div class="warn">медленнее 1 Гбит/с</div>` : ""}<div class="muted">${node.rtt_ms != null ? node.rtt_ms + " мс" : ""}</div></td>
-          <td>${node.availability === "unavailable" || !node.online ? "недоступен" : (limits.excluded ? "исключён" : "в расчёте")}${node.paired === false ? "<div class='warn'>не сопряжён</div>" : ""}${reason && (res.gpus || []).length ? `<div class="warn">${esc(reason)}</div>` : ""}${node.last_error && node.last_error !== reason ? `<div class="warn">${esc(node.last_error)}</div>` : ""}${node.reach && node.reach.text && node.reach.text !== node.last_error ? `<div class="warn">${esc(node.reach.text)}</div>` : ""}${node.reach && node.reach.hint ? `<div class="muted">${esc(node.reach.hint)}</div>` : ""}${node.reach && node.reach.command && !node.reach.local ? `<div class="muted">${esc(node.reach.command)}</div>` : ""}${node.reach && node.reach.local && node.reach.fix === "firewall" ? `<button type="button" class="ghost" data-firewall="${esc(node.host)}">Открыть порт</button>` : ""}${node.mac ? `<button type="button" class="ghost" data-wake="${esc(node.node_id)}">Разбудить</button>` : ""}<div class="muted">${esc(node.summary || "")}</div></td>
+          <td>${node.availability === "starting" ? "запускается" : (node.availability === "unavailable" || !node.online ? "недоступен" : (limits.excluded ? "исключён" : "в расчёте"))}${node.paired === false ? "<div class='warn'>не сопряжён</div>" : ""}${reason && (res.gpus || []).length ? `<div class="warn">${esc(reason)}</div>` : ""}${node.last_error && node.last_error !== reason ? `<div class="warn">${esc(node.last_error)}</div>` : ""}${node.reach && node.reach.text && node.reach.text !== node.last_error ? `<div class="warn">${esc(node.reach.text)}</div>` : ""}${node.reach && node.reach.hint ? `<div class="muted">${esc(node.reach.hint)}</div>` : ""}${node.reach && node.reach.command && !node.reach.local ? `<div class="muted">${esc(node.reach.command)}</div>` : ""}${node.reach && node.reach.local && node.reach.fix === "firewall" ? `<button type="button" class="ghost" data-firewall="${esc(node.host)}">Открыть порт</button>` : ""}${node.mac ? `<button type="button" class="ghost" data-wake="${esc(node.node_id)}">Разбудить</button>` : ""}<div class="muted">${esc(node.summary || "")}</div></td>
           <td>
             ${cacheForm(node)}
             <button class="ghost" data-exclude="${esc(node.node_id)}" data-value="${limits.excluded ? "0" : "1"}">${limits.excluded ? "Вернуть" : "Исключить"}</button>
@@ -732,7 +732,7 @@
           <td>${esc(item.name)}${item.transfer ? `<div class="warn">${esc(item.transfer)}</div>` : ""}${adviceLine(item.name)}</td>
           <td>${mb(item.size_mib)}</td>
           <td>${mb(item.need_mib)}</td>
-          <td class="${item.fits ? "ok" : "bad"}">${item.fits ? "влезет" : esc(item.error || "не влезет")}</td>
+          <td class="${item.fits ? "ok" : "bad"}">${esc(item.fit_text || (item.fits ? "влезет" : (item.error || "не влезет")))}</td>
           <td>${modelMark(item)}<button class="ghost" data-start="${esc(item.path)}" data-restart="${item.path && state.phase === "running" && state.active_model && state.active_model.path === item.path ? "1" : ""}">${item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path === item.path ? "Перезапустить" : (item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path !== item.path ? "Переключиться на эту" : "Развернуть")}</button></td>
         </tr>`).join("") + "</tbody></table>";
     }
@@ -1000,6 +1000,19 @@
       return esc(code).replace(/\b(def|class|return|if|else|for|while|import|from|const|let|function|async|await)\b/g, "<span class='tok'>$1</span>");
     }
 
+    function moeEnabled() {
+      const box = $("#moe-offload");
+      return Boolean(box && box.checked);
+    }
+    function bindMoeToggle() {
+      const box = $("#moe-offload");
+      if (!box) return;
+      box.checked = localStorage.getItem("fastagg-moe") === "1";
+      box.addEventListener("change", () => {
+        localStorage.setItem("fastagg-moe", box.checked ? "1" : "0");
+        refresh();
+      });
+    }
     function showFetchError(id, response, data) {
       const box = $(id);
       if (!box) return;
@@ -1037,6 +1050,7 @@
       state = await response.json();
       const ctx = Number($("#ctx").value) || 4096;
       const allow = $("#allow-cpu").checked;
+      const moe = moeEnabled() ? "1" : "0";
       const cap = await fetch(`/api/capacity?ctx=${ctx}&allow_cpu=${allow}`);
       if (cap.ok) {
         capacity = await cap.json();
@@ -1046,7 +1060,7 @@
       }
       const eng = await fetch("/api/engine");
       if (eng.ok) engine = await eng.json();
-      const files = await fetch(`/api/models?ctx=${ctx}&allow_cpu=${allow}`);
+      const files = await fetch(`/api/models?ctx=${ctx}&allow_cpu=${allow}&moe=${moe}`);
       if (!files.ok) {
         showFetchError("#models-error", files, await files.json().catch(() => ({})));
       } else {
@@ -2062,6 +2076,7 @@
     });
     fetch("/api/integration").then((response) => response.json()).then(renderIntegration).catch(() => {});
 
+    bindMoeToggle();
     refresh();
     setInterval(refresh, 2000);
     fetch("/api/models/pull").then((response) => response.json()).then((job) => {

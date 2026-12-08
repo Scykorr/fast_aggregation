@@ -338,10 +338,19 @@ class NodeService:
             view = self._rpc_cache_resolved()
             use_cache = bool(view.get("enabled", True)) and bool(cache)
             signature = (use_cache, str(view.get("path") or ""))
+            adopted = False
+            if use_cache:
+                from fast_aggregation.cluster.rpccache import maybe_adopt_legacy_cache
+
+                try:
+                    adopted = maybe_adopt_legacy_cache(str(view.get("path") or "")) is not None
+                except OSError as exc:
+                    self.rpc_error = f"Старый кэш RPC не перенесён: {exc}"
             process = self._process
             if (
                 process is not None
                 and process.running()
+                and not adopted
                 and (self.rpc_backend or "").lower() == chosen
                 and getattr(self, "_applied_cache", None) == signature
             ):
@@ -404,8 +413,14 @@ class NodeService:
             self._touch_announce()
             return self.describe()["rpc"]
 
+    def model_exists(self, path: str) -> dict:
+        file = Path(path)
+        return {"present": file.is_file(), "path": str(file)}
+
     def start_aux(self, role: str, model_path: str, port: int, extra_args: list[str]) -> dict:
         # -ngl 0 — CPU-сборка. -ngl > 0 — CUDA. «auto» в resolve_asset нет.
+        if not Path(model_path).is_file():
+            raise FastAggError(f"Файл модели не найден на этом узле: {model_path}")
         args = list(extra_args)
         ngl = _ngl_value(args)
         if ngl is None:

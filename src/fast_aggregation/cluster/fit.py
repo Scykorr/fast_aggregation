@@ -1,10 +1,11 @@
 """Оценка, влезет ли GGUF в сумму свободной памяти плана.
 
-Читается только заголовок GGUF (ключи метаданных), не тензоры.
+Читается заголовок GGUF: ключи и описание тензоров, не сами веса.
 """
 
 from __future__ import annotations
 
+import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -131,6 +132,225 @@ def assert_fits(
             "или добавьте устройство."
         )
     return need.note
+
+
+# block, bytes на блок. Как в ggml: размер = type_size * ne[0] / block * остальные оси.
+_GGML_TYPE = {
+    0: (1, 4),
+    1: (1, 2),
+    2: (32, 18),
+    3: (32, 20),
+    6: (32, 22),
+    7: (32, 24),
+    8: (32, 34),
+    9: (32, 36),
+    10: (256, 84),
+    11: (256, 110),
+    12: (256, 144),
+    13: (256, 176),
+    14: (256, 210),
+    15: (256, 292),
+    16: (256, 66),
+    17: (256, 74),
+    18: (256, 98),
+    19: (256, 50),
+    20: (32, 18),
+    21: (256, 110),
+    22: (256, 88),
+    23: (256, 136),
+    24: (1, 1),
+    25: (1, 2),
+    26: (1, 4),
+    27: (1, 8),
+    28: (1, 8),
+    29: (256, 56),
+    30: (1, 2),
+}
+_EXPERT_TENSOR = re.compile(r"^blk\.(\d+)\.ffn_(?:gate|up|down)_exps\.weight$")
+EXPERT_RAM_MARGIN_MB = 2048
+
+
+def tensor_nbytes(dims: list[int], ggml_type: int) -> int | None:
+    traits = _GGML_TYPE.get(int(ggml_type))
+    if not traits or not dims:
+        return None
+    block, type_size = traits
+    row = int(dims[0])
+    if row <= 0:
+        return None
+    blocks = (row + block - 1) // block
+    rest = 1
+    for dim in dims[1:]:
+        rest *= int(dim)
+    return blocks * type_size * rest
+
+
+def read_expert_layers(path: Path) -> dict[int, float]:
+    """Мегабайты экспертных тензоров по номеру слоя. Тело файла не читается."""
+
+    try:
+        handle = path.open("rb")
+    except OSError:
+        return {}
+    with handle:
+        if handle.read(4) != _GGUF_MAGIC:
+            return {}
+        prefix = handle.read(20)
+        if len(prefix) < 20:
+            return {}
+        tensor_count = _U64.unpack(prefix[4:12])[0]
+        kv_count = _U64.unpack(prefix[12:20])[0]
+        if kv_count > _MAX_KV or tensor_count > _MAX_KV:
+            return {}
+        try:
+            for _ in range(kv_count):
+                _read_string(handle)
+                _read_value(handle, _read_struct(handle, _U32))
+            layers: dict[int, float] = {}
+            for _ in range(tensor_count):
+                name = _read_string(handle)
+                n_dims = _read_struct(handle, _U32)
+                if n_dims > 8:
+                    return layers
+                dims = [_read_struct(handle, _U64) for _ in range(n_dims)]
+                ggml_type = _read_struct(handle, _U32)
+                _read_struct(handle, _U64)
+                match = _EXPERT_TENSOR.match(name)
+                if not match:
+                    continue
+                size = tensor_nbytes(dims, ggml_type)
+                if not size:
+                    continue
+                layer = int(match.group(1))
+                layers[layer] = layers.get(layer, 0.0) + size / (1024 * 1024)
+        except (GGUFParseError, OSError, struct.error, ValueError):
+            return {}
+        return layers
+
+
+def expert_offload_pattern(layers: list[int], all_layers: list[int]) -> str:
+    """Полный диапазон — короткое выражение. Иначе только нужные номера слоёв."""
+
+    chosen = [int(layer) for layer in layers]
+    if not chosen:
+        return ""
+    whole = [int(layer) for layer in all_layers]
+    if sorted(chosen) == sorted(whole):
+        return r"blk\.[0-9]+\.ffn_(gate|up|down)_exps\.weight"
+    body = "|".join(str(layer) for layer in chosen)
+    return rf"blk\.({body})\.ffn_(gate|up|down)_exps\.weight"
+
+
+def plan_expert_offload(
+    layers: dict[int, float],
+    *,
+    weight_mb: float,
+    kv_mb: float,
+    have_vram_mb: float,
+    ram_free_mb: float,
+) -> dict:
+    """Снимает с GPU только хвост слоёв, которого хватает, чтобы модель влезла.
+
+    Эксперты считаются по свободной ОЗУ координатора с запасом.
+    """
+
+    ordered = sorted(int(layer) for layer in layers)
+    expert_total = sum(float(layers[layer]) for layer in ordered)
+    base = max(0.0, float(weight_mb) - expert_total)
+    chosen: tuple[list[int], float, float] | None = None
+    for count in range(len(ordered) + 1):
+        off = ordered[-count:] if count else []
+        off_mb = sum(float(layers[layer]) for layer in off)
+        vram = base + (expert_total - off_mb) + float(kv_mb)
+        if vram <= float(have_vram_mb) + 1e-6:
+            chosen = (off, off_mb, vram)
+            break
+    if chosen is None:
+        return {"fits": False, "error": "", "off_layers": ordered, "ram_mb": expert_total, "vram_mb": base + float(kv_mb), "pattern": "", "fit_text": ""}
+    off, off_mb, vram = chosen
+    if off and ram_free_mb > 0 and off_mb + EXPERT_RAM_MARGIN_MB > ram_free_mb:
+        return {
+            "fits": False,
+            "error": (
+                f"Эксперты не помещаются в ОЗУ координатора: нужно около {off_mb:.0f} МиБ "
+                f"плюс запас {EXPERT_RAM_MARGIN_MB} МиБ, свободно {ram_free_mb:.0f} МиБ."
+            ),
+            "off_layers": off,
+            "ram_mb": off_mb,
+            "vram_mb": vram,
+            "pattern": "",
+            "fit_text": "",
+        }
+    text = ""
+    if off:
+        text = f"влезет (эксперты в ОЗУ {off_mb / 1024:.1f} ГиБ)"
+    return {
+        "fits": True,
+        "error": "",
+        "off_layers": off,
+        "ram_mb": off_mb,
+        "vram_mb": vram,
+        "pattern": "",
+        "fit_text": text,
+    }
+
+
+def apply_moe_fit(
+    path: str | None,
+    need: ModelNeed | None,
+    *,
+    enabled: bool,
+    have_vram_mb: float,
+    ram_free_mb: float,
+) -> tuple[ModelNeed | None, dict]:
+    """При включённой галочке вычитает экспертов из нужды VRAM."""
+
+    empty = {"active": False, "pattern": "", "fit_text": "", "error": "", "off_layers": [], "ram_mb": 0.0}
+    if not enabled or need is None or not path:
+        return need, empty
+    file = Path(path)
+    try:
+        meta = read_gguf_metadata(file)
+    except (OSError, ValueError, GGUFParseError):
+        return need, empty
+    try:
+        experts = int(meta.get("expert_count") or 0)
+    except (TypeError, ValueError):
+        experts = 0
+    if experts <= 0:
+        return need, empty
+    layers = read_expert_layers(file)
+    if not layers:
+        return need, empty
+    decision = plan_expert_offload(
+        layers,
+        weight_mb=need.weight_mb,
+        kv_mb=need.kv_mb,
+        have_vram_mb=have_vram_mb,
+        ram_free_mb=ram_free_mb,
+    )
+    pattern = expert_offload_pattern(list(decision["off_layers"]), sorted(layers))
+    decision["pattern"] = pattern
+    decision["active"] = True
+    if not decision["fits"] and not decision["error"]:
+        reduced = ModelNeed(
+            weight_mb=max(0.0, need.weight_mb - float(decision["ram_mb"])),
+            kv_mb=need.kv_mb,
+            total_mb=float(decision["vram_mb"]),
+            note=need.note,
+        )
+        return reduced, decision
+    if not decision["fits"]:
+        return need, decision
+    if not decision["off_layers"]:
+        return need, decision
+    reduced = ModelNeed(
+        weight_mb=max(0.0, need.weight_mb - float(decision["ram_mb"])),
+        kv_mb=need.kv_mb,
+        total_mb=float(decision["vram_mb"]),
+        note=need.note,
+    )
+    return reduced, decision
 
 
 def read_gguf_metadata(path: Path) -> dict[str, int | str]:

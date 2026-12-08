@@ -7,6 +7,7 @@ from pathlib import Path
 
 AUX_CTX_FALLBACK = 2048
 AUX_CTX_CAP = 8192
+AUX_BATCH_CAP = 512
 AUX_VRAM_MARGIN_MB = 256
 
 _STRIP = {"-c", "--ctx-size", "-b", "--batch-size", "-ub", "--ubatch-size", "-ngl", "--n-gpu-layers"}
@@ -42,8 +43,14 @@ def context_of_file(path: str | None) -> int:
         return AUX_CTX_FALLBACK
 
 
+def aux_batch(ctx: int) -> int:
+    """Физический батч меньше контекста: -b 8192 на слабом CPU останавливает роль."""
+
+    return max(1, min(int(ctx or 1), AUX_BATCH_CAP))
+
+
 def aux_server_args(base: list[str], ctx: int, ngl: int) -> list[str]:
-    """-c, -b и -ub равны контексту. -ngl 99 на GPU и 0 на CPU."""
+    """-c равен контексту. -b и -ub не больше 512. -ngl 99 на GPU и 0 на CPU."""
 
     cleaned: list[str] = []
     skip = False
@@ -57,7 +64,8 @@ def aux_server_args(base: list[str], ctx: int, ngl: int) -> list[str]:
         if any(token.startswith(flag + "=") for flag in _STRIP):
             continue
         cleaned.append(token)
-    cleaned.extend(["-c", str(ctx), "-b", str(ctx), "-ub", str(ctx), "-ngl", str(ngl)])
+    batch = aux_batch(ctx)
+    cleaned.extend(["-c", str(ctx), "-b", str(batch), "-ub", str(batch), "-ngl", str(ngl)])
     return cleaned
 
 
@@ -154,8 +162,8 @@ def apply_placement(spec: dict, placement: AuxPlacement) -> dict:
     base = [str(item) for item in (spec.get("argv") or [])]
     spec["argv"] = aux_server_args(base, placement.ctx, placement.ngl)
     spec["n_ctx"] = placement.ctx
-    spec["n_batch"] = placement.ctx
-    spec["n_ubatch"] = placement.ctx
+    spec["n_batch"] = aux_batch(placement.ctx)
+    spec["n_ubatch"] = aux_batch(placement.ctx)
     spec["device"] = placement.device
     spec["placement"] = "cuda" if placement.device == "gpu" else "cpu"
     spec["placement_reason"] = placement.reason
