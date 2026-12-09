@@ -8,6 +8,8 @@ on:
 
 jobs:
   apk:
+    # 1.1.6 — только маленький установщик Windows. APK в этом прогоне не собирается.
+    if: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

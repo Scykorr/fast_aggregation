@@ -78,4 +78,4 @@ def test_ui_promises_for_115():
     assert "node_name" in page
     assert "if (own && own.fit_text) return \"\";" in page
     assert "/api/profile" in page
-    assert "на одной машине" in page
+    assert "Сначала одна машина, если не влезает — разрез по всем узлам" in page

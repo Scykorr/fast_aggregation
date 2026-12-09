@@ -216,7 +216,7 @@
     <div id="models" class="panel">
       <section>
         <h2>Что поместится</h2>
-        <p class="muted">Каталог ниже — оценка на одной машине без выгрузки экспертов. Строки файлов учитывают кластер и галочку MoE.</p>
+        <p class="muted">Строки файлов и каталог считают одну и ту же видеопамять всех узлов. Авторежим сначала пробует одну машину, затем разрез, и только остаток экспертов уходит в ОЗУ.</p>
         <form id="ctx-form">
           <label>Контекст
             <select id="ctx-preset">
@@ -237,12 +237,12 @@
           </label>
           <label>Размещение
             <select id="placement">
-              <option value="auto">Если влезает на одну машину — держать там</option>
+              <option value="auto">Сначала одна машина, если не влезает — разрез по всем узлам</option>
               <option value="split">Разделить между узлами</option>
               <option value="replica">Копия на каждом узле</option>
             </select>
           </label>
-          <p class="muted">Одна машина быстрее для одного диалога. Разрез нужен, когда модель не влезает в одну карту. Копии дают больше одновременных запросов; пока поднимается одна копия, если файл модели есть только на координаторе.</p>
+          <p class="muted">Авторежим сначала пробует одну карту. Если модель не входит, слои делятся между узлами, и только остаток экспертов уходит в ОЗУ координатора.</p>
           <p id="ctx-hint" class="muted"></p>
           <button type="button" id="auto-ctx" class="ghost">Подобрать контекст</button>
           <label>Черновик<input id="draft-path" placeholder="маленький GGUF той же семьи" /></label>
@@ -256,6 +256,8 @@
           <div id="split-box" class="muted"></div>
           <p id="draft-warn" class="warn"></p>
           <button type="button" id="prepare-nodes" class="ghost">Подготовить узлы</button>
+          <button type="button" id="stop-all" class="ghost">Остановить всё</button>
+          <button type="button" id="power-off" class="ghost">Выключить</button>
           <button type="button" id="catalog-btn" class="ghost">Каталог моделей</button>
           <button type="button" id="draft-compare" class="ghost">Сравнить с черновиком</button>
           <div id="catalog-box" class="muted"></div>
@@ -767,7 +769,7 @@
           <td>${esc(item.name)}${item.transfer ? `<div class="warn">${esc(item.transfer)}</div>` : ""}${adviceLine(item.name)}</td>
           <td>${mb(item.size_mib)}</td>
           <td>${mb(item.need_mib)}</td>
-          <td class="${item.fits ? "ok" : "bad"}">${esc(item.fit_text || (item.fits ? "влезет" : (item.error || "не влезет")))}</td>
+          <td class="${item.fits ? "ok" : "bad"}">${esc(item.fit_text || (item.fits ? "влезет" : (item.error || "не влезет")))}${item.placement_note ? " " + esc(item.placement_note) : ""}</td>
           <td>${modelMark(item)}<button class="ghost" data-start="${esc(item.path)}" data-restart="${item.path && state.phase === "running" && state.active_model && state.active_model.path === item.path ? "1" : ""}">${item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path === item.path ? "Перезапустить" : (item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path !== item.path ? "Переключиться на эту" : "Развернуть")}</button></td>
         </tr>`).join("") + "</tbody></table>";
     }
@@ -1083,6 +1085,23 @@
         refresh();
       });
     }
+    function bindPlacement() {
+      const select = $("#placement");
+      if (select) select.addEventListener("change", () => refresh());
+    }
+    function bindPower() {
+      const stopAll = $("#stop-all");
+      if (stopAll) stopAll.onclick = async () => {
+        if (!confirm("Остановить модель и роли на всех узлах? Видеокарты освободятся, координатор останется.")) return;
+        await fetch("/api/cluster/stop", {method: "POST"});
+        refresh();
+      };
+      const power = $("#power-off");
+      if (power) power.onclick = async () => {
+        if (!confirm("Выключить координатор? Модель и роли остановятся, окно программы закроется.")) return;
+        await fetch("/api/cluster/shutdown", {method: "POST"});
+      };
+    }
     function showFetchError(id, response, data) {
       const box = $(id);
       if (!box) return;
@@ -1130,7 +1149,8 @@
       }
       const eng = await fetch("/api/engine");
       if (eng.ok) engine = await eng.json();
-      const files = await fetch(`/api/models?ctx=${ctx}&allow_cpu=${allow}&moe=${moe}`);
+      const place = ($("#placement") && $("#placement").value) || "auto";
+      const files = await fetch(`/api/models?ctx=${ctx}&allow_cpu=${allow}&moe=${moe}&place=${encodeURIComponent(place)}`);
       if (!files.ok) {
         showFetchError("#models-error", files, await files.json().catch(() => ({})));
       } else {
@@ -2186,6 +2206,8 @@
     fetch("/api/integration").then((response) => response.json()).then(renderIntegration).catch(() => {});
 
     bindMoeToggle();
+    bindPlacement();
+    bindPower();
     const gotoPass = $("#goto-password");
     if (gotoPass) gotoPass.onclick = () => {
       const tab = document.querySelector("[data-tab='admin']");

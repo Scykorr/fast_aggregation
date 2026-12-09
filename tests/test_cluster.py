@@ -265,7 +265,7 @@ def test_cuda_build_is_passed_to_downloader(tmp_path: Path, monkeypatch: pytest.
 def test_coordinator_startup_reaps_orphans_from_its_runtimes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     seen: list[Path] = []
 
-    def fake_reap(path: Path) -> list[int]:
+    def fake_reap(path: Path, **kwargs) -> list[int]:
         seen.append(path)
         return []
 

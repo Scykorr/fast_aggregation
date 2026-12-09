@@ -73,6 +73,12 @@ class NodeService:
         self._maintain: threading.Thread | None = None
         self._aux: dict[str, dict] = {}
         self.resources = self.refresh_resources()
+        try:
+            from fast_aggregation.runtime.processes import reap_orphaned_servers
+
+            reap_orphaned_servers(self.settings.data_dir / "runtimes", pid_file=self.settings.data_dir / "servers.pids")
+        except Exception:
+            pass
 
     def refresh_resources(self) -> MachineResources:
         try:
@@ -96,6 +102,17 @@ class NodeService:
     def attach_announce(self, announce: Announce) -> None:
         self._announce = announce
         self._touch_announce()
+
+    def _note_server_pid(self, process) -> None:
+        from fast_aggregation.runtime.processes import remember_server_pid
+
+        pid = process.pid() if process is not None and hasattr(process, "pid") else None
+        if not pid:
+            return
+        try:
+            remember_server_pid(self.settings.data_dir, int(pid))
+        except (OSError, TypeError, ValueError):
+            pass
 
     def start_maintenance(self) -> None:
         """Обновляет снимок и поднимает ggml-rpc-server, если его нет."""
@@ -382,6 +399,7 @@ class NodeService:
             self._stamp_llama_env(process)
             process.start()
             self._process = process
+            self._note_server_pid(process)
             if not self._probe_port(self.settings.rpc_port, host):
                 tail_lines = process.tail(30)
                 tail = "\n".join(tail_lines)
@@ -437,6 +455,7 @@ class NodeService:
         process = self._process_factory(argv, binary.parent, log_path)
         self._stamp_llama_env(process)
         process.start()
+        self._note_server_pid(process)
         if not self._probe_port(port, host):
             tail = "\n".join(process.tail(40))
             process.stop()
@@ -502,6 +521,7 @@ class NodeService:
         process = self._process_factory(argv, binary.parent, log_path)
         self._stamp_llama_env(process)
         process.start()
+        self._note_server_pid(process)
         self._aux["replica"] = {"process": process, "port": port, "model": model_path, "running": True}
         return {"port": port, "running": True, "model": model_path, "path": model_path}
 
