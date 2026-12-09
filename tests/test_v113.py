@@ -182,10 +182,11 @@ def test_installer_search_and_setup_copies_itself(tmp_path: Path):
     assert r"{%USERPROFILE}\.fast_aggregation\updates" in iss
     assert "uninsneveruninstall" in iss
     workflow = (ROOT / ".github" / "workflows" / "windows-installer.yml").read_text(encoding="utf-8")
-    assert "cuda-12.4" not in workflow
-    assert "fastagg-setup-cuda" not in workflow
+    assert "cuda-12.4" in workflow
+    assert "fastagg-setup-cuda" in workflow
+    assert "packaging\\fastagg.iss" in workflow
     android = (ROOT / ".github" / "workflows" / "android-apk.yml").read_text(encoding="utf-8")
-    assert "cursor/lan-llm-mvp-7fd0" in android
+    assert "cursor/lan-llm-mvp-7fd0" not in android
 
 
 def test_missing_cuda_archive_falls_back_to_cpu(tmp_path: Path):

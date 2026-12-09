@@ -10,9 +10,7 @@ on:
       prerelease:
         description: "Предварительный выпуск"
         type: boolean
-        default: true
-  push:
-    tags: ["v*"]
+        default: false
 
 jobs:
   release:
