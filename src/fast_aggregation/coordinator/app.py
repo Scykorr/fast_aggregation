@@ -174,6 +174,9 @@ def create_coordinator_app(
         ollama = path in {"/api/tags", "/api/generate", "/api/chat", "/api/show", "/api/embeddings", "/api/infill"}
         if host == "testclient" or ollama or path.startswith("/v1/") or path.startswith("/updates/") or path in {"/health", "/hello", "/favicon.ico", "/", "/api/login", "/api/session", "/api/i18n"}:
             return _maybe_translate(request, await call_next(request))
+        if not getattr(service, "auth_enabled", False):
+            request.state.actor = {"name": "admin", "role": "admin", "must_change": False}
+            return _maybe_translate(request, await call_next(request))
         header = request.headers.get("authorization") or ""
         bearer = header.split(" ", 1)[1].strip() if header.lower().startswith("bearer ") else ""
         token = request.cookies.get("fastagg_session") or bearer
@@ -193,7 +196,7 @@ def create_coordinator_app(
         return {"map": i18n_pairs()}
 
     @app.post("/api/login")
-    def login(body: dict) -> JSONResponse:
+    def login(body: dict, request: Request) -> JSONResponse:
         from fast_aggregation.cluster.accounts import authenticate, load_accounts
         import secrets as _secrets
 
@@ -207,20 +210,35 @@ def create_coordinator_app(
         from fast_aggregation.cluster.v11 import append_audit
 
         append_audit(service.data_dir, "login", "вход", actor.get("name") or "")
-        response = JSONResponse({**actor, "token": token})
-        response.set_cookie("fastagg_session", token, httponly=True, samesite="lax")
+        service._save_sessions()
+        response = JSONResponse({**actor, "token": token, "auth_enabled": True})
+        _set_session_cookie(response, request, token)
         return response
 
     @app.get("/api/session")
     def session_view(request: Request) -> dict:
         host = request.client.host if request.client else ""
-        if host == "testclient":
-            return {"name": "admin", "role": "admin", "must_change": False}
+        if host == "testclient" or not getattr(service, "auth_enabled", False):
+            return {"name": "admin", "role": "admin", "must_change": False, "auth_enabled": bool(getattr(service, "auth_enabled", False)) and host != "testclient"}
         token = request.cookies.get("fastagg_session") or ""
         actor = (getattr(service, "_sessions", {}) or {}).get(token)
         if actor is None:
             raise HTTPException(status_code=401, detail="Нужен вход")
-        return actor
+        return {**actor, "auth_enabled": True}
+
+    @app.post("/api/auth")
+    def set_auth(body: dict, request: Request) -> JSONResponse:
+        import secrets as _secrets
+
+        enabled = bool(body.get("enabled"))
+        view = service.set_auth_enabled(enabled)
+        response = JSONResponse(view)
+        if enabled:
+            token = _secrets.token_hex(16)
+            service._sessions[token] = {"name": "admin", "role": "admin", "must_change": False}
+            service._save_sessions()
+            _set_session_cookie(response, request, token)
+        return response
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard() -> str:
@@ -1374,6 +1392,19 @@ def create_coordinator_app(
         return service.integration_view()
 
     return app
+
+
+def _set_session_cookie(response: JSONResponse, request: Request, token: str) -> None:
+    """Кука на тот же адрес, с которого открыт дашборд. На HTTPS она помечается Secure."""
+
+    response.set_cookie(
+        "fastagg_session",
+        token,
+        httponly=True,
+        samesite="lax",
+        path="/",
+        secure=request.url.scheme == "https",
+    )
 
 
 def _remember_node_cert(service: CoordinatorService, node_id: str, pem: str) -> None:

@@ -187,6 +187,8 @@ def test_admin_login_from_a_lan_address_and_user_rights(tmp_path):
     service = _service(tmp_path)
     app = create_coordinator_app(service)
     with TestClient(app, client=("10.32.237.25", 50000)) as client:
+        assert client.get("/api/state").status_code == 200
+        service.set_auth_enabled(True)
         denied = client.get("/api/state")
         assert denied.status_code == 401
         login = client.post("/api/login", json={"name": "admin", "password": "admin"})

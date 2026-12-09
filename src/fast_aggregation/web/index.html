@@ -92,12 +92,13 @@
   </style>
 </head>
 <body>
-  <form id="login-form">
+  <form id="login-form" hidden>
     <label>Имя<input id="login-name" value="admin" /></label>
     <label>Пароль<input id="login-pass" type="password" /></label>
     <button type="submit">Войти</button>
   </form>
   <p id="password-banner" class="warn" hidden>Пароль администратора всё ещё начальный. <button type="button" id="goto-password" class="ghost">Сменить пароль</button></p>
+  <p id="request-error" class="bad"></p>
   <header>
     <div>
       <h1>fastagg <span id="header-version" class="muted"></span></h1>
@@ -368,7 +369,9 @@
     <div id="admin" class="panel">
       <section>
         <h2>Администрирование</h2>
-        <p class="muted">Учётки, архив настроек, лимиты, общие подсказки и бот. Пользователь видит чат и свои ключи. Узлы ходят к координатору без этой страницы.</p>
+        <p class="muted">Учётки, архив настроек, лимиты, общие подсказки и бот. Узлы ходят к координатору без этой страницы.</p>
+        <label>Требовать вход в дашборд<input id="auth-enabled" type="checkbox" /></label>
+        <p class="muted">По умолчанию выключено: все действия доступны без пароля. Токен между координатором и узлами не зависит от этого флажка.</p>
         <p>Если админ потерял пароль, на компьютере координатора: <code>fastagg admin-reset</code></p>
         <form id="user-form">
           <label>Имя<input id="user-name" /></label>
@@ -476,12 +479,29 @@
   <script>
     const $ = (id) => document.querySelector(id);
     const origFetch = window.fetch.bind(window);
-    window.fetch = (url, opts) => {
+    window.fetch = async (url, opts) => {
       const next = opts ? Object.assign({}, opts) : {};
       const headers = Object.assign({}, next.headers || {});
       headers["X-Fastagg-Lang"] = localStorage.getItem("fastagg-lang") || "ru";
       next.headers = headers;
-      return origFetch(url, next);
+      next.credentials = next.credentials || "same-origin";
+      const response = await origFetch(url, next);
+      const target = String(url || "");
+      if (!response.ok && target.indexOf("/api/") >= 0) {
+        let detail = "Ошибка " + response.status;
+        try {
+          const data = await response.clone().json();
+          if (data && data.detail) detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
+        } catch (error) {}
+        const box = document.querySelector("#request-error");
+        if (box) box.textContent = detail + " (" + response.status + ")";
+      }
+      const method = String((next && next.method) || "GET").toUpperCase();
+      if (response.ok && method !== "GET" && target.indexOf("/api/") >= 0) {
+        const box = document.querySelector("#request-error");
+        if (box) box.textContent = "";
+      }
+      return response;
     };
     let state = {nodes: [], phase: "idle", plan: null, engine: null};
     let capacity = null;
@@ -769,7 +789,7 @@
           <td>${esc(item.name)}${item.transfer ? `<div class="warn">${esc(item.transfer)}</div>` : ""}${adviceLine(item.name)}</td>
           <td>${mb(item.size_mib)}</td>
           <td>${mb(item.need_mib)}</td>
-          <td class="${item.fits ? "ok" : "bad"}">${esc(item.fit_text || (item.fits ? "влезет" : (item.error || "не влезет")))}${item.placement_note ? " " + esc(item.placement_note) : ""}</td>
+          <td class="${item.running || item.fits ? "ok" : "bad"}">${esc(item.running ? "запущена" : (item.fit_text || (item.fits ? "влезет" : (item.error || "не влезет"))))}${item.running ? "" : (item.placement_note ? " " + esc(item.placement_note) : "")}</td>
           <td>${modelMark(item)}<button class="ghost" data-start="${esc(item.path)}" data-restart="${item.path && state.phase === "running" && state.active_model && state.active_model.path === item.path ? "1" : ""}">${item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path === item.path ? "Перезапустить" : (item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path !== item.path ? "Переключиться на эту" : "Развернуть")}</button></td>
         </tr>`).join("") + "</tbody></table>";
     }
@@ -1150,6 +1170,8 @@
       const eng = await fetch("/api/engine");
       if (eng.ok) engine = await eng.json();
       const place = ($("#placement") && $("#placement").value) || "auto";
+      const integ = await fetch("/api/integration");
+      if (integ.ok && typeof renderIntegration === "function") renderIntegration(await integ.json());
       const files = await fetch(`/api/models?ctx=${ctx}&allow_cpu=${allow}&moe=${moe}&place=${encodeURIComponent(place)}`);
       if (!files.ok) {
         showFetchError("#models-error", files, await files.json().catch(() => ({})));
@@ -1795,7 +1817,14 @@
         "RERANK_URL=" + hostUrl + "/v1/rerank",
         "FASTAGG_TOKEN="
       ];
-      const roleLine = (title, role) => title + ": " + (role && role.available ? "да, " + (role.node_name || role.node || role.node_id || "") : "нет") + (role && role.replacing ? " (перенос)" : "");
+      const roleWhere = (role) => (role && (role.node_name || "")) || "";
+      const roleLine = (title, role) => {
+        const where = roleWhere(role);
+        if (role && role.available) return title + ": да" + (where ? ", " + where : "");
+        if (role && (role.state === "starting" || role.replacing || (role.state === "assigned" && where))) return title + ": запускается…" + (where ? " " + where : "");
+        if (role && role.state === "failed") return title + ": ошибка. " + (role.error || role.detail || "");
+        return title + ": нет" + (role && role.detail ? ". " + role.detail : "");
+      };
       $("#api-box").innerHTML = "<p>Хост: " + esc(hostUrl) + "</p><p>Из контейнера WSL: " + esc(wslUrl) + "</p>"
         + "<pre>" + esc(lines.join("\n")) + "</pre>"
         + "<p>" + esc(roleLine("Модель", info.llm)) + "</p>"
@@ -1825,9 +1854,12 @@
     async function ragPost(url, body) {
       const response = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body || {})});
       const payload = await response.json();
-      if (!response.ok) {
+        if (!response.ok) {
         const log = $("#rag-log");
-        if (log) log.textContent = payload.detail || "Не удалось выполнить действие";
+        const text = payload.detail || ("Ошибка " + response.status);
+        if (log) log.textContent = text;
+        const banner = $("#rag-banner");
+        if (banner) banner.textContent = text;
         return;
       }
       renderRag(payload);
@@ -1859,10 +1891,16 @@
     }).catch(() => {});
     async function prepareRole(role) {
       const box = $("#role-job");
-      if (box) box.textContent = "Запрос роли…";
+      if (box) box.textContent = "запускается…";
       const response = await fetch("/api/roles/prepare", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({role})});
-      const data = await response.json();
-      if (box) box.textContent = data.detail || data.status || JSON.stringify(data);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        if (box) box.textContent = data.detail || ("Ошибка " + response.status);
+        return;
+      }
+      const where = data.node_label || data.node_name || "";
+      if (box) box.textContent = "запускается…" + (where ? " " + where : "");
+      refresh();
     }
     const roleEmbed = $("#role-embed");
     if (roleEmbed) roleEmbed.onclick = () => prepareRole("embedding");
@@ -2171,16 +2209,34 @@
     if (loginForm) loginForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       const response = await fetch("/api/login", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name: $("#login-name").value, password: $("#login-pass").value})});
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
       const banner = $("#password-banner");
+      if (!response.ok) {
+        loginForm.insertAdjacentHTML("beforeend", "<div class='bad'>" + esc(data.detail || ("Ошибка " + response.status)) + "</div>");
+        return;
+      }
+      loginForm.hidden = true;
       if (banner) banner.hidden = !data.must_change;
-      if (!response.ok) loginForm.insertAdjacentHTML("beforeend", "<div class='bad'>" + esc(data.detail || "") + "</div>");
     });
     fetch("/api/session").then((response) => response.json()).then((data) => {
+      const authOn = !!data.auth_enabled;
       const banner = $("#password-banner");
-      if (banner && data.must_change) banner.hidden = false;
-      if ($("#login-form") && data.name) $("#login-form").hidden = true;
+      if ($("#login-form")) $("#login-form").hidden = !authOn || !!data.name;
+      if (banner) banner.hidden = !authOn || !data.must_change;
+      const toggle = $("#auth-enabled");
+      if (toggle) toggle.checked = authOn;
     }).catch(() => {});
+    const authToggle = $("#auth-enabled");
+    if (authToggle) authToggle.addEventListener("change", async () => {
+      const response = await fetch("/api/auth", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({enabled: authToggle.checked})});
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        authToggle.checked = !authToggle.checked;
+        return;
+      }
+      if ($("#login-form")) $("#login-form").hidden = !data.auth_enabled;
+      if ($("#password-banner")) $("#password-banner").hidden = true;
+    });
     const cancelUpdate = $("#cancel-update");
     if (cancelUpdate) cancelUpdate.onclick = async () => {
       const response = await fetch("/api/updates/cancel", {method: "POST"});

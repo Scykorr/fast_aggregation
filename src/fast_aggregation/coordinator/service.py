@@ -100,6 +100,54 @@ class CoordinatorService:
         from fast_aggregation.coordinator.live import load_metrics
 
         load_metrics(self)
+        self.auth_enabled = False
+        self._sessions: dict[str, dict] = {}
+        self._running_gpu_mb = 0.0
+        self._load_auth()
+        self._load_sessions()
+
+    def _load_auth(self) -> None:
+        path = self.data_dir / "auth.json"
+        if not path.is_file():
+            self.auth_enabled = False
+            return
+        try:
+            import json
+
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.auth_enabled = False
+            return
+        self.auth_enabled = bool(data.get("enabled")) if isinstance(data, dict) else False
+
+    def set_auth_enabled(self, enabled: bool) -> dict:
+        import json
+
+        self.auth_enabled = bool(enabled)
+        path = self.data_dir / "auth.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"enabled": self.auth_enabled}, ensure_ascii=False), encoding="utf-8")
+        return {"auth_enabled": self.auth_enabled}
+
+    def _load_sessions(self) -> None:
+        import json
+
+        path = self.data_dir / "sessions.json"
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if isinstance(data, dict):
+            self._sessions = {str(key): value for key, value in data.items() if isinstance(value, dict)}
+
+    def _save_sessions(self) -> None:
+        import json
+
+        path = self.data_dir / "sessions.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(self._sessions, ensure_ascii=False), encoding="utf-8")
 
     def _reap_orphans(self) -> None:
         try:
@@ -2359,6 +2407,7 @@ class CoordinatorService:
                         process.start()
                         self._note_server_pid(process)
                         if self._wait_until_healthy():
+                            self._running_gpu_mb = float(need.total_mb) if need is not None else 0.0
                             self.phase = "running"
                             self.error = None
                             self._watch_banner = ""
@@ -2373,6 +2422,7 @@ class CoordinatorService:
                     raise RuntimeError_(
                         f"llama-server не ответил на /health. Причина: {reason}.{code_text} {tail}".rstrip()
                     )
+                self._running_gpu_mb = float(need.total_mb) if need is not None else 0.0
                 self.phase = "running"
                 self.error = None
                 self._watch_banner = ""
@@ -2530,6 +2580,10 @@ class CoordinatorService:
         launch = dict(launch)
         launch["model_path"] = model_path
         self._launch = launch
+        try:
+            self._running_gpu_mb = Path(model_path).stat().st_size / (1024 * 1024)
+        except OSError:
+            self._running_gpu_mb = 0.0
         self.phase = "running"
         if old is not None:
             try:
@@ -2553,6 +2607,7 @@ class CoordinatorService:
         self._stop_processes(keep_aux=keep_aux)
         self.phase = "idle"
         self.plan = None
+        self._running_gpu_mb = 0.0
         self.error = None
         if not keep_launch:
             self._launch = None
@@ -2804,6 +2859,47 @@ class CoordinatorService:
             return 0
         return int(getattr(resources, "ram_available_mb", 0) or 0)
 
+    def _running_gpu_credit(self) -> float:
+        """Сколько VRAM вернётся, если остановить текущую модель. Строки считаются так, будто она уже остановлена."""
+
+        if self.phase != "running":
+            return 0.0
+        saved = float(getattr(self, "_running_gpu_mb", 0) or 0)
+        if saved > 0:
+            return saved
+        active = (self.active_model() or {}).get("path") or ""
+        if not active:
+            return 0.0
+        try:
+            return Path(active).stat().st_size / (1024 * 1024)
+        except OSError:
+            return 0.0
+
+    def _credit_devices(self, devices: list[dict]) -> None:
+        credit = self._running_gpu_credit()
+        if credit <= 0 or not devices:
+            return
+        plan = self.plan
+        weights: dict[str, float] = {}
+        if plan is not None:
+            for device in plan.devices:
+                weights[device.node_id] = weights.get(device.node_id, 0.0) + max(float(device.weight or device.memory_mb or 0), 1.0)
+        total = sum(weights.values())
+        if total <= 0:
+            richest = max(devices, key=lambda item: float(item["memory_mb"]))
+            richest["memory_mb"] = float(richest["memory_mb"]) + credit
+            return
+        seen: set[str] = set()
+        for item in devices:
+            node_id = str(item.get("node_id") or "")
+            if node_id in seen or node_id not in weights:
+                continue
+            seen.add(node_id)
+            item["memory_mb"] = float(item["memory_mb"]) + credit * (weights[node_id] / total)
+        if not seen:
+            richest = max(devices, key=lambda item: float(item["memory_mb"]))
+            richest["memory_mb"] = float(richest["memory_mb"]) + credit
+
     def _foreign_vram_credit(self, path: str | None) -> float:
         """Чужая модель не должна красить остальные строки: возвращаем её вес в ёмкость."""
 
@@ -2838,10 +2934,7 @@ class CoordinatorService:
                     layers = read_expert_layers(Path(path))
             except (OSError, ValueError):
                 layers = {}
-        credit = self._foreign_vram_credit(path)
-        if credit and devices:
-            richest = max(devices, key=lambda item: float(item["memory_mb"]))
-            richest["memory_mb"] = float(richest["memory_mb"]) + credit
+        self._credit_devices(devices)
         decision = choose_fit_plan(
             devices,
             weight_mb=float(need.weight_mb) if need is not None else 0.0,
@@ -3053,7 +3146,7 @@ class CoordinatorService:
             need, expert = self._shape_plan(str(file), need, plan, place or "auto", moe)
             if expert.get("error"):
                 raise FastAggError(str(expert["error"]))
-            credit = self._foreign_vram_credit(str(file))
+            credit = self._running_gpu_credit()
             note = expert.get("fit_text") or assert_fits(plan, need, credit_mb=credit, breakdown=breakdown)
             mode_note = str(expert.get("note") or "")
             if mode_note and mode_note not in (note or ""):
@@ -3087,6 +3180,7 @@ class CoordinatorService:
             "note": note,
             "transfer": transfer if need is not None else "",
             "fits": fits,
+            "running": bool(self.phase == "running" and (self.active_model() or {}).get("path") == str(file)),
             "fit_text": fit_text,
             "placement_note": placement_note,
             "error": error,
@@ -3799,10 +3893,18 @@ class CoordinatorService:
 
     def _llm_public(self, model: str, ctx: int) -> dict:
         node = None
+        names: list[str] = []
         if self.plan is not None and self.plan.devices:
             node = self.plan.devices[0].node_id
+            for device in self.plan.devices:
+                label = device.node_name or ""
+                if label and label not in names:
+                    names.append(label)
         elif self.node is not None:
             node = self.node.settings.node_id
+            label = getattr(self.node.settings, "name", "") or ""
+            if label:
+                names.append(label)
         persisted = getattr(self, "_persisted_llm", None) or {}
         if not model and persisted.get("model_path"):
             model = Path(str(persisted["model_path"])).name
@@ -3826,6 +3928,7 @@ class CoordinatorService:
             "error": error,
             "model": model or None,
             "node": node,
+            "node_name": ", ".join(names),
             "available": state == "available",
             "effective_ctx": ctx,
             "replacing": False,
@@ -4091,6 +4194,13 @@ class CoordinatorService:
             self._failover_role(spec, nodes)
 
     def _best_aux_node(self, spec: dict, model_path: str):
+        """GPU, только если роль влезает целиком. Иначе узел с самой свободной ОЗУ и запасом, чтобы не уйти в своп."""
+
+        from fast_aggregation.cluster.aux_runtime import measure_aux
+
+        weight, kv, scratch = measure_aux(model_path, int(spec.get("n_ctx") or 2048))
+        cpu_need = int(weight + kv + scratch + 128)
+        margin = 2048
         best = None
         best_rank: tuple | None = None
         for node in self.registry.cluster_nodes():
@@ -4098,7 +4208,13 @@ class CoordinatorService:
                 continue
             placement, nvidia = self._placement_on(spec, node, model_path)
             ram = int(node.resources.ram_available_mb or 0) if node.resources else 0
-            rank = (1 if placement.device == "gpu" else 0, nvidia if placement.device == "gpu" else 0, ram)
+            full_gpu = placement.device == "gpu" and int(placement.ngl) >= 99
+            if full_gpu:
+                rank = (1, nvidia, ram)
+            elif ram >= cpu_need + margin:
+                rank = (0, ram, 0)
+            else:
+                continue
             if best_rank is None or rank > best_rank:
                 best_rank = rank
                 best = node
@@ -4201,6 +4317,11 @@ class CoordinatorService:
         path = str(spec.get("model_path") or "")
         if self._node_has_model(node, path):
             return node
+        if Path(path).is_file():
+            uploaded = self._upload_aux_model(node, path)
+            if uploaded:
+                self._move_aux_role(spec, node, uploaded, "Файл модели отправлен на узел со свободной памятью, роль запускается там.")
+                return node
         local_id = self.node.settings.node_id if self.node is not None else ""
         others = sorted(
             self.registry.cluster_nodes(),
