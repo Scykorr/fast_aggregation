@@ -1014,6 +1014,16 @@ def create_coordinator_app(
     def cluster_status() -> dict:
         return service.deploy_view()
 
+    @app.get("/api/profile")
+    def profile() -> dict:
+        return service.profile_view()
+
+    @app.post("/api/profile")
+    def save_profile(body: dict) -> dict:
+        if "moe" in body:
+            return service.set_profile_moe(bool(body.get("moe")))
+        return service.profile_view()
+
     @app.post("/api/cluster/start")
     def start_cluster(body: StartBody) -> dict:
         try:

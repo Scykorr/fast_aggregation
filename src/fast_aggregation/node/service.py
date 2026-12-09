@@ -526,6 +526,22 @@ class NodeService:
             return bool(self._port_ready(port))
 
     def apply_program_update(self, url: str, sha256: str, token: str = "") -> dict:
+        alive = getattr(self, "_update_thread", None)
+        if alive is not None and alive.is_alive():
+            return {"status": "accepted", "stage": (self._program_progress or {}).get("stage") or "download"}
+        self._program_progress = {"stage": "accepted", "done": 0, "total": 0, "percent": 0}
+
+        def work() -> None:
+            try:
+                self._apply_program_update_sync(url, sha256, token)
+            except Exception as exc:
+                self._program_progress = {"stage": "error", "detail": str(exc), "percent": 0}
+
+        self._update_thread = threading.Thread(target=work, name="fa-node-update", daemon=True)
+        self._update_thread.start()
+        return {"status": "accepted"}
+
+    def _apply_program_update_sync(self, url: str, sha256: str, token: str = "") -> dict:
         from fast_aggregation.cluster.fetchfile import download_resume
         from fast_aggregation.cluster.program_update import silent_install_argv
         from fast_aggregation.cluster.rollout import backup_machine, verify_sha256

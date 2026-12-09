@@ -3,6 +3,16 @@
 from __future__ import annotations
 
 
+def median_mbps(samples: list[float]) -> float:
+    values = sorted(float(item) for item in samples if item is not None)
+    if not values:
+        return 0.0
+    mid = len(values) // 2
+    if len(values) % 2:
+        return values[mid]
+    return (values[mid - 1] + values[mid]) / 2
+
+
 def speed_from_samples(
     samples: list[tuple[float, int]],
     *,

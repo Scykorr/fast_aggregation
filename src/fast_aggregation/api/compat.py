@@ -234,9 +234,23 @@ def _options(body: dict) -> dict:
     return options
 
 
+def _cap_predict(requested: int, ctx: int, prompt: str) -> int:
+    prompt_tokens = max(1, len(prompt) // 4)
+    room = max(16, int(ctx or 4096) - prompt_tokens - 64)
+    asked = int(requested or 256)
+    return max(16, min(asked, room))
+
+
 def _generate(body: dict, gate: GenerationQueue, bridge: Any, *, chat: bool):
+    phase = str(getattr(getattr(bridge, "service", None), "phase", "") or "")
+    if phase in {"starting", "stopping"}:
+        return JSONResponse(
+            {"error": {"message": "Модель перезапускается, повторите запрос", "type": "server_error"}},
+            status_code=503,
+            headers={"Retry-After": "5"},
+        )
     if not bridge.llm_ready():
-        return JSONResponse({"error": "Основная модель кластера не запущена"}, status_code=503)
+        return JSONResponse({"error": "Основная модель кластера не запущена"}, status_code=503, headers={"Retry-After": "5"})
     if not gate.acquire():
         return JSONResponse(
             {"error": "Очередь генерации заполнена"},
@@ -253,6 +267,9 @@ def _generate(body: dict, gate: GenerationQueue, bridge: Any, *, chat: bool):
         stop = options.get("stop", body.get("stop"))
         model = str(body.get("model") or bridge.primary_name())
         prompt = str(body.get("prompt") or "")
+        if think is not True and not prompt.lstrip().startswith("/no_think"):
+            prompt = "/no_think\n" + prompt
+        num_predict = _cap_predict(int(num_predict or 256), int(bridge.cluster_ctx() or effective or 4096), prompt)
         system = str(body.get("system") or "")
         pieces = list(
             bridge.complete(
@@ -272,7 +289,7 @@ def _generate(body: dict, gate: GenerationQueue, bridge: Any, *, chat: bool):
         body_out: dict[str, Any] = {
             "model": model,
             "done": True,
-            "done_reason": "stop",
+            "done_reason": "length" if num_predict and len(text.split()) >= int(num_predict) else "stop",
             "effective_ctx": effective,
             "clamped": clamped,
             "context_length": bridge.cluster_ctx(),

@@ -97,7 +97,7 @@
     <label>Пароль<input id="login-pass" type="password" /></label>
     <button type="submit">Войти</button>
   </form>
-  <p id="password-banner" class="warn" hidden>Пароль администратора всё ещё начальный. Смените его на странице «Администрирование».</p>
+  <p id="password-banner" class="warn" hidden>Пароль администратора всё ещё начальный. <button type="button" id="goto-password" class="ghost">Сменить пароль</button></p>
   <header>
     <div>
       <h1>fastagg <span id="header-version" class="muted"></span></h1>
@@ -112,6 +112,7 @@
     <button type="button" data-tab="models">Модели</button>
     <button type="button" data-tab="chat">Чат</button>
     <button type="button" data-tab="api">Интеграции</button>
+    <button type="button" data-tab="monitor">Мониторинг</button>
     <button type="button" data-tab="admin">Администрирование</button>
   </nav>
   <p id="version-warn" class="warn" hidden></p>
@@ -215,6 +216,7 @@
     <div id="models" class="panel">
       <section>
         <h2>Что поместится</h2>
+        <p class="muted">Каталог ниже — оценка на одной машине без выгрузки экспертов. Строки файлов учитывают кластер и галочку MoE.</p>
         <form id="ctx-form">
           <label>Контекст
             <select id="ctx-preset">
@@ -346,6 +348,21 @@
         <pre id="rag-log"></pre>
       </section>
     </div>
+    <div id="monitor" class="panel">
+      <section>
+        <h2>Что происходит сейчас</h2>
+        <div id="monitor-feed" class="muted">Ждём снимок.</div>
+      </section>
+      <section>
+        <h2>Узлы</h2>
+        <div id="monitor-nodes"></div>
+      </section>
+      <section>
+        <h2>Сеть</h2>
+        <p class="muted">Счётчики пассивные, раз в несколько секунд. Замер канала и поиск устройств — только по кнопке на вкладке «Узлы».</p>
+        <div id="monitor-net"></div>
+      </section>
+    </div>
     <div id="admin" class="panel">
       <section>
         <h2>Администрирование</h2>
@@ -438,6 +455,7 @@
               <button type="button" id="export-chat" class="ghost">Скачать .md</button>
               <button type="button" id="mic" class="ghost">Микрофон</button>
               <label>Модель<select id="chat-model"></select></label>
+              <label>Думать<input id="think" type="checkbox" /></label>
               <label>Вторая модель<select id="chat-model-b"></select></label>
               <button type="button" id="side-by-side" class="ghost">Сравнить две модели</button>
               <label>Общая подсказка<select id="prompt-pick"></select></label>
@@ -557,10 +575,25 @@
       const modelPick = $("#chat-model");
       const modelPickB = $("#chat-model-b");
       if (modelPick) {
-        const options = (models || []).map((item) => `<option value="${esc(item.name)}">${esc(item.name)}</option>`).join("");
-        if (modelPick.dataset.sig !== options) { modelPick.innerHTML = options; modelPick.dataset.sig = options; }
-        if (modelPickB && modelPickB.dataset.sig !== options) { modelPickB.innerHTML = options; modelPickB.dataset.sig = options; }
+        const chatModels = (models || []).filter((item) => !/bge|rerank|embed/i.test(item.name || ""));
+        const preferred = (state.active_model && state.active_model.name) || (chatModels[0] && chatModels[0].name) || "";
+        const options = chatModels.map((item) => `<option value="${esc(item.name)}">${esc(item.name)}</option>`).join("");
+        if (modelPick.dataset.sig !== options) {
+          modelPick.innerHTML = options;
+          modelPick.dataset.sig = options;
+          if (preferred) modelPick.value = preferred;
+        }
+        if (modelPickB && modelPickB.dataset.sig !== options) {
+          modelPickB.innerHTML = options;
+          modelPickB.dataset.sig = options;
+        }
       }
+      const moeBox = $("#moe-offload");
+      if (moeBox && document.activeElement !== moeBox && state.profile && typeof state.profile.moe === "boolean") {
+        moeBox.checked = state.profile.moe;
+        localStorage.setItem("fastagg-moe", state.profile.moe ? "1" : "0");
+      }
+      renderMonitor();
       const metricsBox = $("#metrics-box");
       if (metricsBox && state.metrics) metricsBox.textContent = "Точек графика: " + state.metrics.length;
       const mismatches = (state.nodes || []).filter((node) => node.version_mismatch);
@@ -706,6 +739,8 @@
     }
 
     function adviceLine(name) {
+      const own = (models || []).find((item) => item.name === name);
+      if (own && own.fit_text) return "";
       const groups = (modelsAdvice || []);
       for (const group of groups) {
         const hit = (group.options || []).find((row) => row.name === name);
@@ -908,7 +943,9 @@
       paintMessages(chat);
     }
     function messageHtml(message, index) {
-      const body = message.role === "assistant" ? renderMarkdown(message.content || "") : esc(message.content || "");
+      const thinkBlock = message.reasoning ? "<details><summary>Размышление</summary><div class='muted'>" + esc(message.reasoning) + "</div></details>" : "";
+      const errBlock = message.error ? "<div class='bad'>" + esc(message.error) + "</div>" : "";
+      const body = message.role === "assistant" ? thinkBlock + renderMarkdown(message.content || "") + errBlock : esc(message.content || "");
       const sources = (message.sources || []).map((item) => esc(item.file) + (item.page ? " стр. " + item.page : "")).join(", ");
       const sourceLine = sources ? `<div class="stat">Источники: ${sources}</div>` : "";
       const stats = message.stats ? `<div class="stat">${esc(statLine(message.stats))}</div>` : "";
@@ -947,11 +984,42 @@
     function statLine(stats) {
       const bits = [];
       if (stats.tps != null) bits.push(Number(stats.tps).toFixed(1) + " ток/с");
+      if (stats.context) bits.push("контекст занят " + stats.context);
+      if (stats.prompt_tps != null) bits.push("чтение " + Math.round(stats.prompt_tps) + " ток/с");
       if (stats.ttft_ms != null) bits.push("первый токен " + Math.round(stats.ttft_ms) + " мс");
       if (stats.tokens != null) bits.push(stats.tokens + " токенов");
       if (stats.mode) bits.push(stats.mode);
       if (stats.nodes) bits.push(stats.nodes);
       return bits.join(" · ");
+    }
+    function renderMonitor() {
+      const feed = $("#monitor-feed");
+      const nodesBox = $("#monitor-nodes");
+      const net = $("#monitor-net");
+      if (!feed) return;
+      const deploy = state.deploy || {};
+      const bits = [state.phase || "idle"];
+      if (deploy.label) bits.push(deploy.label);
+      if (deploy.detail) bits.push(deploy.detail);
+      if (state.error) bits.push(state.error);
+      const watch = state.watchdog && state.watchdog.banner;
+      if (watch) bits.push(watch);
+      feed.textContent = bits.filter(Boolean).join(" · ");
+      if (nodesBox) {
+        const rows = state.nodes || [];
+        nodesBox.innerHTML = rows.length ? "<table><thead><tr><th>Машина</th><th>GPU</th><th>ОЗУ</th><th>Сеть</th></tr></thead><tbody>" + rows.map((node) => {
+          const res = node.resources || {};
+          const gpu = (res.gpus || [])[0] || {};
+          return "<tr><td>" + esc(node.label || node.name) + "</td><td>" + esc(gpu.name || "нет") + " " + (gpu.vram_free_mb != null ? Math.round(gpu.vram_free_mb) + " МиБ свободно" : "") + (gpu.temperature_c != null ? ", " + Math.round(gpu.temperature_c) + " °C" : "") + "</td><td>" + (res.ram_available_mb != null ? Math.round(res.ram_available_mb) + " МиБ" : "н/д") + "</td><td>" + (node.bandwidth_mbps != null ? node.bandwidth_mbps + " Мбит/с" : "н/д") + (node.rtt_ms != null ? ", " + node.rtt_ms + " мс" : "") + "</td></tr>";
+        }).join("") + "</tbody></table>" : "Узлов нет.";
+      }
+      if (net) {
+        const links = state.links || [];
+        net.textContent = links.map((item) => (item.name || "") + " " + (item.bandwidth_mbps != null ? item.bandwidth_mbps + " Мбит/с медиана" : "замер не во время нагрузки") + (item.rtt_ms != null ? ", " + item.rtt_ms + " мс" : "")).join("; ") || "Замеров ещё нет.";
+      }
+    }
+    function inlineFormat(text) {
+      return text.replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>").replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
     }
     function renderMarkdown(text) {
       const fences = [];
@@ -986,11 +1054,11 @@
           continue;
         }
         const item = line.match(/^\s*(?:[-*]|\d+\.)\s+(.*)$/);
-        if (item) { list += "<li>" + item[1] + "</li>"; continue; }
+        if (item) { list += "<li>" + inlineFormat(item[1]) + "</li>"; continue; }
         flush();
         const heading = line.match(/^(#{1,3})\s+(.*)$/);
-        if (heading) { html += "<h" + heading[1].length + ">" + heading[2] + "</h" + heading[1].length + ">"; continue; }
-        if (line.trim()) html += "<p>" + line + "</p>";
+        if (heading) { html += "<h" + heading[1].length + ">" + inlineFormat(heading[2]) + "</h" + heading[1].length + ">"; continue; }
+        if (line.trim()) html += "<p>" + inlineFormat(line) + "</p>";
       }
       flush();
       window.__codeBlocks = fences;
@@ -1007,9 +1075,11 @@
     function bindMoeToggle() {
       const box = $("#moe-offload");
       if (!box) return;
-      box.checked = localStorage.getItem("fastagg-moe") === "1";
+      const saved = localStorage.getItem("fastagg-moe");
+      if (saved === "1" || saved === "0") box.checked = saved === "1";
       box.addEventListener("change", () => {
         localStorage.setItem("fastagg-moe", box.checked ? "1" : "0");
+        fetch("/api/profile", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({moe: box.checked})}).catch(() => {});
         refresh();
       });
     }
@@ -1403,14 +1473,31 @@
       devices.forEach((item) => { if (names.indexOf(item.node_name) < 0) names.push(item.node_name); });
       return {mode: names.length > 1 ? "разделение" : "один узел", nodes: names.join(", ")};
     }
+    function estimateTokens(text) {
+      return Math.max(1, Math.ceil(String(text || "").length / 4));
+    }
+    function trimMessages(messages, ctx) {
+      const room = Math.max(256, Number(ctx) - 256);
+      const kept = messages.slice();
+      let used = kept.reduce((sum, item) => sum + estimateTokens(typeof item.content === "string" ? item.content : JSON.stringify(item.content || "")), 0);
+      while (kept.length > 2 && used > room) {
+        const drop = kept[0].role === "system" && kept.length > 1 ? 1 : 0;
+        used -= estimateTokens(typeof kept[drop].content === "string" ? kept[drop].content : "");
+        kept.splice(drop, 1);
+      }
+      return {messages: kept, used};
+    }
     async function streamAnswer(chat) {
       const preset = presets[activeModelName()] || {};
-      const messages = chat.messages.slice(0, -1).map((item) => {
+      const ctx = Number(($("#ctx") && $("#ctx").value) || preset.ctx || (state.profile && state.profile.ctx_size) || 4096);
+      let messages = chat.messages.slice(0, -1).map((item) => {
         if (item.image) {
           return {role: item.role, content: [{type: "text", text: item.prompt || item.content}, {type: "image_url", image_url: {url: item.image}}]};
         }
         return {role: item.role, content: item.prompt || item.content};
       });
+      const trimmed = trimMessages(messages, ctx);
+      messages = trimmed.messages;
       if (preset.system) messages.unshift({role: "system", content: preset.system});
       const picked = $("#prompt-pick") && $("#prompt-pick").value;
       if (picked) messages.unshift({role: "system", content: picked});
@@ -1427,7 +1514,11 @@
       }
       if (preset.temperature != null && preset.temperature !== "") body.temperature = Number(preset.temperature);
       if (preset.top_p != null && preset.top_p !== "") body.top_p = Number(preset.top_p);
-      if (preset.max_tokens != null && preset.max_tokens !== "") body.max_tokens = Number(preset.max_tokens);
+      const asked = preset.max_tokens != null && preset.max_tokens !== "" ? Number(preset.max_tokens) : 1024;
+      const room = Math.max(16, ctx - trimmed.used - 64);
+      body.max_tokens = Math.min(asked, room);
+      body.think = Boolean($("#think") && $("#think").checked);
+      if (!body.think) body.chat_template_kwargs = {enable_thinking: false};
       chatAbort = new AbortController();
       const started = performance.now();
       let sawToken = false;
@@ -1468,18 +1559,36 @@
             if (delta && delta.tool_calls) {
               target.content += "\n[инструмент] " + JSON.stringify(delta.tool_calls);
             }
+            if (delta && delta.reasoning_content) {
+              target.reasoning = (target.reasoning || "") + delta.reasoning_content;
+            }
             if (delta && delta.content) {
               if (!sawToken) { sawToken = true; target.stats.ttft_ms = performance.now() - started; }
               target.content += delta.content;
               target.stats.tokens = (target.stats.tokens || 0) + 1;
             }
+            const choice = json.choices && json.choices[0];
+            if (choice && choice.finish_reason === "length") target.truncated = true;
+            if (json.error) throw new Error(json.error.message || json.error);
             const usage = json.usage || {};
             if (usage.completion_tokens) target.stats.tokens = usage.completion_tokens;
             if (json.timings && json.timings.predicted_per_second) target.stats.tps = json.timings.predicted_per_second;
-          } catch (error) { /* неполный JSON */ }
+            if (json.timings && json.timings.prompt_per_second) target.stats.prompt_tps = json.timings.prompt_per_second;
+          } catch (error) {
+            if (error && error.message && error.message !== "Unexpected token") target.error = error.message;
+          }
         }
         renderChats();
       }
+      if (buffer.trim()) {
+        const trimmedLine = buffer.trim();
+        if (trimmedLine.startsWith("data:") && trimmedLine.slice(5).trim() !== "[DONE]") {
+          try { JSON.parse(trimmedLine.slice(5).trim()); } catch (error) { target.error = target.error || "Поток оборвался"; }
+        }
+      }
+      if (target.truncated) target.content += "\n\nответ оборван: не хватило контекста";
+      target.stats.context = trimmed.used + "/" + ctx;
+      renderChats();
     }
     $("#messages").addEventListener("click", async (event) => {
       const index = event.target.dataset && event.target.dataset.copy;
@@ -1666,7 +1775,7 @@
         "RERANK_URL=" + hostUrl + "/v1/rerank",
         "FASTAGG_TOKEN="
       ];
-      const roleLine = (title, role) => title + ": " + (role && role.available ? "да, узел " + (role.node_id || "") : "нет") + (role && role.replacing ? " (перенос)" : "");
+      const roleLine = (title, role) => title + ": " + (role && role.available ? "да, " + (role.node_name || role.node || role.node_id || "") : "нет") + (role && role.replacing ? " (перенос)" : "");
       $("#api-box").innerHTML = "<p>Хост: " + esc(hostUrl) + "</p><p>Из контейнера WSL: " + esc(wslUrl) + "</p>"
         + "<pre>" + esc(lines.join("\n")) + "</pre>"
         + "<p>" + esc(roleLine("Модель", info.llm)) + "</p>"
@@ -2077,6 +2186,11 @@
     fetch("/api/integration").then((response) => response.json()).then(renderIntegration).catch(() => {});
 
     bindMoeToggle();
+    const gotoPass = $("#goto-password");
+    if (gotoPass) gotoPass.onclick = () => {
+      const tab = document.querySelector("[data-tab='admin']");
+      if (tab) tab.click();
+    };
     refresh();
     setInterval(refresh, 2000);
     fetch("/api/models/pull").then((response) => response.json()).then((job) => {

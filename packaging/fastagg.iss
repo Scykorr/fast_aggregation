@@ -3,13 +3,13 @@
 
 #define MyAppName "fastagg"
 #ifndef MyAppVersion
-#define MyAppVersion "1.1.4"
+#define MyAppVersion "1.1.5"
 #endif
 #ifndef MyAppVersionFull
-#define MyAppVersionFull "1.1.4"
+#define MyAppVersionFull "1.1.5"
 #endif
 #ifndef MyAppVersionQuad
-#define MyAppVersionQuad "1.1.4.0"
+#define MyAppVersionQuad "1.1.5.0"
 #endif
 #define MyAppExe "fastagg.exe"
 
@@ -23,7 +23,7 @@ DefaultDirName={autopf}\fastagg
 DefaultGroupName=fastagg
 OutputDir=..\dist\installer
 #ifndef SetupBaseName
-#define SetupBaseName "fastagg-setup-1.1.4"
+#define SetupBaseName "fastagg-setup-1.1.5"
 #endif
 OutputBaseFilename={#SetupBaseName}
 Compression=lzma2
@@ -166,8 +166,31 @@ begin
   BroadcastEnvironmentChange;
 end;
 
+procedure SavePreviousInstaller;
+var
+  Dir, Current: String;
+  FindRec: TFindRec;
+begin
+  Dir := ExpandConstant('{%USERPROFILE}\.fast_aggregation\updates');
+  ForceDirectories(Dir);
+  Current := ExpandConstant('{srcexe}');
+  if FindFirst(Dir + '\fastagg-setup*.exe', FindRec) then
+  begin
+    try
+      repeat
+        if CompareText(Dir + '\' + FindRec.Name, Current) <> 0 then
+          FileCopy(Dir + '\' + FindRec.Name, Dir + '\previous.exe', False);
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if CurStep = ssInstall then
+    SavePreviousInstaller;
   if CurStep = ssPostInstall then
     AddInstallDirToPath;
 end;

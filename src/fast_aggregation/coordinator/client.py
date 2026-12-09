@@ -219,17 +219,20 @@ class HttpNodeClient:
         json: dict | None = None,
     ) -> dict:
         errors: list[str] = []
-        for scheme in self._scheme_order(host, port):
+        schemes = self._scheme_order(host, port)
+        if method.upper() != "GET":
+            schemes = ["http"] if "http" in schemes else schemes[:1]
+        for scheme in schemes:
             try:
                 data = self._call(scheme, host, port, method, path, timeout, json=json)
             except FastAggError as exc:
                 errors.append(str(exc))
-                if _transport_failure(str(exc)):
+                if method.upper() == "GET" and _transport_failure(str(exc)):
                     continue
                 raise
             self._schemes[(host, port)] = scheme
             return data
-        raise FastAggError(errors[-1] if errors else f"Нет связи с узлом {host}:{port}")
+        raise FastAggError(errors[0] if errors else f"Нет связи с узлом {host}:{port}")
 
     def _request(self, method: str, url: str, timeout: float, json: dict | None = None) -> dict:
         return _request(method, url, timeout, json=json, headers=self._headers(), verify=self.verify)
