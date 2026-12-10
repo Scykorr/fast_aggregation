@@ -40,6 +40,7 @@ class ManagedProcess:
         creationflags = 0
         if os.name == "nt":
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            ensure_kill_job()
         environment = os.environ.copy()
         environment.setdefault("GGML_RPC_NO_RDMA", "1")
         if self.env:
@@ -57,6 +58,7 @@ class ManagedProcess:
             env=environment,
             creationflags=creationflags,
         )
+        _assign_pid(self._proc.pid)
         self._thread = threading.Thread(target=self._pump, name="fa-proc-log", daemon=True)
         self._thread.start()
 
@@ -150,27 +152,164 @@ def kill_process_tree(pid: int) -> None:
         return
 
 
+KILL_ON_JOB_CLOSE = 0x2000
+
+
+def ensure_kill_job():
+    """Windows Job Object: при закрытии консоли потомки llama.cpp завершаются вместе с нами."""
+
+    if os.name != "nt":
+        return None
+    global _KILL_JOB
+    if _KILL_JOB:
+        return _KILL_JOB
+    import ctypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class Basic(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", ctypes.c_uint32),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", ctypes.c_uint32),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", ctypes.c_uint32),
+            ("SchedulingClass", ctypes.c_uint32),
+        ]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint64) for name in (
+            "ReadOperationCount",
+            "WriteOperationCount",
+            "OtherOperationCount",
+            "ReadTransferCount",
+            "WriteTransferCount",
+            "OtherTransferCount",
+        )]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", Basic),
+            ("IoInfo", IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    kernel.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    kernel.SetInformationJobObject.restype = ctypes.c_bool
+    kernel.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel.AssignProcessToJobObject.restype = ctypes.c_bool
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32]
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel.CloseHandle.restype = ctypes.c_bool
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    info = Extended()
+    info.BasicLimitInformation.LimitFlags = KILL_ON_JOB_CLOSE
+    if not kernel.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+        kernel.CloseHandle(job)
+        return None
+    kernel.AssignProcessToJobObject(job, kernel.GetCurrentProcess())
+    _KILL_JOB = job
+    return job
+
+
+def _assign_pid(pid: int | None) -> None:
+    """Кладёт уже запущенный процесс в Job Object. На других ОС ничего не делает."""
+
+    if os.name != "nt" or not _KILL_JOB or not pid:
+        return
+    import ctypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32]
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel.AssignProcessToJobObject.restype = ctypes.c_bool
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel.CloseHandle.restype = ctypes.c_bool
+    handle = kernel.OpenProcess(0x0100 | 0x0001, False, int(pid))
+    if not handle:
+        return
+    try:
+        kernel.AssignProcessToJobObject(_KILL_JOB, handle)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def install_close_handler(callback) -> bool:
+    """CTRL_CLOSE_EVENT, завершение сеанса и выключение Windows. На других ОС ничего не делает."""
+
+    if os.name != "nt" or callback is None:
+        return False
+    import ctypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
+    def _handler(event):
+        if event in {2, 5, 6}:
+            try:
+                callback()
+            except Exception:
+                pass
+            return True
+        return False
+
+    global _CLOSE_HANDLER
+    _CLOSE_HANDLER = _handler
+    prototype = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
+    kernel.SetConsoleCtrlHandler.argtypes = [prototype, ctypes.c_bool]
+    kernel.SetConsoleCtrlHandler.restype = ctypes.c_bool
+    return bool(kernel.SetConsoleCtrlHandler(_handler, True))
+
+
+_KILL_JOB = None
+_CLOSE_HANDLER = None
+
+
+def remember_server_pid(data_dir: Path, pid: int) -> None:
+    path = Path(data_dir) / "servers.pids"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(f"{int(pid)}\n")
+
+
 def reap_orphaned_servers(
     runtimes_dir: Path,
     *,
     listing: Callable[[], Iterable[tuple[int, str]]] | None = None,
     kill: Callable[[int], None] | None = None,
+    pid_file: Path | None = None,
 ) -> list[int]:
-    """Останавливает ggml-rpc-server и llama-server, запущенные из каталога сборок.
+    """Останавливает llama-server и rpc-server из нашего каталога сборок.
 
-    Совпадение только по пути исполняемого файла под ``runtimes_dir``. Чужие
-    llama-server из других каталогов не трогаются.
+    Совпадение по пути под ``runtimes_dir`` либо по pid-файлу, если текущий
+    исполняемый файл всё ещё лежит там же. Чужой llama-server из другого
+    каталога не трогается, даже если его pid когда-то попал в файл.
     """
 
     root = Path(runtimes_dir).resolve()
     rows = list((listing or process_executables)())
+    remembered = _read_pid_file(pid_file)
     stopper = kill or kill_process_tree
     stopped: list[int] = []
     for pid, exe in rows:
         path = _exe_path(exe)
-        if path is None or path.name.lower() not in _RUNTIME_NAMES:
+        if path is None or not _is_under(path, root):
             continue
-        if not _is_under(path, root):
+        named = path.name.lower() in _RUNTIME_NAMES
+        if not named and int(pid) not in remembered:
             continue
         log.info(
             "Останавливаю осиротевший %s, pid %s: процесс из %s остался после прошлого запуска и занимает видеопамять",
@@ -181,6 +320,17 @@ def reap_orphaned_servers(
         stopper(int(pid))
         stopped.append(int(pid))
     return stopped
+
+
+def _read_pid_file(path: Path | None) -> set[int]:
+    if path is None or not Path(path).is_file():
+        return set()
+    found: set[int] = set()
+    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+        text = line.strip()
+        if text.isdigit():
+            found.add(int(text))
+    return found
 
 
 def process_executables() -> list[tuple[int, str]]:

@@ -92,12 +92,13 @@
   </style>
 </head>
 <body>
-  <form id="login-form">
+  <form id="login-form" hidden>
     <label>Имя<input id="login-name" value="admin" /></label>
     <label>Пароль<input id="login-pass" type="password" /></label>
     <button type="submit">Войти</button>
   </form>
   <p id="password-banner" class="warn" hidden>Пароль администратора всё ещё начальный. <button type="button" id="goto-password" class="ghost">Сменить пароль</button></p>
+  <p id="request-error" class="bad"></p>
   <header>
     <div>
       <h1>fastagg <span id="header-version" class="muted"></span></h1>
@@ -216,7 +217,7 @@
     <div id="models" class="panel">
       <section>
         <h2>Что поместится</h2>
-        <p class="muted">Каталог ниже — оценка на одной машине без выгрузки экспертов. Строки файлов учитывают кластер и галочку MoE.</p>
+        <p class="muted">Строки файлов и каталог считают одну и ту же видеопамять всех узлов. Авторежим сначала пробует одну машину, затем разрез, и только остаток экспертов уходит в ОЗУ.</p>
         <form id="ctx-form">
           <label>Контекст
             <select id="ctx-preset">
@@ -237,12 +238,12 @@
           </label>
           <label>Размещение
             <select id="placement">
-              <option value="auto">Если влезает на одну машину — держать там</option>
+              <option value="auto">Сначала одна машина, если не влезает — разрез по всем узлам</option>
               <option value="split">Разделить между узлами</option>
               <option value="replica">Копия на каждом узле</option>
             </select>
           </label>
-          <p class="muted">Одна машина быстрее для одного диалога. Разрез нужен, когда модель не влезает в одну карту. Копии дают больше одновременных запросов; пока поднимается одна копия, если файл модели есть только на координаторе.</p>
+          <p class="muted">Авторежим сначала пробует одну карту. Если модель не входит, слои делятся между узлами, и только остаток экспертов уходит в ОЗУ координатора.</p>
           <p id="ctx-hint" class="muted"></p>
           <button type="button" id="auto-ctx" class="ghost">Подобрать контекст</button>
           <label>Черновик<input id="draft-path" placeholder="маленький GGUF той же семьи" /></label>
@@ -256,6 +257,8 @@
           <div id="split-box" class="muted"></div>
           <p id="draft-warn" class="warn"></p>
           <button type="button" id="prepare-nodes" class="ghost">Подготовить узлы</button>
+          <button type="button" id="stop-all" class="ghost">Остановить всё</button>
+          <button type="button" id="power-off" class="ghost">Выключить</button>
           <button type="button" id="catalog-btn" class="ghost">Каталог моделей</button>
           <button type="button" id="draft-compare" class="ghost">Сравнить с черновиком</button>
           <div id="catalog-box" class="muted"></div>
@@ -313,9 +316,13 @@
         <p>
           <button type="button" id="role-embed">Эмбеддинги (bge-m3-Q8_0)</button>
           <button type="button" id="role-rerank" class="ghost">Реранкер (bge-reranker-v2-m3-Q8_0)</button>
+          <button type="button" id="role-restart-embed" class="ghost">Перезапустить роль эмбеддингов</button>
+          <button type="button" id="role-restart-rerank" class="ghost">Перезапустить роль реранкера</button>
+          <button type="button" id="rag-bundle" class="ghost">Проверить связку RAG</button>
           <button type="button" id="program-update" class="ghost">Обновить программу</button>
         </p>
         <p id="role-job" class="muted"></p>
+        <div id="rag-bundle-box"></div>
         <div id="api-box">Загрузка…</div>
       </section>
       <section>
@@ -366,7 +373,9 @@
     <div id="admin" class="panel">
       <section>
         <h2>Администрирование</h2>
-        <p class="muted">Учётки, архив настроек, лимиты, общие подсказки и бот. Пользователь видит чат и свои ключи. Узлы ходят к координатору без этой страницы.</p>
+        <p class="muted">Учётки, архив настроек, лимиты, общие подсказки и бот. Узлы ходят к координатору без этой страницы.</p>
+        <label>Требовать вход в дашборд<input id="auth-enabled" type="checkbox" /></label>
+        <p class="muted">По умолчанию выключено: все действия доступны без пароля. Токен между координатором и узлами не зависит от этого флажка.</p>
         <p>Если админ потерял пароль, на компьютере координатора: <code>fastagg admin-reset</code></p>
         <form id="user-form">
           <label>Имя<input id="user-name" /></label>
@@ -474,12 +483,29 @@
   <script>
     const $ = (id) => document.querySelector(id);
     const origFetch = window.fetch.bind(window);
-    window.fetch = (url, opts) => {
+    window.fetch = async (url, opts) => {
       const next = opts ? Object.assign({}, opts) : {};
       const headers = Object.assign({}, next.headers || {});
       headers["X-Fastagg-Lang"] = localStorage.getItem("fastagg-lang") || "ru";
       next.headers = headers;
-      return origFetch(url, next);
+      next.credentials = next.credentials || "same-origin";
+      const response = await origFetch(url, next);
+      const target = String(url || "");
+      if (!response.ok && target.indexOf("/api/") >= 0) {
+        let detail = "Ошибка " + response.status;
+        try {
+          const data = await response.clone().json();
+          if (data && data.detail) detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
+        } catch (error) {}
+        const box = document.querySelector("#request-error");
+        if (box) box.textContent = detail + " (" + response.status + ")";
+      }
+      const method = String((next && next.method) || "GET").toUpperCase();
+      if (response.ok && method !== "GET" && target.indexOf("/api/") >= 0) {
+        const box = document.querySelector("#request-error");
+        if (box) box.textContent = "";
+      }
+      return response;
     };
     let state = {nodes: [], phase: "idle", plan: null, engine: null};
     let capacity = null;
@@ -696,7 +722,7 @@
           <td>${esc(res.cpu_model || "—")}<div class="muted">${res.cpu_percent != null ? Math.round(res.cpu_percent) + "% · " : ""}${mb(res.ram_available_mb)} своб.</div></td>
           <td>${gpus}${rpcLine}</td>
           <td>${res.temperature_c != null ? Math.round(res.temperature_c) + " °C" : "н/д"}<div class="muted">${res.battery_percent != null ? "батарея " + Math.round(res.battery_percent) + "%" : esc(res.device_class || "")}</div></td>
-          <td>${node.bandwidth_mbps != null ? node.bandwidth_mbps + " Мбит/с" : "н/д"}${node.bandwidth_mbps != null && node.bandwidth_mbps < 1000 ? `<div class="warn">медленнее 1 Гбит/с</div>` : ""}<div class="muted">${node.rtt_ms != null ? node.rtt_ms + " мс" : ""}</div></td>
+          <td>${node.bandwidth_mbps != null ? node.bandwidth_mbps + " Мбит/с" : "н/д"}${node.bandwidth_mbps != null && node.bandwidth_mbps < 500 ? `<div class="warn">медленнее 500 Мбит/с, проверьте кабель или порт коммутатора</div>` : ""}<div class="muted">${node.bandwidth_at ? "замер " + new Date(node.bandwidth_at * 1000).toLocaleTimeString() : ""}${node.rtt_ms != null ? " " + node.rtt_ms + " мс" : ""}</div><button type="button" class="ghost" data-measure="${esc(node.node_id)}">Измерить</button></td>
           <td>${node.availability === "starting" ? "запускается" : (node.availability === "unavailable" || !node.online ? "недоступен" : (limits.excluded ? "исключён" : "в расчёте"))}${node.paired === false ? "<div class='warn'>не сопряжён</div>" : ""}${reason && (res.gpus || []).length ? `<div class="warn">${esc(reason)}</div>` : ""}${node.last_error && node.last_error !== reason ? `<div class="warn">${esc(node.last_error)}</div>` : ""}${node.reach && node.reach.text && node.reach.text !== node.last_error ? `<div class="warn">${esc(node.reach.text)}</div>` : ""}${node.reach && node.reach.hint ? `<div class="muted">${esc(node.reach.hint)}</div>` : ""}${node.reach && node.reach.command && !node.reach.local ? `<div class="muted">${esc(node.reach.command)}</div>` : ""}${node.reach && node.reach.local && node.reach.fix === "firewall" ? `<button type="button" class="ghost" data-firewall="${esc(node.host)}">Открыть порт</button>` : ""}${node.mac ? `<button type="button" class="ghost" data-wake="${esc(node.node_id)}">Разбудить</button>` : ""}<div class="muted">${esc(node.summary || "")}</div></td>
           <td>
             ${cacheForm(node)}
@@ -767,7 +793,7 @@
           <td>${esc(item.name)}${item.transfer ? `<div class="warn">${esc(item.transfer)}</div>` : ""}${adviceLine(item.name)}</td>
           <td>${mb(item.size_mib)}</td>
           <td>${mb(item.need_mib)}</td>
-          <td class="${item.fits ? "ok" : "bad"}">${esc(item.fit_text || (item.fits ? "влезет" : (item.error || "не влезет")))}</td>
+          <td class="${item.running || item.fits ? "ok" : "bad"}">${esc(item.running ? "запущена" : (item.fit_text || (item.fits ? "влезет" : (item.error || "не влезет"))))}${item.running ? "" : (item.placement_note ? " " + esc(item.placement_note) : "")}</td>
           <td>${modelMark(item)}<button class="ghost" data-start="${esc(item.path)}" data-restart="${item.path && state.phase === "running" && state.active_model && state.active_model.path === item.path ? "1" : ""}">${item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path === item.path ? "Перезапустить" : (item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path !== item.path ? "Переключиться на эту" : "Развернуть")}</button></td>
         </tr>`).join("") + "</tbody></table>";
     }
@@ -1079,9 +1105,69 @@
       if (saved === "1" || saved === "0") box.checked = saved === "1";
       box.addEventListener("change", () => {
         localStorage.setItem("fastagg-moe", box.checked ? "1" : "0");
-        fetch("/api/profile", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({moe: box.checked})}).catch(() => {});
+        saveProfile();
         refresh();
       });
+    }
+    function applyProfile(profile) {
+      if (!profile || window.__profileApplied) return;
+      window.__profileApplied = true;
+      const ctx = Number(profile.ctx_size) || 0;
+      if (ctx && $("#ctx")) $("#ctx").value = String(ctx);
+      const preset = $("#ctx-preset");
+      if (preset && ctx) {
+        const known = ["4096", "8192", "16384", "32768"];
+        preset.value = known.indexOf(String(ctx)) >= 0 ? String(ctx) : "custom";
+      }
+      if (profile.cache_type && $("#kv-cache")) $("#kv-cache").value = profile.cache_type;
+      if (profile.placement && $("#placement")) $("#placement").value = profile.placement;
+      if (typeof profile.moe === "boolean" && $("#moe-offload")) {
+        $("#moe-offload").checked = profile.moe;
+        localStorage.setItem("fastagg-moe", profile.moe ? "1" : "0");
+      }
+      if ($("#draft-path") && profile.draft_path) $("#draft-path").value = profile.draft_path;
+      if ($("#lora-scale") && profile.lora_scale != null) $("#lora-scale").value = profile.lora_scale;
+      if ($("#use-jinja")) $("#use-jinja").checked = !!profile.jinja;
+      if ($("#tune-split") && typeof profile.tune === "boolean") $("#tune-split").checked = profile.tune;
+      if ($("#allow-cpu") && typeof profile.allow_cpu === "boolean") $("#allow-cpu").checked = profile.allow_cpu;
+    }
+    function currentProfile() {
+      return {
+        ctx_size: Number(($("#ctx") && $("#ctx").value) || 4096),
+        cache_type: ($("#kv-cache") && $("#kv-cache").value) || "f16",
+        placement: ($("#placement") && $("#placement").value) || "auto",
+        moe: moeEnabled(),
+        draft_path: ($("#draft-path") && $("#draft-path").value) || "",
+        lora_path: ($("#lora-pick") && $("#lora-pick").value) || "",
+        lora_scale: Number(($("#lora-scale") && $("#lora-scale").value) || 1),
+        jinja: Boolean($("#use-jinja") && $("#use-jinja").checked),
+        tune: Boolean($("#tune-split") && $("#tune-split").checked),
+        allow_cpu: Boolean($("#allow-cpu") && $("#allow-cpu").checked)
+      };
+    }
+    function saveProfile() {
+      fetch("/api/profile", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(currentProfile())}).catch(() => {});
+    }
+    function bindPlacement() {
+      const select = $("#placement");
+      if (select) select.addEventListener("change", () => { saveProfile(); refresh(); });
+      ["kv-cache", "ctx", "ctx-preset", "tune-split", "allow-cpu", "use-jinja"].forEach((id) => {
+        const node = document.getElementById(id);
+        if (node) node.addEventListener("change", () => saveProfile());
+      });
+    }
+    function bindPower() {
+      const stopAll = $("#stop-all");
+      if (stopAll) stopAll.onclick = async () => {
+        if (!confirm("Остановить модель и роли на всех узлах? Видеокарты освободятся, координатор останется.")) return;
+        await fetch("/api/cluster/stop", {method: "POST"});
+        refresh();
+      };
+      const power = $("#power-off");
+      if (power) power.onclick = async () => {
+        if (!confirm("Выключить координатор? Модель и роли остановятся, окно программы закроется.")) return;
+        await fetch("/api/cluster/shutdown", {method: "POST"});
+      };
     }
     function showFetchError(id, response, data) {
       const box = $(id);
@@ -1118,9 +1204,11 @@
       clearFetchError("#overview-error");
       clearFetchError("#nodes-error");
       state = await response.json();
+      applyProfile(state.profile);
       const ctx = Number($("#ctx").value) || 4096;
       const allow = $("#allow-cpu").checked;
       const moe = moeEnabled() ? "1" : "0";
+      const cache = ($("#kv-cache") && $("#kv-cache").value) || "f16";
       const cap = await fetch(`/api/capacity?ctx=${ctx}&allow_cpu=${allow}`);
       if (cap.ok) {
         capacity = await cap.json();
@@ -1130,11 +1218,16 @@
       }
       const eng = await fetch("/api/engine");
       if (eng.ok) engine = await eng.json();
-      const files = await fetch(`/api/models?ctx=${ctx}&allow_cpu=${allow}&moe=${moe}`);
+      const place = ($("#placement") && $("#placement").value) || "auto";
+      const integ = await fetch("/api/integration");
+      if (integ.ok && typeof renderIntegration === "function") renderIntegration(await integ.json());
+      const files = await fetch(`/api/models?ctx=${ctx}&allow_cpu=${allow}&moe=${moe}&place=${encodeURIComponent(place)}&cache=${encodeURIComponent(cache)}`);
       if (!files.ok) {
         showFetchError("#models-error", files, await files.json().catch(() => ({})));
       } else {
         clearFetchError("#models-error");
+        const banner = $("#request-error");
+        if (banner) banner.textContent = "";
         const body = await files.json();
         models = body.models || [];
         modelsAdvice = body.advice || [];
@@ -1251,6 +1344,13 @@
         $("#node-msg").textContent = data.detail || bytes;
         refresh();
       }
+      const measure = event.target.dataset && event.target.dataset.measure;
+      if (measure) {
+        const response = await fetch("/api/net/test", {method: "POST"});
+        const data = await response.json();
+        $("#node-msg").textContent = (data.rows || []).map((row) => (row.name || "") + " " + (row.mbps != null ? row.mbps + " Мбит/с" : (row.detail || ""))).join("; ");
+        refresh();
+      }
       const wake = event.target.dataset && event.target.dataset.wake;
       if (wake) {
         const response = await fetch("/api/nodes/wake", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({node_id: wake})});
@@ -1302,7 +1402,14 @@
       });
       refresh();
     });
-    $("#ctx-form").addEventListener("submit", (event) => { event.preventDefault(); refresh(); });
+    $("#ctx-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      saveProfile();
+      const banner = $("#request-error");
+      if (banner) banner.textContent = "";
+      clearFetchError("#models-error");
+      refresh();
+    });
     const preset = $("#ctx-preset");
     if (preset) preset.addEventListener("change", () => {
       if (preset.value !== "custom") $("#ctx").value = preset.value;
@@ -1768,6 +1875,7 @@
       const port = info.api_port || 11435;
       const hostUrl = scheme + "://127.0.0.1:" + port;
       const wslUrl = scheme + "://host.docker.internal:" + port;
+      const dockerBase = scheme + "://host.docker.internal:" + port;
       const lines = [
         "OLLAMA_HOST=" + hostUrl,
         "OLLAMA_MODEL=fastagg",
@@ -1775,16 +1883,42 @@
         "RERANK_URL=" + hostUrl + "/v1/rerank",
         "FASTAGG_TOKEN="
       ];
-      const roleLine = (title, role) => title + ": " + (role && role.available ? "да, " + (role.node_name || role.node || role.node_id || "") : "нет") + (role && role.replacing ? " (перенос)" : "");
+      const dockerLines = [
+        "OLLAMA_HOST=" + dockerBase,
+        "OLLAMA_MODEL=fastagg",
+        "EMBEDDING_URL=" + dockerBase + "/v1/embeddings",
+        "RERANK_URL=" + dockerBase + "/v1/rerank",
+        "FASTAGG_TOKEN="
+      ];
+      const roleWhere = (role) => (role && (role.node_name || "")) || "";
+      const roleLine = (title, role) => {
+        const where = roleWhere(role);
+        const check = role && role.check;
+        if (check && check.state === "checking") return title + ": проверяем…";
+        if (check && check.state === "ok") return title + ": да" + (where ? ", " + where : "") + (check.latency_ms != null ? ", " + Math.round(check.latency_ms) + " мс" : "");
+        if (check && (check.state === "down" || check.state === "degraded")) {
+          const when = check.last_ok ? ", последняя удача " + new Date(check.last_ok * 1000).toLocaleTimeString() : "";
+          return title + ": " + (check.error || check.detail || "не отвечает") + ". попыток перезапуска " + (check.restarts || 0) + when;
+        }
+        if (role && role.available) return title + ": да" + (where ? ", " + where : "");
+        if (role && (role.state === "starting" || role.replacing)) return title + ": запускается…" + (where ? " " + where : "");
+        if (role && role.error && String(role.error).indexOf("Ждём") === 0) return title + ": " + role.error;
+        if (role && (role.state === "failed" || role.error)) return title + ": ошибка. " + (role.error || role.detail || "");
+        return title + ": нет" + (role && role.detail ? ". " + role.detail : "");
+      };
       $("#api-box").innerHTML = "<p>Хост: " + esc(hostUrl) + "</p><p>Из контейнера WSL: " + esc(wslUrl) + "</p>"
         + "<pre>" + esc(lines.join("\n")) + "</pre>"
+        + "<button type='button' class='ghost' id='copy-env'>Копировать env</button>"
+        + "<p>Docker:</p><pre>" + esc(dockerLines.join("\n")) + "</pre>"
+        + "<button type='button' class='ghost' id='copy-env-docker'>Копировать env для Docker</button>"
         + "<p>" + esc(roleLine("Модель", info.llm)) + "</p>"
         + "<p>" + esc(roleLine("Эмбеддинги", info.embedding)) + "</p>"
         + "<p>" + esc(roleLine("Реранкер", info.reranker)) + "</p>"
-        + "<p class='muted'>Очередь: активно " + ((info.queue || {}).active || 0) + ", ждёт " + ((info.queue || {}).waiting || 0) + "</p>"
-        + "<button type='button' class='ghost' id='copy-env'>Копировать env</button>";
+        + "<p class='muted'>Очередь: активно " + ((info.queue || {}).active || 0) + ", ждёт " + ((info.queue || {}).waiting || 0) + "</p>";
       const button = document.querySelector("#copy-env");
       if (button) button.onclick = async () => { try { await navigator.clipboard.writeText(lines.join("\n")); } catch (error) {} };
+      const dockerButton = document.querySelector("#copy-env-docker");
+      if (dockerButton) dockerButton.onclick = async () => { try { await navigator.clipboard.writeText(dockerLines.join("\n")); } catch (error) {} };
     }
     function renderRag(info) {
       if (!info) return;
@@ -1805,9 +1939,12 @@
     async function ragPost(url, body) {
       const response = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body || {})});
       const payload = await response.json();
-      if (!response.ok) {
+        if (!response.ok) {
         const log = $("#rag-log");
-        if (log) log.textContent = payload.detail || "Не удалось выполнить действие";
+        const text = payload.detail || ("Ошибка " + response.status);
+        if (log) log.textContent = text;
+        const banner = $("#rag-banner");
+        if (banner) banner.textContent = text;
         return;
       }
       renderRag(payload);
@@ -1839,11 +1976,43 @@
     }).catch(() => {});
     async function prepareRole(role) {
       const box = $("#role-job");
-      if (box) box.textContent = "Запрос роли…";
+      if (box) box.textContent = "запускается…";
       const response = await fetch("/api/roles/prepare", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({role})});
-      const data = await response.json();
-      if (box) box.textContent = data.detail || data.status || JSON.stringify(data);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        if (box) box.textContent = data.detail || ("Ошибка " + response.status);
+        return;
+      }
+      const where = data.node_label || data.node_name || "";
+      if (box) box.textContent = "запускается…" + (where ? " " + where : "");
+      refresh();
     }
+    async function restartRole(role) {
+      const box = $("#role-job");
+      if (box) box.textContent = "перезапуск роли…";
+      const response = await fetch("/api/roles/restart", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({role})});
+      const data = await response.json().catch(() => ({}));
+      if (box) box.textContent = data.detail || ("Ошибка " + response.status);
+      refresh();
+    }
+    const restartEmbed = $("#role-restart-embed");
+    if (restartEmbed) restartEmbed.onclick = () => restartRole("embedding");
+    const restartRerank = $("#role-restart-rerank");
+    if (restartRerank) restartRerank.onclick = () => restartRole("rerank");
+    const ragBundle = $("#rag-bundle");
+    if (ragBundle) ragBundle.onclick = async () => {
+      const box = $("#rag-bundle-box");
+      if (box) box.textContent = "проверяем связку…";
+      const response = await fetch("/api/rag/bundle", {method: "POST"});
+      const data = await response.json().catch(() => ({}));
+      if (!box) return;
+      const steps = data.steps || [];
+      if (!steps.length) {
+        box.textContent = data.detail || ("Ошибка " + response.status);
+        return;
+      }
+      box.innerHTML = "<table><tr><th>Шаг</th><th>Результат</th><th>мс</th></tr>" + steps.map((step) => "<tr><td>" + esc(step.step) + "</td><td class='" + (step.ok ? "ok" : "bad") + "'>" + esc(step.ok ? "ок" : (step.detail || "ошибка")) + "</td><td>" + (step.latency_ms != null ? Math.round(step.latency_ms) : "") + "</td></tr>").join("") + "</table>";
+    };
     const roleEmbed = $("#role-embed");
     if (roleEmbed) roleEmbed.onclick = () => prepareRole("embedding");
     const roleRerank = $("#role-rerank");
@@ -2151,16 +2320,34 @@
     if (loginForm) loginForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       const response = await fetch("/api/login", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name: $("#login-name").value, password: $("#login-pass").value})});
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
       const banner = $("#password-banner");
+      if (!response.ok) {
+        loginForm.insertAdjacentHTML("beforeend", "<div class='bad'>" + esc(data.detail || ("Ошибка " + response.status)) + "</div>");
+        return;
+      }
+      loginForm.hidden = true;
       if (banner) banner.hidden = !data.must_change;
-      if (!response.ok) loginForm.insertAdjacentHTML("beforeend", "<div class='bad'>" + esc(data.detail || "") + "</div>");
     });
     fetch("/api/session").then((response) => response.json()).then((data) => {
+      const authOn = !!data.auth_enabled;
       const banner = $("#password-banner");
-      if (banner && data.must_change) banner.hidden = false;
-      if ($("#login-form") && data.name) $("#login-form").hidden = true;
+      if ($("#login-form")) $("#login-form").hidden = !authOn || !!data.name;
+      if (banner) banner.hidden = !authOn || !data.must_change;
+      const toggle = $("#auth-enabled");
+      if (toggle) toggle.checked = authOn;
     }).catch(() => {});
+    const authToggle = $("#auth-enabled");
+    if (authToggle) authToggle.addEventListener("change", async () => {
+      const response = await fetch("/api/auth", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({enabled: authToggle.checked})});
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        authToggle.checked = !authToggle.checked;
+        return;
+      }
+      if ($("#login-form")) $("#login-form").hidden = !data.auth_enabled;
+      if ($("#password-banner")) $("#password-banner").hidden = true;
+    });
     const cancelUpdate = $("#cancel-update");
     if (cancelUpdate) cancelUpdate.onclick = async () => {
       const response = await fetch("/api/updates/cancel", {method: "POST"});
@@ -2186,6 +2373,8 @@
     fetch("/api/integration").then((response) => response.json()).then(renderIntegration).catch(() => {});
 
     bindMoeToggle();
+    bindPlacement();
+    bindPower();
     const gotoPass = $("#goto-password");
     if (gotoPass) gotoPass.onclick = () => {
       const tab = document.querySelector("[data-tab='admin']");

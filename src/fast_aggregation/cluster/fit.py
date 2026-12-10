@@ -295,6 +295,100 @@ def plan_expert_offload(
     }
 
 
+def choose_fit_plan(
+    devices: list[dict],
+    *,
+    weight_mb: float,
+    kv_mb: float,
+    layers: dict[int, float] | None,
+    ram_free_mb: float,
+    mode: str,
+    moe: bool,
+) -> dict:
+    """Выбирает одну машину или сумму узлов, и только потом уводит экспертов в ОЗУ.
+
+    В авторежиме одна карта проверяется первой. Если модель на неё не входит,
+    берётся сумма VRAM всех узлов, и в ОЗУ уходит только остаток.
+    """
+
+    rows = [dict(item) for item in devices if float(item.get("memory_mb") or 0) > 0]
+    wanted = (mode or "auto").strip().lower()
+    if wanted not in {"auto", "single", "split", "replica"}:
+        wanted = "auto"
+    total_need = float(weight_mb) + float(kv_mb)
+    expert_layers = dict(layers or {})
+    use_moe = bool(moe) and bool(expert_layers)
+    note = ""
+    if wanted == "replica":
+        pool = rows
+        chosen = "replica"
+        have = min(float(item["memory_mb"]) for item in pool) if pool else 0.0
+        note = "Копия на каждом узле: расчёт по самой свободной карте."
+    elif wanted == "split":
+        pool = rows
+        chosen = "split"
+        have = sum(float(item["memory_mb"]) for item in pool)
+        note = "Слои разделены между узлами."
+    elif wanted == "single":
+        pool = [max(rows, key=lambda item: float(item["memory_mb"]))] if rows else []
+        chosen = "single"
+        have = float(pool[0]["memory_mb"]) if pool else 0.0
+        note = "Модель на одной машине."
+    else:
+        best = max(rows, key=lambda item: float(item["memory_mb"])) if rows else None
+        if best is not None and float(best["memory_mb"]) + 1e-6 >= total_need:
+            pool = [best]
+            chosen = "single"
+            have = float(best["memory_mb"])
+            note = "Модель помещается на одной машине, слои не режутся."
+        else:
+            pool = rows
+            chosen = "split"
+            have = sum(float(item["memory_mb"]) for item in pool)
+            note = "На одну машину модель не влезает. Слои разделены между узлами."
+    node_ids = [str(item.get("node_id") or "") for item in pool]
+    base = {
+        "fits": False,
+        "error": "",
+        "mode": chosen,
+        "node_ids": node_ids,
+        "have_vram_mb": have,
+        "off_mb": 0.0,
+        "fit_text": "",
+        "pattern": "",
+        "active": False,
+        "note": note,
+        "vram_need": total_need,
+    }
+    if not pool:
+        base["error"] = "В плане нет видеокарт."
+        return base
+    if not use_moe:
+        base["fits"] = total_need <= have + 1e-6
+        base["vram_need"] = total_need
+        return base
+    decision = plan_expert_offload(
+        expert_layers,
+        weight_mb=weight_mb,
+        kv_mb=kv_mb,
+        have_vram_mb=have,
+        ram_free_mb=ram_free_mb,
+    )
+    pattern = expert_offload_pattern(list(decision.get("off_layers") or []), sorted(expert_layers))
+    base.update(
+        {
+            "fits": bool(decision.get("fits")),
+            "error": str(decision.get("error") or ""),
+            "off_mb": float(decision.get("ram_mb") or 0),
+            "fit_text": str(decision.get("fit_text") or ""),
+            "pattern": pattern if decision.get("off_layers") else "",
+            "active": True,
+            "vram_need": float(decision.get("vram_mb") or total_need),
+        }
+    )
+    return base
+
+
 def apply_moe_fit(
     path: str | None,
     need: ModelNeed | None,

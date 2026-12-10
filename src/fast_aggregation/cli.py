@@ -397,6 +397,18 @@ def _prompt_for_pairing(args: argparse.Namespace, data: Path) -> str:
     return str(saved.get("token") or "")
 
 
+def _arm_process_cleanup(stop) -> None:
+    """Job Object и обработчик закрытия консоли: потомки llama.cpp умирают вместе с нами."""
+
+    from fast_aggregation.runtime.processes import ensure_kill_job, install_close_handler
+
+    try:
+        ensure_kill_job()
+        install_close_handler(stop)
+    except Exception:
+        pass
+
+
 def _serve_node(args: argparse.Namespace) -> int:
     data = _data_dir(args)
     membership = load_membership(data)
@@ -456,6 +468,7 @@ def _serve_node(args: argparse.Namespace) -> int:
             f"и введите код. Объявление в сети уже идёт."
         )
     _print_banner(line)
+    _arm_process_cleanup(lambda: service.stop_rpc())
     uvicorn.run(app, host="0.0.0.0", port=args.http_port, log_level="info")
     return 0
 
@@ -744,6 +757,12 @@ def _run_coordinator(
         holder["server"] = server
     service.api_bind = plan.api_bind
     service.api_port = plan.api_port
+
+    def _exit_coordinator() -> None:
+        server.should_exit = True
+
+    service.request_exit = _exit_coordinator
+    _arm_process_cleanup(lambda: service.stop_cluster())
     _start_compat_api(service, plan.api_bind, plan.api_port, getattr(args, "api_token", ""))
     try:
         server.run()

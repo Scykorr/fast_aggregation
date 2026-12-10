@@ -5,6 +5,12 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      cuda:
+        description: "Собрать установщик CUDA"
+        type: boolean
+        default: false
 
 jobs:
   package:
@@ -37,17 +43,13 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: pwsh -ExecutionPolicy Bypass -File packaging/smoke.ps1 -Exe dist\fastagg.exe
 
-      - name: Download offline llama.cpp CPU, Vulkan and CUDA archives
+      - name: Download offline llama.cpp CPU and Vulkan archives
         run: |
-          New-Item -ItemType Directory -Force -Path packaging\runtimes, packaging\cuda | Out-Null
+          New-Item -ItemType Directory -Force -Path packaging\runtimes | Out-Null
           $base = "https://github.com/ggml-org/llama.cpp/releases/download/b12359"
           curl.exe -fL --retry 3 -o packaging\runtimes\llama-b12359-bin-win-cpu-x64.zip "$base/llama-b12359-bin-win-cpu-x64.zip"
           curl.exe -fL --retry 3 -o packaging\runtimes\llama-b12359-bin-win-vulkan-x64.zip "$base/llama-b12359-bin-win-vulkan-x64.zip"
-          curl.exe -fL --retry 3 -o packaging\cuda\llama-b12359-bin-win-cuda-12.4-x64.zip "$base/llama-b12359-bin-win-cuda-12.4-x64.zip"
-          curl.exe -fL --retry 3 -o packaging\cuda\llama-b12359-bin-win-cuda-13.5-x64.zip "$base/llama-b12359-bin-win-cuda-13.5-x64.zip"
-          curl.exe -fL --retry 3 -o packaging\cuda\cudart-llama-bin-win-cuda-12.4-x64.zip "$base/cudart-llama-bin-win-cuda-12.4-x64.zip"
-          curl.exe -fL --retry 3 -o packaging\cuda\cudart-llama-bin-win-cuda-13.5-x64.zip "$base/cudart-llama-bin-win-cuda-13.5-x64.zip"
-          Get-ChildItem packaging\cuda\*.zip, packaging\runtimes\*.zip | ForEach-Object {
+          Get-ChildItem packaging\runtimes\*.zip | ForEach-Object {
             Write-Host "$($_.Name) $($_.Length)"
             if ($_.Length -lt 5MB) { throw "archive too small: $($_.Name)" }
           }
@@ -60,7 +62,7 @@ jobs:
       - name: Install Inno Setup
         run: choco install innosetup -y
 
-      - name: Build installers
+      - name: Build light installer
         run: |
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           $common = @(
@@ -69,16 +71,36 @@ jobs:
             "/DMyAppVersionQuad=$env:FASTAGG_QUAD"
           )
           & $iscc @common "/DSetupBaseName=fastagg-setup-$env:FASTAGG_FILE" packaging\fastagg.iss
-          & $iscc @common "/DSetupBaseName=fastagg-setup-cuda-$env:FASTAGG_FILE" packaging\fastagg-cuda.iss
 
-      - name: Upload non-CUDA installer
+      - name: Upload light installer
         uses: actions/upload-artifact@v4
         with:
           name: fastagg-setup-${{ env.FASTAGG_FILE }}
           path: dist/installer/fastagg-setup-${{ env.FASTAGG_FILE }}.exe
           if-no-files-found: error
 
+      - name: Download CUDA archives
+        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.cuda)
+        run: |
+          New-Item -ItemType Directory -Force -Path packaging\cuda | Out-Null
+          $base = "https://github.com/ggml-org/llama.cpp/releases/download/b12359"
+          curl.exe -fL --retry 3 -o packaging\cuda\llama-b12359-bin-win-cuda-12.4-x64.zip "$base/llama-b12359-bin-win-cuda-12.4-x64.zip"
+          curl.exe -fL --retry 3 -o packaging\cuda\llama-b12359-bin-win-cuda-13.5-x64.zip "$base/llama-b12359-bin-win-cuda-13.5-x64.zip"
+          curl.exe -fL --retry 3 -o packaging\cuda\cudart-llama-bin-win-cuda-12.4-x64.zip "$base/cudart-llama-bin-win-cuda-12.4-x64.zip"
+          curl.exe -fL --retry 3 -o packaging\cuda\cudart-llama-bin-win-cuda-13.5-x64.zip "$base/cudart-llama-bin-win-cuda-13.5-x64.zip"
+          Get-ChildItem packaging\cuda\*.zip | ForEach-Object {
+            Write-Host "$($_.Name) $($_.Length)"
+            if ($_.Length -lt 5MB) { throw "archive too small: $($_.Name)" }
+          }
+
+      - name: Build CUDA installer
+        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.cuda)
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          & $iscc "/DMyAppVersion=$env:FASTAGG_PRODUCT" "/DMyAppVersionFull=$env:FASTAGG_FULL" "/DMyAppVersionQuad=$env:FASTAGG_QUAD" "/DSetupBaseName=fastagg-setup-cuda-$env:FASTAGG_FILE" packaging\fastagg-cuda.iss
+
       - name: Upload CUDA installer
+        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.cuda)
         uses: actions/upload-artifact@v4
         with:
           name: fastagg-setup-cuda-${{ env.FASTAGG_FILE }}

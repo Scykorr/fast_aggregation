@@ -174,6 +174,9 @@ def create_coordinator_app(
         ollama = path in {"/api/tags", "/api/generate", "/api/chat", "/api/show", "/api/embeddings", "/api/infill"}
         if host == "testclient" or ollama or path.startswith("/v1/") or path.startswith("/updates/") or path in {"/health", "/hello", "/favicon.ico", "/", "/api/login", "/api/session", "/api/i18n"}:
             return _maybe_translate(request, await call_next(request))
+        if not getattr(service, "auth_enabled", False):
+            request.state.actor = {"name": "admin", "role": "admin", "must_change": False}
+            return _maybe_translate(request, await call_next(request))
         header = request.headers.get("authorization") or ""
         bearer = header.split(" ", 1)[1].strip() if header.lower().startswith("bearer ") else ""
         token = request.cookies.get("fastagg_session") or bearer
@@ -193,7 +196,7 @@ def create_coordinator_app(
         return {"map": i18n_pairs()}
 
     @app.post("/api/login")
-    def login(body: dict) -> JSONResponse:
+    def login(body: dict, request: Request) -> JSONResponse:
         from fast_aggregation.cluster.accounts import authenticate, load_accounts
         import secrets as _secrets
 
@@ -207,20 +210,35 @@ def create_coordinator_app(
         from fast_aggregation.cluster.v11 import append_audit
 
         append_audit(service.data_dir, "login", "вход", actor.get("name") or "")
-        response = JSONResponse({**actor, "token": token})
-        response.set_cookie("fastagg_session", token, httponly=True, samesite="lax")
+        service._save_sessions()
+        response = JSONResponse({**actor, "token": token, "auth_enabled": True})
+        _set_session_cookie(response, request, token)
         return response
 
     @app.get("/api/session")
     def session_view(request: Request) -> dict:
         host = request.client.host if request.client else ""
-        if host == "testclient":
-            return {"name": "admin", "role": "admin", "must_change": False}
+        if host == "testclient" or not getattr(service, "auth_enabled", False):
+            return {"name": "admin", "role": "admin", "must_change": False, "auth_enabled": bool(getattr(service, "auth_enabled", False)) and host != "testclient"}
         token = request.cookies.get("fastagg_session") or ""
         actor = (getattr(service, "_sessions", {}) or {}).get(token)
         if actor is None:
             raise HTTPException(status_code=401, detail="Нужен вход")
-        return actor
+        return {**actor, "auth_enabled": True}
+
+    @app.post("/api/auth")
+    def set_auth(body: dict, request: Request) -> JSONResponse:
+        import secrets as _secrets
+
+        enabled = bool(body.get("enabled"))
+        view = service.set_auth_enabled(enabled)
+        response = JSONResponse(view)
+        if enabled:
+            token = _secrets.token_hex(16)
+            service._sessions[token] = {"name": "admin", "role": "admin", "must_change": False}
+            service._save_sessions()
+            _set_session_cookie(response, request, token)
+        return response
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard() -> str:
@@ -635,26 +653,25 @@ def create_coordinator_app(
     def net_test() -> dict:
         from fast_aggregation.cluster.v11 import append_audit, link_advice
 
+        measured = service.measure_links()
+        split = bool(service.plan and len({device.node_id for device in service.plan.devices}) > 1)
         rows = []
-        for node in service.listed_nodes():
-            host = node.get("host")
-            if not host:
-                continue
-            measured = None
-            method = getattr(service.client, "measure", None)
-            if method is not None:
-                try:
-                    measured = method(host, int(node.get("http_port") or 0))
-                except Exception as exc:
-                    rows.append({"name": node.get("label") or node.get("name"), "detail": f"Замер не удался: {exc}"})
-                    continue
-            mbps = None if not measured else measured.get("bandwidth_mbps")
-            if mbps is not None:
-                service.registry.upsert_details(str(node.get("node_id")), bandwidth_mbps=float(mbps), seen=False)
-            split = bool(service.plan and len({device.node_id for device in service.plan.devices}) > 1)
-            rows.append({"name": node.get("label") or node.get("name"), "mbps": mbps, "detail": link_advice(mbps, split=split)})
+        for row in measured:
+            mbps = row.get("mbps")
+            rows.append({**row, "detail": row.get("detail") or link_advice(mbps, split=split)})
         append_audit(service.data_dir, "settings", "замер сети")
         return {"rows": rows}
+
+    @app.post("/api/roles/restart")
+    def restart_role(body: dict) -> dict:
+        try:
+            return service.restart_role(str((body or {}).get("role") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/rag/bundle")
+    def rag_bundle() -> dict:
+        return service.rag_bundle()
 
     @app.post("/api/power")
     def power_save(body: dict) -> dict:
@@ -862,8 +879,8 @@ def create_coordinator_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/models")
-    def models(ctx: int = 4096, allow_cpu: bool = False, reserve_mb: int = DEFAULT_VRAM_RESERVE_MB, moe: bool = False) -> dict:
-        rows = service.list_local_models(ctx, allow_cpu, reserve_mb, moe=moe)
+    def models(ctx: int = 4096, allow_cpu: bool = False, reserve_mb: int = DEFAULT_VRAM_RESERVE_MB, moe: bool = False, place: str = "auto", cache: str = "f16") -> dict:
+        rows = service.list_local_models(ctx, allow_cpu, reserve_mb, moe=moe, place=place, cache=cache)
         usable = sum(int(device.get("memory_mb") or 0) for device in ((service.plan.to_dict() if service.plan else {}).get("devices") or []))
         if not usable:
             for node in service.registry.public_nodes():
@@ -1020,9 +1037,7 @@ def create_coordinator_app(
 
     @app.post("/api/profile")
     def save_profile(body: dict) -> dict:
-        if "moe" in body:
-            return service.set_profile_moe(bool(body.get("moe")))
-        return service.profile_view()
+        return service.set_profile(body if isinstance(body, dict) else {})
 
     @app.post("/api/cluster/start")
     def start_cluster(body: StartBody) -> dict:
@@ -1060,6 +1075,10 @@ def create_coordinator_app(
     @app.post("/api/cluster/stop")
     def stop_cluster() -> dict:
         return service.stop_cluster()
+
+    @app.post("/api/cluster/shutdown")
+    def shutdown_cluster() -> dict:
+        return service.shutdown_coordinator()
 
     if service.node is not None:
         node = service.node
@@ -1370,6 +1389,19 @@ def create_coordinator_app(
         return service.integration_view()
 
     return app
+
+
+def _set_session_cookie(response: JSONResponse, request: Request, token: str) -> None:
+    """Кука на тот же адрес, с которого открыт дашборд. На HTTPS она помечается Secure."""
+
+    response.set_cookie(
+        "fastagg_session",
+        token,
+        httponly=True,
+        samesite="lax",
+        path="/",
+        secure=request.url.scheme == "https",
+    )
 
 
 def _remember_node_cert(service: CoordinatorService, node_id: str, pem: str) -> None:

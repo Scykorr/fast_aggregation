@@ -124,7 +124,7 @@ def github_latest(timeout: float = 4.0) -> dict:
     sha = ""
     if chosen.get("sha_url"):
         try:
-            text = httpx.get(chosen["sha_url"], timeout=timeout, trust_env=False)
+            text = httpx.get(chosen["sha_url"], timeout=timeout, trust_env=False, follow_redirects=True)
             if text.status_code == 200 and text.text.strip():
                 sha = text.text.strip().split()[0].lower()
         except (httpx.HTTPError, OSError, IndexError):

@@ -91,8 +91,12 @@ class ServiceBridge:
 
     def health(self) -> dict:
         view = self.service.integration_view()
+        checks = getattr(self.service, "_role_checks", {}) or {}
+        llm_check = checks.get("llm") or {}
+        ready = llm_check.get("state") == "ok"
         return {
-            "ok": bool(view["llm"]["available"]),
+            "ok": ready,
+            "status": "up" if ready else (llm_check.get("state") or "checking"),
             "roles": {
                 "llm": view["llm"],
                 "embedding": view["embedding"],
@@ -114,7 +118,21 @@ class ServiceBridge:
         return self.service.assign_role(role, node_id or None, model_path)
 
 
-def _proxy_role(service, role: str, payload: dict, kind: str):
+def _role_not_ready(service, role: str) -> str:
+    checks = getattr(service, "_role_checks", {}) or {}
+    row = checks.get(role)
+    if row is None:
+        return "Роль ещё проверяется"
+    if row.get("state") == "ok":
+        return ""
+    if row.get("state") == "checking":
+        return "Роль ещё проверяется"
+    return str(row.get("error") or row.get("detail") or "Роль не готова")
+
+
+def _call_role(service, role: str, payload: dict, kind: str, *, timeout: float = 8):
+    """Прямой запрос к llama-server роли, без проверки «уже живая»."""
+
     spec = (getattr(service, "_roles", {}) or {}).get(role)
     if not spec or spec.get("status") != "up":
         raise CompatError(503, f"Роль {role} не размещена или узел недоступен")
@@ -125,15 +143,29 @@ def _proxy_role(service, role: str, payload: dict, kind: str):
         host = "127.0.0.1"
     url = f"http://{host}:{port}/v1/{'embeddings' if kind == 'embeddings' else 'rerank'}"
     try:
-        response = httpx.post(url, json=payload, timeout=30)
+        response = httpx.post(url, json=payload, timeout=timeout, trust_env=False)
     except httpx.HTTPError as exc:
-        raise CompatError(503, f"Узел роли {role} не ответил: {exc}") from exc
+        label = spec.get("node_label") or host
+        text = str(exc)
+        if "timed out" in text.lower() or "10060" in text or "Timeout" in text:
+            raise CompatError(503, f"Узел {label}:{port} не отвечает (таймаут)") from exc
+        raise CompatError(503, f"Узел {label}:{port} не отвечает: {text}") from exc
     if response.status_code >= 400:
         raise CompatError(503, f"Узел роли {role} ответил {response.status_code}: {response.text.strip()[:300]}")
     data = response.json()
     if kind == "embeddings":
         return [item["embedding"] for item in data.get("data") or []]
     return data
+
+
+def _proxy_role(service, role: str, payload: dict, kind: str):
+    spec = (getattr(service, "_roles", {}) or {}).get(role)
+    if not spec or spec.get("status") != "up":
+        raise CompatError(503, f"Роль {role} не размещена или узел недоступен")
+    reason = _role_not_ready(service, role)
+    if reason:
+        raise CompatError(503, reason)
+    return _call_role(service, role, payload, kind, timeout=30)
 
 
 def candidates_for(service, *, device: str = "auto") -> list[AuxCandidate]:

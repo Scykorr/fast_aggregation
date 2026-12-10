@@ -100,10 +100,60 @@ class CoordinatorService:
         from fast_aggregation.coordinator.live import load_metrics
 
         load_metrics(self)
+        self.auth_enabled = False
+        self._sessions: dict[str, dict] = {}
+        self._running_gpu_mb = 0.0
+        self._autostart = True
+        self._profile: dict | None = None
+        self._load_auth()
+        self._load_sessions()
+
+    def _load_auth(self) -> None:
+        path = self.data_dir / "auth.json"
+        if not path.is_file():
+            self.auth_enabled = False
+            return
+        try:
+            import json
+
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.auth_enabled = False
+            return
+        self.auth_enabled = bool(data.get("enabled")) if isinstance(data, dict) else False
+
+    def set_auth_enabled(self, enabled: bool) -> dict:
+        import json
+
+        self.auth_enabled = bool(enabled)
+        path = self.data_dir / "auth.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"enabled": self.auth_enabled}, ensure_ascii=False), encoding="utf-8")
+        return {"auth_enabled": self.auth_enabled}
+
+    def _load_sessions(self) -> None:
+        import json
+
+        path = self.data_dir / "sessions.json"
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if isinstance(data, dict):
+            self._sessions = {str(key): value for key, value in data.items() if isinstance(value, dict)}
+
+    def _save_sessions(self) -> None:
+        import json
+
+        path = self.data_dir / "sessions.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(self._sessions, ensure_ascii=False), encoding="utf-8")
 
     def _reap_orphans(self) -> None:
         try:
-            reap_orphaned_servers(self.data_dir / "runtimes")
+            reap_orphaned_servers(self.data_dir / "runtimes", pid_file=self.data_dir / "servers.pids")
         except Exception:
             log.exception("Проверка осиротевших процессов llama.cpp не выполнена")
 
@@ -152,6 +202,10 @@ class CoordinatorService:
         own = self.node.settings.node_id if self.node is not None else ""
         rows = collapse_nodes(self.registry.public_nodes(), own, str(getattr(self, "public_host", "") or ""))
         for row in rows:
+            seen = getattr(self, "_link_seen", {}) or {}
+            node_id = str(row.get("node_id") or "")
+            if node_id in seen:
+                row["bandwidth_at"] = seen[node_id]
             if own and str(row.get("node_id") or "") == own:
                 row["local"] = True
                 rpc = row.get("rpc") if isinstance(row.get("rpc"), dict) else {}
@@ -1868,6 +1922,240 @@ class CoordinatorService:
             self._rag_note(str(exc))
         return self.rag_compose("ollama", down=False)
 
+    def _with_check(self, public: dict, key: str) -> dict:
+        from fast_aggregation.cluster.role_health import public_check
+
+        row = (getattr(self, "_role_checks", {}) or {}).get(key)
+        public = dict(public)
+        if row is None:
+            if public.get("available"):
+                public["check"] = public_check(None)
+            return public
+        public["check"] = public_check(row)
+        if row.get("state") == "ok":
+            public["available"] = True
+        elif row.get("state") in {"down", "degraded"}:
+            public["available"] = False
+            public["state"] = "failed"
+            public["error"] = row.get("error") or row.get("detail")
+        return public
+
+    def _maybe_probe_roles(self) -> None:
+        now = time.time()
+        if now - float(getattr(self, "_role_probe_at", 0) or 0) < 20:
+            return
+        self._role_probe_at = now
+        self.probe_roles_once(now=now)
+        if now - float(getattr(self, "_link_probe_at", 0) or 0) >= 300:
+            self._link_probe_at = now
+            self.measure_links()
+
+    def probe_roles_once(self, *, now: float | None = None, results: dict | None = None) -> dict:
+        """Один проход живых проверок. results подменяет сеть в тестах: role -> (ok, error, latency_ms)."""
+
+        from fast_aggregation.cluster.role_health import fresh_check, mark_restart, note_result, restart_due
+
+        moment = time.time() if now is None else now
+        checks = dict(getattr(self, "_role_checks", {}) or {})
+        supplied = results or {}
+        for key, probe in (
+            ("embedding", self._probe_embedding),
+            ("rerank", self._probe_rerank),
+            ("llm", self._probe_llm),
+        ):
+            previous = checks.get(key) or fresh_check()
+            if key in supplied:
+                ok, error, latency = supplied[key]
+            else:
+                ok, error, latency = probe()
+            current = note_result(previous, ok=ok, error=error, now=moment, latency_ms=latency)
+            if restart_due(current, moment):
+                log.info("Перезапуск роли %s после %s неудачных проверок: %s", key, current.get("fails"), current.get("error"))
+                self._restart_checked_role(key)
+                current = mark_restart(current, moment)
+                log.info("Роль %s отправлена на перезапуск, попыток за окно: %s", key, len(current.get("restarts") or []))
+            checks[key] = current
+        self._role_checks = checks
+        return checks
+
+    def _restart_checked_role(self, key: str) -> None:
+        if key == "llm":
+            launch = dict(getattr(self, "_persisted_llm", None) or self._launch or {})
+            if not launch.get("model_path") and not launch.get("hf_repo"):
+                return
+            try:
+                self.start_cluster(
+                    model_path=launch.get("model_path"),
+                    hf_repo=launch.get("hf_repo"),
+                    ctx_size=launch.get("ctx_size"),
+                    parallel=int(launch.get("parallel") or 1),
+                    allow_cpu=bool(launch.get("allow_cpu")),
+                    reserve_mb=int(launch.get("reserve_mb") or 512),
+                    cache_type=str(launch.get("cache_type") or "f16"),
+                    cache_reuse=int(launch.get("cache_reuse") or 256),
+                    slot_save_path=launch.get("slot_save_path") or None,
+                    placement=str(launch.get("placement") or "auto"),
+                    moe=bool(launch.get("moe")),
+                    restart=self.phase == "running",
+                )
+            except FastAggError as exc:
+                log.info("Перезапуск модели не удался: %s", exc)
+            return
+        spec = (getattr(self, "_roles", {}) or {}).get(key)
+        if not spec:
+            try:
+                self.prepare_role(key)
+            except FastAggError as exc:
+                log.info("Роль %s не назначена заново: %s", key, exc)
+            return
+        node = self.registry.get(str(spec.get("node_id") or ""))
+        spec["status"] = "assigned"
+        spec["state"] = "assigned"
+        spec["error"] = None
+        if node is not None:
+            self._try_launch_assigned(spec, node)
+        else:
+            try:
+                self.prepare_role(key)
+            except FastAggError as exc:
+                log.info("Роль %s не перезапущена: %s", key, exc)
+
+    def restart_role(self, role: str) -> dict:
+        key = "rerank" if role == "reranker" else role
+        if key not in {"embedding", "rerank", "llm"}:
+            raise FastAggError("Роль должна быть embedding, rerank или llm")
+        checks = dict(getattr(self, "_role_checks", {}) or {})
+        row = dict(checks.get(key) or {})
+        row["restart_blocked"] = False
+        row["fails"] = 0
+        row["state"] = "checking"
+        row["detail"] = "проверяем…"
+        checks[key] = row
+        self._role_checks = checks
+        log.info("Ручной перезапуск роли %s", key)
+        self._restart_checked_role(key)
+        return {"role": key, "detail": "перезапуск роли запущен"}
+
+    def _probe_embedding(self) -> tuple[bool, str, float | None]:
+        return self._probe_aux("embedding", {"input": ["ping"]}, "embeddings")
+
+    def _probe_rerank(self) -> tuple[bool, str, float | None]:
+        return self._probe_aux("rerank", {"query": "ping", "documents": ["a", "b"]}, "rerank")
+
+    def _probe_aux(self, role: str, payload: dict, kind: str) -> tuple[bool, str, float | None]:
+        from fast_aggregation.api.bridge import CompatError, _call_role
+
+        started = time.perf_counter()
+        try:
+            data = _call_role(self, role, payload, kind, timeout=8)
+        except CompatError as exc:
+            return False, str(exc.detail), None
+        latency = (time.perf_counter() - started) * 1000
+        if kind == "embeddings":
+            if not data or not data[0]:
+                return False, "Эмбеддинг не вернул вектор", latency
+        elif not isinstance(data, dict):
+            return False, "Реранкер не вернул оценки", latency
+        return True, "", latency
+
+    def _probe_llm(self) -> tuple[bool, str, float | None]:
+        if self.phase != "running" or self.engine is None:
+            return False, "Модель не запущена", None
+        import httpx
+
+        started = time.perf_counter()
+        problems = []
+        try:
+            response = httpx.get(f"http://127.0.0.1:{self.engine_port}/health", timeout=3, trust_env=False)
+            if response.status_code >= 400:
+                problems.append(f"llama-server координатора ответил {response.status_code}")
+        except httpx.HTTPError as exc:
+            problems.append(f"llama-server координатора не ответил: {exc}")
+        if self.plan is not None:
+            local = self.node.settings.node_id if self.node is not None else ""
+            for device in self.plan.devices:
+                if local and device.node_id == local:
+                    continue
+                if not _tcp_open(device.host, int(device.rpc_port or 0), timeout=2):
+                    problems.append(f"RPC {device.node_name}:{device.rpc_port} не отвечает (таймаут)")
+        latency = (time.perf_counter() - started) * 1000
+        if problems:
+            return False, "; ".join(problems), latency
+        return True, "", latency
+
+    def measure_links(self) -> list[dict]:
+        rows = []
+        seen = dict(getattr(self, "_link_seen", {}) or {})
+        for node in self.listed_nodes():
+            host = node.get("host")
+            if not host or node.get("local"):
+                continue
+            method = getattr(self.client, "measure", None)
+            if method is None:
+                continue
+            try:
+                measured = method(host, int(node.get("http_port") or 0))
+            except Exception as exc:
+                rows.append({"name": node.get("name"), "detail": f"Замер не удался: {exc}"})
+                continue
+            mbps = measured.get("bandwidth_mbps") if isinstance(measured, dict) else None
+            if mbps is not None:
+                self.registry.upsert_details(str(node.get("node_id")), bandwidth_mbps=float(mbps), seen=False)
+                seen[str(node.get("node_id"))] = time.time()
+            rows.append({"name": node.get("label") or node.get("name"), "mbps": mbps, "node_id": node.get("node_id")})
+        self._link_seen = seen
+        return rows
+
+    def rag_bundle(self) -> dict:
+        """Те же вызовы, что делает RAG: эмбеддинг, реранкер и короткий ответ."""
+
+        steps = []
+        started = time.perf_counter()
+        try:
+            vectors = self._embed_texts(["ping"])
+            latency = (time.perf_counter() - started) * 1000
+            dim = len(vectors[0]) if vectors and vectors[0] else 0
+            steps.append({"step": "embeddings", "ok": bool(dim), "latency_ms": round(latency, 1), "detail": f"размерность {dim}" if dim else "пустой вектор"})
+        except Exception as exc:
+            steps.append({"step": "embeddings", "ok": False, "latency_ms": None, "detail": str(exc)})
+        started = time.perf_counter()
+        try:
+            from fast_aggregation.api.bridge import _proxy_role
+
+            ranked = _proxy_role(self, "rerank", {"query": "ping", "documents": ["a", "b"]}, "rerank")
+            latency = (time.perf_counter() - started) * 1000
+            scores = ranked.get("results") if isinstance(ranked, dict) else None
+            steps.append({"step": "rerank", "ok": bool(scores), "latency_ms": round(latency, 1), "detail": "оценки есть" if scores else "оценок нет"})
+        except Exception as exc:
+            steps.append({"step": "rerank", "ok": False, "latency_ms": None, "detail": str(exc)})
+        started = time.perf_counter()
+        try:
+            import httpx
+
+            reason = ""
+            from fast_aggregation.api.bridge import _role_not_ready
+
+            reason = _role_not_ready(self, "llm")
+            if reason:
+                raise RuntimeError(reason)
+            response = httpx.post(
+                f"http://127.0.0.1:{self.engine_port}/completion",
+                json={"prompt": "ping", "n_predict": 8, "stream": False},
+                timeout=20,
+                trust_env=False,
+            )
+            latency = (time.perf_counter() - started) * 1000
+            if response.status_code >= 400:
+                steps.append({"step": "chat", "ok": False, "latency_ms": round(latency, 1), "detail": f"ответ {response.status_code}"})
+            else:
+                body = response.json()
+                tokens = int(body.get("tokens_predicted") or 0) or 8
+                per_s = round(tokens / max(latency / 1000, 0.001), 1)
+                steps.append({"step": "chat", "ok": True, "latency_ms": round(latency, 1), "detail": f"{per_s} ток/с"})
+        except Exception as exc:
+            steps.append({"step": "chat", "ok": False, "latency_ms": None, "detail": str(exc)})
+        return {"steps": steps}
+
     def integration_view(self) -> dict:
         roles = getattr(self, "_roles", {}) or {}
         ctx = int((self._launch or {}).get("ctx_size") or 4096)
@@ -1878,9 +2166,9 @@ class CoordinatorService:
             "api_port": getattr(self, "api_port", 11435),
             "api_bind": getattr(self, "api_bind", "127.0.0.1"),
             "effective_ctx": ctx,
-            "llm": self._llm_public(model, ctx),
-            "embedding": _role_public(roles.get("embedding")),
-            "reranker": _role_public(roles.get("rerank")),
+            "llm": self._with_check(self._llm_public(model, ctx), "llm"),
+            "embedding": self._with_check(_role_public(roles.get("embedding")), "embedding"),
+            "reranker": self._with_check(_role_public(roles.get("rerank")), "rerank"),
             "replicas": self.replicas_view(),
             "queue": self.generation_queue().snapshot(),
             "failover_tries": 3,
@@ -2115,6 +2403,10 @@ class CoordinatorService:
     ) -> dict:
         moe_on = self._moe_flag(moe, model_path)
         with self._lock:
+            if not getattr(self, "_restore_call", False):
+                self._restore_same_count = 0
+                self._restore_same_stop = False
+                self._llm_restore_give_up = False
             if not restart:
                 self._ot_retried = False
                 self._watch_stopped = False
@@ -2146,6 +2438,8 @@ class CoordinatorService:
             self.error = None
             self._watch_banner = ""
             self._llm_restore_error = None
+            if not was_running:
+                self._release_own_servers()
             self._prepare_local_for_plan()
             self._started_remote = []
             self._set_deploy("check", "Проверка сборки", 0)
@@ -2154,7 +2448,8 @@ class CoordinatorService:
                 if self.node is not None:
                     self.node.refresh_resources()
                     self.publish_local()
-                need = estimate_need(model_path, ctx_size=ctx_size, parallel=parallel)
+                self._refresh_known_nodes()
+                need = estimate_need(model_path, ctx_size=ctx_size, parallel=parallel, cache=cache_type or "f16")
                 if same and restart and need is not None and self.node is not None:
                     from fast_aggregation.recovery import credit_gpu_free
 
@@ -2168,28 +2463,17 @@ class CoordinatorService:
                 mode = (placement or "auto").strip().lower()
                 if mode not in {"auto", "single", "split", "replica"}:
                     mode = "auto"
-                if mode == "replica":
-                    plan.warnings.append("Режим реплик: на каждом подходящем узле будет своя копия модели.")
-                elif mode != "split":
-                    from fast_aggregation.cluster.planner import narrow_to_one
-
-                    single = narrow_to_one(plan, need.total_mb if need else None)
-                    if single is not None:
-                        plan = single
-                    elif mode == "single":
-                        raise PlacementError(
-                            "Модель не помещается на один узел. Выберите режим «Разделить между узлами»."
-                        )
-                need, expert = self._fit_experts(model_path, need, plan, enabled=moe_on)
+                raw_need = need
+                need, expert = self._shape_plan(model_path, raw_need, plan, mode, moe_on)
                 if expert.get("error"):
                     raise PlacementError(str(expert["error"]))
                 self._expert_active = bool(expert.get("active"))
                 self._expert_pattern = str(expert.get("pattern") or "")
                 credit = 0.0
-                if same and restart and need is not None:
+                if same and restart and raw_need is not None:
                     from fast_aggregation.recovery import releasable_weight_mb
 
-                    credit = releasable_weight_mb(True, need.weight_mb)
+                    credit = releasable_weight_mb(True, raw_need.weight_mb)
                     assert_fits(plan, need, credit_mb=credit)
                     self._stop_unlocked(keep_launch=True, keep_aux=True)
                     if self.node is not None:
@@ -2202,8 +2486,13 @@ class CoordinatorService:
                     plan = self.preview_plan(
                         allow_cpu=allow_cpu,
                         reserve_mb=reserve_mb,
-                        need_mb=need.total_mb if need else None,
+                        need_mb=raw_need.total_mb if raw_need else None,
                     )
+                    need, expert = self._shape_plan(model_path, raw_need, plan, mode, moe_on)
+                    if expert.get("error"):
+                        raise PlacementError(str(expert["error"]))
+                    self._expert_active = bool(expert.get("active"))
+                    self._expert_pattern = str(expert.get("pattern") or "")
                 note = assert_fits(plan, need, breakdown=self._memory_breakdown(reserve_mb))
                 if note:
                     plan.warnings.append(note)
@@ -2287,11 +2576,19 @@ class CoordinatorService:
                     slot_dir = self.data_dir / "kv" / Path(model_path).stem
                     slot_dir.mkdir(parents=True, exist_ok=True)
                     self._launch["slot_save_path"] = str(slot_dir)
-                self._launch["moe"] = use_moe
+                self._launch["moe"] = bool(moe_on)
                 self._launch["tune"] = bool(tune)
+                seen_nodes: list[str] = []
+                for device in plan.devices:
+                    label = device.node_name or ""
+                    if label and label not in seen_nodes:
+                        seen_nodes.append(label)
+                self._launch["nodes"] = seen_nodes
                 self._launch["override_tensors"] = rules
                 self.plan = plan
                 self._persisted_llm = dict(self._launch)
+                self._profile = dict(self._launch)
+                self._autostart = True
                 self._save_persisted()
                 if mode == "replica":
                     self._activate_replicas(str(model_path), need, int(ctx_size or 4096))
@@ -2331,6 +2628,7 @@ class CoordinatorService:
                 self._stamp_engine_env(process)
                 self.engine = process
                 process.start()
+                self._note_server_pid(process)
                 self._set_deploy("load", "Передача весов на узлы", 0)
                 if not self._wait_until_healthy():
                     tail = "\n".join(process.tail(40))
@@ -2355,7 +2653,9 @@ class CoordinatorService:
                         self._stamp_engine_env(process)
                         self.engine = process
                         process.start()
+                        self._note_server_pid(process)
                         if self._wait_until_healthy():
+                            self._running_gpu_mb = float(need.total_mb) if need is not None else 0.0
                             self.phase = "running"
                             self.error = None
                             self._watch_banner = ""
@@ -2370,6 +2670,7 @@ class CoordinatorService:
                     raise RuntimeError_(
                         f"llama-server не ответил на /health. Причина: {reason}.{code_text} {tail}".rstrip()
                     )
+                self._running_gpu_mb = float(need.total_mb) if need is not None else 0.0
                 self.phase = "running"
                 self.error = None
                 self._watch_banner = ""
@@ -2521,11 +2822,16 @@ class CoordinatorService:
             raise FastAggError("Новая модель не ответила. Старая продолжает работать.")
         old = self.engine
         self.engine = process
+        self._note_server_pid(process)
         self.engine_port = new_port
         self._traffic_port = new_port
         launch = dict(launch)
         launch["model_path"] = model_path
         self._launch = launch
+        try:
+            self._running_gpu_mb = Path(model_path).stat().st_size / (1024 * 1024)
+        except OSError:
+            self._running_gpu_mb = 0.0
         self.phase = "running"
         if old is not None:
             try:
@@ -2549,10 +2855,11 @@ class CoordinatorService:
         self._stop_processes(keep_aux=keep_aux)
         self.phase = "idle"
         self.plan = None
+        self._running_gpu_mb = 0.0
         self.error = None
         if not keep_launch:
             self._launch = None
-            self._persisted_llm = None
+            self._autostart = False
             self._llm_restore_error = None
             self._llm_restore_give_up = False
             self._restarts = 0
@@ -2725,21 +3032,54 @@ class CoordinatorService:
         return False
 
     def profile_view(self) -> dict:
-        saved = getattr(self, "_persisted_llm", None) or self._launch or {}
+        saved = dict(getattr(self, "_profile", None) or getattr(self, "_persisted_llm", None) or self._launch or {})
+        ctx = saved.get("ctx_size")
         return {
             "moe": bool(saved.get("moe")),
             "model_path": saved.get("model_path") or "",
-            "ctx_size": saved.get("ctx_size"),
+            "ctx_size": int(ctx) if ctx else 4096,
             "cache_type": saved.get("cache_type") or "f16",
             "placement": saved.get("placement") or "auto",
+            "draft_path": saved.get("draft_path") or "",
+            "lora_path": saved.get("lora_path") or "",
+            "lora_scale": saved.get("lora_scale") if saved.get("lora_scale") is not None else 1,
+            "jinja": bool(saved.get("jinja")),
+            "tune": bool(saved.get("tune")) if "tune" in saved else True,
+            "allow_cpu": bool(saved.get("allow_cpu")),
+            "nodes": [str(item) for item in (saved.get("nodes") or []) if item],
+            "autostart": bool(getattr(self, "_autostart", True)),
         }
 
-    def set_profile_moe(self, moe: bool) -> dict:
-        saved = dict(getattr(self, "_persisted_llm", None) or {})
-        saved["moe"] = bool(moe)
-        self._persisted_llm = saved
+    def set_profile(self, fields: dict) -> dict:
+        """Пишет поля формы на диск и не затирает последний успешный запуск."""
+
+        current = dict(getattr(self, "_profile", None) or self.profile_view())
+        allowed = {
+            "model_path",
+            "ctx_size",
+            "cache_type",
+            "placement",
+            "moe",
+            "draft_path",
+            "lora_path",
+            "lora_scale",
+            "jinja",
+            "tune",
+            "allow_cpu",
+        }
+        for key in allowed:
+            if key in fields:
+                current[key] = fields[key]
+        if "ctx_size" in current and current["ctx_size"]:
+            current["ctx_size"] = int(current["ctx_size"])
+        if "moe" in current:
+            current["moe"] = bool(current["moe"])
+        self._profile = current
         self._save_persisted()
         return self.profile_view()
+
+    def set_profile_moe(self, moe: bool) -> dict:
+        return self.set_profile({"moe": bool(moe)})
 
     def _project_fit(
         self,
@@ -2754,29 +3094,23 @@ class CoordinatorService:
     ) -> None:
         """Проверка до остановки. Падающий перезапуск не гасит уже запущенную модель."""
 
-        need = estimate_need(model_path, ctx_size=ctx_size, parallel=parallel)
+        raw = estimate_need(model_path, ctx_size=ctx_size, parallel=parallel, cache=str((self._launch or {}).get("cache_type") or "f16"))
         plan = self.preview_plan(
             allow_cpu=allow_cpu,
             reserve_mb=reserve_mb,
-            need_mb=need.total_mb if need else None,
+            need_mb=raw.total_mb if raw else None,
         )
         mode = (placement or "auto").strip().lower()
-        if mode not in {"split", "replica"}:
-            from fast_aggregation.cluster.planner import narrow_to_one
-
-            single = narrow_to_one(plan, need.total_mb if need else None)
-            if single is not None:
-                plan = single
-        need, expert = self._fit_experts(model_path, need, plan, enabled=moe_on)
+        need, expert = self._shape_plan(model_path, raw, plan, mode, moe_on)
         if expert.get("error"):
             raise PlacementError(str(expert["error"]))
         credit = 0.0
-        if self.phase == "running" and need is not None:
+        if self.phase == "running" and raw is not None:
             from fast_aggregation.recovery import releasable_weight_mb
 
             active = self.active_model() or {}
             if active.get("path") == model_path:
-                credit = releasable_weight_mb(True, need.weight_mb)
+                credit = releasable_weight_mb(True, raw.weight_mb)
         assert_fits(plan, need, credit_mb=credit)
 
     def _filter_launch_argv(self, binary: Path, argv: list[str]) -> list[str]:
@@ -2806,6 +3140,47 @@ class CoordinatorService:
             return 0
         return int(getattr(resources, "ram_available_mb", 0) or 0)
 
+    def _running_gpu_credit(self) -> float:
+        """Сколько VRAM вернётся, если остановить текущую модель. Строки считаются так, будто она уже остановлена."""
+
+        if self.phase != "running":
+            return 0.0
+        saved = float(getattr(self, "_running_gpu_mb", 0) or 0)
+        if saved > 0:
+            return saved
+        active = (self.active_model() or {}).get("path") or ""
+        if not active:
+            return 0.0
+        try:
+            return Path(active).stat().st_size / (1024 * 1024)
+        except OSError:
+            return 0.0
+
+    def _credit_devices(self, devices: list[dict]) -> None:
+        credit = self._running_gpu_credit()
+        if credit <= 0 or not devices:
+            return
+        plan = self.plan
+        weights: dict[str, float] = {}
+        if plan is not None:
+            for device in plan.devices:
+                weights[device.node_id] = weights.get(device.node_id, 0.0) + max(float(device.weight or device.memory_mb or 0), 1.0)
+        total = sum(weights.values())
+        if total <= 0:
+            richest = max(devices, key=lambda item: float(item["memory_mb"]))
+            richest["memory_mb"] = float(richest["memory_mb"]) + credit
+            return
+        seen: set[str] = set()
+        for item in devices:
+            node_id = str(item.get("node_id") or "")
+            if node_id in seen or node_id not in weights:
+                continue
+            seen.add(node_id)
+            item["memory_mb"] = float(item["memory_mb"]) + credit * (weights[node_id] / total)
+        if not seen:
+            richest = max(devices, key=lambda item: float(item["memory_mb"]))
+            richest["memory_mb"] = float(richest["memory_mb"]) + credit
+
     def _foreign_vram_credit(self, path: str | None) -> float:
         """Чужая модель не должна красить остальные строки: возвращаем её вес в ёмкость."""
 
@@ -2818,6 +3193,153 @@ class CoordinatorService:
             return Path(active).stat().st_size / (1024 * 1024)
         except OSError:
             return 0.0
+
+    def _shape_plan(self, path: str | None, need, plan, placement: str, enabled: bool):
+        """Одна машина, иначе сумма узлов, и только потом остаток экспертов в ОЗУ."""
+
+        from fast_aggregation.cluster.fit import ModelNeed, choose_fit_plan, read_expert_layers, read_gguf_metadata
+
+        devices = []
+        pool = [device for device in (plan.devices if plan is not None else []) if device.kind != "cpu"]
+        if not pool and plan is not None:
+            pool = list(plan.devices)
+        for device in pool:
+            devices.append(
+                {"node_id": device.node_id, "name": device.node_name, "memory_mb": float(device.memory_mb)}
+            )
+        layers: dict[int, float] = {}
+        if enabled and path:
+            try:
+                meta = read_gguf_metadata(Path(path))
+                if int(meta.get("expert_count") or 0) > 0:
+                    layers = read_expert_layers(Path(path))
+            except (OSError, ValueError):
+                layers = {}
+        self._credit_devices(devices)
+        decision = choose_fit_plan(
+            devices,
+            weight_mb=float(need.weight_mb) if need is not None else 0.0,
+            kv_mb=float(need.kv_mb) if need is not None else 0.0,
+            layers=layers,
+            ram_free_mb=float(self._coordinator_ram_mb()),
+            mode=placement or "auto",
+            moe=bool(enabled) and bool(layers),
+        )
+        chosen = {item for item in decision.get("node_ids") or [] if item}
+        if chosen and plan is not None:
+            kept = [device for device in plan.devices if device.node_id in chosen]
+            if kept:
+                total = sum(device.weight for device in kept) or 1.0
+                for device in kept:
+                    device.share = device.weight / total
+                plan.devices = kept
+        note = str(decision.get("note") or "")
+        if note and plan is not None and note not in plan.warnings:
+            plan.warnings.append(note)
+        if need is not None and decision.get("active") and decision.get("fits"):
+            vram = float(decision.get("vram_need") or need.total_mb)
+            need = ModelNeed(
+                weight_mb=max(0.0, vram - float(need.kv_mb)),
+                kv_mb=float(need.kv_mb),
+                total_mb=vram,
+                note=need.note,
+            )
+        return need, decision
+
+    def _note_server_pid(self, process) -> None:
+        from fast_aggregation.runtime.processes import remember_server_pid
+
+        pid = process.pid() if process is not None and hasattr(process, "pid") else None
+        if not pid:
+            return
+        try:
+            remember_server_pid(self.data_dir, int(pid))
+        except (OSError, TypeError, ValueError):
+            log.debug("pid сервера не записан")
+
+    def _release_own_servers(self) -> None:
+        """Гасит наш прошлый llama-server и rpc-server и ждёт, пока nvidia-smi отдаст память."""
+
+        if not self._own_inference_running():
+            return
+        before = self._local_nvidia_free()
+        try:
+            self._stop_processes(keep_aux=True)
+        except Exception:
+            log.exception("Не удалось остановить свои процессы перед новым планом")
+        node = self.node
+        if node is None or before is None:
+            return
+        for _ in range(16):
+            try:
+                node.refresh_resources()
+                self.publish_local()
+            except Exception:
+                return
+            now = self._local_nvidia_free()
+            if now is None or now >= before + 512:
+                return
+            time.sleep(0.5)
+
+    def _own_inference_running(self) -> bool:
+        engine = self.engine
+        if engine is not None and engine.running():
+            return True
+        node = self.node
+        proc = getattr(node, "_process", None) if node is not None else None
+        running = getattr(proc, "running", None)
+        if callable(running) and running():
+            return True
+        return bool(getattr(self, "_started_remote", None)) or bool(getattr(self, "_started_aux", None))
+
+    def _local_nvidia_free(self) -> int | None:
+        node = self.node
+        resources = getattr(node, "resources", None) if node is not None else None
+        if resources is None:
+            return None
+        total = 0
+        seen = False
+        for gpu in getattr(resources, "gpus", []) or []:
+            if getattr(gpu, "vendor", "") != "nvidia":
+                continue
+            free = getattr(gpu, "vram_free_mb", None)
+            if free is None:
+                continue
+            seen = True
+            total += int(free)
+        return total if seen else None
+
+    def _refresh_known_nodes(self) -> None:
+        fetch = getattr(self.client, "fetch", None)
+        if not callable(fetch):
+            return
+        local_id = self.node.settings.node_id if self.node is not None else ""
+        for node in self.registry.cluster_nodes():
+            if local_id and node.node_id == local_id:
+                continue
+            if not node.host or not node.http_port:
+                continue
+            try:
+                payload = fetch(node.host, node.http_port)
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            body = dict(payload)
+            body.setdefault("advertise_host", node.host)
+            body.setdefault("http_port", node.http_port)
+            try:
+                self.apply_payload(body, manual=bool(getattr(node, "manual", False)))
+            except Exception:
+                log.debug("Узел %s не обновился перед планом", node.name)
+
+    def shutdown_coordinator(self) -> dict:
+        with self._lock:
+            self._stop_unlocked(keep_launch=False)
+        hook = getattr(self, "request_exit", None)
+        if callable(hook):
+            threading.Thread(target=hook, name="fa-exit", daemon=True).start()
+        return {"ok": True, "exiting": True}
 
     def _fit_experts(self, path: str | None, need, plan, *, enabled: bool) -> tuple:
         from fast_aggregation.cluster.fit import apply_moe_fit
@@ -2832,7 +3354,7 @@ class CoordinatorService:
             ram_free_mb=float(self._coordinator_ram_mb()),
         )
 
-    def list_local_models(self, ctx: int, allow_cpu: bool, reserve_mb: int, moe: bool = False) -> list[dict]:
+    def list_local_models(self, ctx: int, allow_cpu: bool, reserve_mb: int, moe: bool = False, place: str = "auto", cache: str = "f16") -> list[dict]:
         folders = [folder for folder in self.model_folders() if folder.is_dir()]
         if not folders:
             return []
@@ -2851,7 +3373,7 @@ class CoordinatorService:
         for parts in group_local_gguf(files):
             primary = parts[0]
             try:
-                row = self.describe_model(str(primary), ctx=ctx, allow_cpu=allow_cpu, reserve_mb=reserve_mb, moe=moe)
+                row = self.describe_model(str(primary), ctx=ctx, allow_cpu=allow_cpu, reserve_mb=reserve_mb, moe=moe, place=place, cache=cache)
             except (MemoryError, OSError, ValueError) as exc:
                 log.error("Файл модели не разобран: %s: %s", primary, exc)
                 rows.append(_unreadable_model(primary, exc))
@@ -2865,7 +3387,7 @@ class CoordinatorService:
                 need = ModelNeed(weight_mb, kv_mb, weight_mb + kv_mb, row.get("note") or "")
                 try:
                     plan = self.preview_plan(allow_cpu=allow_cpu, reserve_mb=reserve_mb, need_mb=need.total_mb)
-                    need, expert = self._fit_experts(str(primary), need, plan, enabled=moe)
+                    need, expert = self._shape_plan(str(primary), need, plan, place or "auto", moe)
                     if expert.get("error"):
                         raise FastAggError(str(expert["error"]))
                     row["note"] = expert.get("fit_text") or assert_fits(plan, need)
@@ -2882,10 +3404,10 @@ class CoordinatorService:
             rows.append(row)
         return rows
 
-    def describe_model(self, path: str, *, ctx: int, allow_cpu: bool, reserve_mb: int, moe: bool = False) -> dict:
+    def describe_model(self, path: str, *, ctx: int, allow_cpu: bool, reserve_mb: int, moe: bool = False, place: str = "auto", cache: str = "f16") -> dict:
         file = Path(path)
         try:
-            need = estimate_need(str(file), ctx_size=ctx, parallel=1) if file.is_file() else None
+            need = estimate_need(str(file), ctx_size=ctx, parallel=1, cache=cache or "f16") if file.is_file() else None
         except (MemoryError, OSError, ValueError) as exc:
             log.error("Файл модели не разобран: %s: %s", file, exc)
             return _unreadable_model(file, exc)
@@ -2902,11 +3424,14 @@ class CoordinatorService:
                     reserve_mb=reserve_mb,
                     need_mb=need.total_mb if need else None,
                 )
-            need, expert = self._fit_experts(str(file), need, plan, enabled=moe)
+            need, expert = self._shape_plan(str(file), need, plan, place or "auto", moe)
             if expert.get("error"):
                 raise FastAggError(str(expert["error"]))
-            credit = self._foreign_vram_credit(str(file))
+            credit = self._running_gpu_credit()
             note = expert.get("fit_text") or assert_fits(plan, need, credit_mb=credit, breakdown=breakdown)
+            mode_note = str(expert.get("note") or "")
+            if mode_note and mode_note not in (note or ""):
+                note = ((note + " ") if note else "") + mode_note
             if credit and note:
                 note = f"{note} Свободно без учёта запущенной модели."
             if need is not None and plan.devices:
@@ -2918,12 +3443,14 @@ class CoordinatorService:
             error = None
             placement = plan.to_dict()
             fit_text = str(expert.get("fit_text") or "")
+            placement_note = str(expert.get("note") or "")
         except FastAggError as exc:
             fits = False
             error = str(exc) if breakdown in str(exc) else f"{exc} {breakdown}".strip()
             note = None
             placement = None
             fit_text = ""
+            placement_note = ""
         return {
             "path": str(file),
             "name": file.name,
@@ -2934,7 +3461,9 @@ class CoordinatorService:
             "note": note,
             "transfer": transfer if need is not None else "",
             "fits": fits,
+            "running": bool(self.phase == "running" and (self.active_model() or {}).get("path") == str(file)),
             "fit_text": fit_text,
+            "placement_note": placement_note,
             "error": error,
             "plan": placement,
         }
@@ -3645,23 +4174,32 @@ class CoordinatorService:
 
     def _llm_public(self, model: str, ctx: int) -> dict:
         node = None
+        names: list[str] = []
         if self.plan is not None and self.plan.devices:
             node = self.plan.devices[0].node_id
+            for device in self.plan.devices:
+                label = device.node_name or ""
+                if label and label not in names:
+                    names.append(label)
         elif self.node is not None:
             node = self.node.settings.node_id
+            label = getattr(self.node.settings, "name", "") or ""
+            if label:
+                names.append(label)
         persisted = getattr(self, "_persisted_llm", None) or {}
         if not model and persisted.get("model_path"):
             model = Path(str(persisted["model_path"])).name
         elif not model and persisted.get("hf_repo"):
             model = str(persisted["hf_repo"])
+        waiting = str(getattr(self, "_llm_restore_error", "") or "")
         if self.phase == "running":
             state, error = "available", None
         elif self.phase == "starting":
             state, error = "starting", None
         elif self.phase == "error":
-            state, error = "failed", self.error
+            state, error = "failed", self.error or waiting
         elif persisted:
-            state, error = "assigned", getattr(self, "_llm_restore_error", None)
+            state, error = "assigned", waiting or None
         else:
             state, error = "assigned", None
             model = model or None
@@ -3672,6 +4210,7 @@ class CoordinatorService:
             "error": error,
             "model": model or None,
             "node": node,
+            "node_name": ", ".join(names),
             "available": state == "available",
             "effective_ctx": ctx,
             "replacing": False,
@@ -3685,7 +4224,13 @@ class CoordinatorService:
         if llm is None and self._launch and (self._launch.get("model_path") or self._launch.get("hf_repo")):
             llm = dict(self._launch)
         roles = getattr(self, "_roles", {}) or {}
-        payload = {"llm": llm, "embedding": _persisted_role(roles.get("embedding")), "rerank": _persisted_role(roles.get("rerank"))}
+        payload = {
+            "llm": llm,
+            "profile": getattr(self, "_profile", None),
+            "autostart": bool(getattr(self, "_autostart", True)),
+            "embedding": _persisted_role(roles.get("embedding")),
+            "rerank": _persisted_role(roles.get("rerank")),
+        }
         path = self._roles_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".json.tmp")
@@ -3714,6 +4259,13 @@ class CoordinatorService:
                 llm["override_tensors"] = clean_rules
                 sanitized = True
             self._persisted_llm = llm
+        profile = payload.get("profile")
+        if isinstance(profile, dict):
+            self._profile = profile
+        elif isinstance(llm, dict):
+            self._profile = dict(llm)
+        if "autostart" in payload:
+            self._autostart = bool(payload.get("autostart"))
         from fast_aggregation.cluster.roles import SUGGESTED_ROLES
 
         roles = getattr(self, "_roles", None)
@@ -3753,7 +4305,12 @@ class CoordinatorService:
                 return
 
     def _roles_settled(self) -> bool:
-        if getattr(self, "_persisted_llm", None) and self.phase != "running" and not getattr(self, "_llm_restore_give_up", False):
+        if (
+            getattr(self, "_autostart", True)
+            and getattr(self, "_persisted_llm", None)
+            and self.phase != "running"
+            and not getattr(self, "_llm_restore_give_up", False)
+        ):
             return False
         for spec in (getattr(self, "_roles", {}) or {}).values():
             if spec.get("status") in {"assigned", "starting"}:
@@ -3769,6 +4326,8 @@ class CoordinatorService:
 
         self._retry_on_return = True
         self._restarts = 0
+        if getattr(self, "_restore_same_stop", False):
+            return
         if not restore_should_give_up(str(getattr(self, "_llm_restore_error", "") or ""), ot_retried=True):
             self._llm_restore_give_up = False
             self._watch_stopped = False
@@ -3780,18 +4339,45 @@ class CoordinatorService:
         except FastAggError as exc:
             self._note_recovery("повтор плана", name, "failed", str(exc), hint=str(exc))
 
+    def _restore_waiting_for_nodes(self, llm: dict) -> str:
+        """Разрез прошлого успешного запуска не пересчитывается, пока нет всех его машин."""
+
+        names = [str(item) for item in (llm.get("nodes") or []) if str(item).strip()]
+        placement = str(llm.get("placement") or "auto")
+        if len(names) < 2 or placement not in {"split", "auto", "replica"}:
+            return ""
+        online = {node.name for node in self.registry.cluster_nodes() if node.online}
+        missing = [name for name in names if name not in online]
+        if not missing:
+            return ""
+        return "Ждём узел " + ", ".join(missing) + ". Разрез не запускаю, пока его нет."
+
     def restore_once(self) -> None:
         """Поднимает сохранённые роли. Пока узлов нет, LLM остаётся assigned и попытка повторяется."""
 
         self.publish_local()
         llm = getattr(self, "_persisted_llm", None)
-        if llm and self.phase in {"idle", "error"} and not getattr(self, "_llm_restore_give_up", False):
+        if (
+            llm
+            and getattr(self, "_autostart", True)
+            and self.phase in {"idle", "error"}
+            and not getattr(self, "_llm_restore_give_up", False)
+        ):
             if time.time() < float(getattr(self, "_restore_not_before", 0) or 0):
                 pass
             elif not self.registry.cluster_nodes():
                 self._llm_restore_error = "Ждём появления узла"
+                self._watch_banner = self._llm_restore_error
             else:
+                waiting = self._restore_waiting_for_nodes(llm)
+                if waiting:
+                    self._llm_restore_error = waiting
+                    self._watch_banner = waiting
+                    self.phase = "idle"
+                    self.reconcile_aux()
+                    return
                 self._llm_restore_error = None
+                self._restore_call = True
                 try:
                     self.start_cluster(
                         model_path=llm.get("model_path"),
@@ -3813,10 +4399,26 @@ class CoordinatorService:
                     self._llm_restore_error = str(exc)
                     stamp = time.strftime("%H:%M:%S")
                     fatal = restore_should_give_up(str(exc), ot_retried=bool(getattr(self, "_ot_retried", False)))
+                    key = str(exc)
+                    if key == getattr(self, "_restore_same_error", ""):
+                        self._restore_same_count = int(getattr(self, "_restore_same_count", 1) or 1) + 1
+                    else:
+                        self._restore_same_error = key
+                        self._restore_same_count = 1
+                    if not fatal and self._restore_same_count >= 2:
+                        fatal = True
+                        self._restore_same_stop = True
                     if fatal:
                         self._llm_restore_give_up = True
                         self._watch_stopped = True
-                        self._watch_banner = f"{stamp} {exc}"
+                        if getattr(self, "_restore_same_stop", False):
+                            self._watch_banner = (
+                                f"{stamp} Одинаковая ошибка два раза. Автозапуск остановлен. "
+                                "Измените контекст, размещение или выгрузку экспертов и нажмите «Развернуть». "
+                                f"{exc}"
+                            )
+                        else:
+                            self._watch_banner = f"{stamp} {exc}"
                     else:
                         self._restore_attempts = int(getattr(self, "_restore_attempts", 0) or 0) + 1
                         from fast_aggregation.cluster.launch_extras import watchdog_delay
@@ -3826,6 +4428,8 @@ class CoordinatorService:
                         self._watch_stopped = False
                         self._watch_banner = f"{stamp} Повтор запуска через {int(delay)} с. {exc}"
                     log.info("Повторный запуск модели не удался: %s", exc)
+                finally:
+                    self._restore_call = False
         self.reconcile_aux()
 
     def assign_role(self, role: str, node_id: str | None = None, model_path: str = "") -> dict:
@@ -3916,6 +4520,13 @@ class CoordinatorService:
             self._failover_role(spec, nodes)
 
     def _best_aux_node(self, spec: dict, model_path: str):
+        """GPU, только если роль влезает целиком. Иначе узел с самой свободной ОЗУ и запасом, чтобы не уйти в своп."""
+
+        from fast_aggregation.cluster.aux_runtime import measure_aux
+
+        weight, kv, scratch = measure_aux(model_path, int(spec.get("n_ctx") or 2048))
+        cpu_need = int(weight + kv + scratch + 128)
+        margin = 2048
         best = None
         best_rank: tuple | None = None
         for node in self.registry.cluster_nodes():
@@ -3923,7 +4534,13 @@ class CoordinatorService:
                 continue
             placement, nvidia = self._placement_on(spec, node, model_path)
             ram = int(node.resources.ram_available_mb or 0) if node.resources else 0
-            rank = (1 if placement.device == "gpu" else 0, nvidia if placement.device == "gpu" else 0, ram)
+            full_gpu = placement.device == "gpu" and int(placement.ngl) >= 99
+            if full_gpu:
+                rank = (1, nvidia, ram)
+            elif ram >= cpu_need + margin:
+                rank = (0, ram, 0)
+            else:
+                continue
             if best_rank is None or rank > best_rank:
                 best_rank = rank
                 best = node
@@ -4026,6 +4643,11 @@ class CoordinatorService:
         path = str(spec.get("model_path") or "")
         if self._node_has_model(node, path):
             return node
+        if Path(path).is_file():
+            uploaded = self._upload_aux_model(node, path)
+            if uploaded:
+                self._move_aux_role(spec, node, uploaded, "Файл модели отправлен на узел со свободной памятью, роль запускается там.")
+                return node
         local_id = self.node.settings.node_id if self.node is not None else ""
         others = sorted(
             self.registry.cluster_nodes(),
@@ -4520,6 +5142,10 @@ class CoordinatorService:
         self._watchdog()
         self._maybe_run_scheduled_prepare()
         try:
+            self._maybe_probe_roles()
+        except Exception:
+            log.exception("Живая проверка ролей не выполнена")
+        try:
             from fast_aggregation.coordinator.live import record_metrics
 
             record_metrics(self)
@@ -4633,6 +5259,18 @@ class CoordinatorService:
             self.plan.warnings.append("Слои перераспределены: " + message)
 
 
+def _tcp_open(host: str, port: int, timeout: float = 2) -> bool:
+    import socket
+
+    if not host or port <= 0:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def pairing_qr_svg(uri: str) -> str:
     """Чёрные модули на белом квадрате с тихой зоной в 4 модуля."""
 
@@ -4671,6 +5309,7 @@ def _persisted_role(spec: dict | None) -> dict | None:
         "gguf",
         "embedding_model_id",
         "node",
+        "node_label",
         "model",
         "device",
         "placement",
