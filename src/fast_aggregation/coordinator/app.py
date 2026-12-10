@@ -653,26 +653,25 @@ def create_coordinator_app(
     def net_test() -> dict:
         from fast_aggregation.cluster.v11 import append_audit, link_advice
 
+        measured = service.measure_links()
+        split = bool(service.plan and len({device.node_id for device in service.plan.devices}) > 1)
         rows = []
-        for node in service.listed_nodes():
-            host = node.get("host")
-            if not host:
-                continue
-            measured = None
-            method = getattr(service.client, "measure", None)
-            if method is not None:
-                try:
-                    measured = method(host, int(node.get("http_port") or 0))
-                except Exception as exc:
-                    rows.append({"name": node.get("label") or node.get("name"), "detail": f"Замер не удался: {exc}"})
-                    continue
-            mbps = None if not measured else measured.get("bandwidth_mbps")
-            if mbps is not None:
-                service.registry.upsert_details(str(node.get("node_id")), bandwidth_mbps=float(mbps), seen=False)
-            split = bool(service.plan and len({device.node_id for device in service.plan.devices}) > 1)
-            rows.append({"name": node.get("label") or node.get("name"), "mbps": mbps, "detail": link_advice(mbps, split=split)})
+        for row in measured:
+            mbps = row.get("mbps")
+            rows.append({**row, "detail": row.get("detail") or link_advice(mbps, split=split)})
         append_audit(service.data_dir, "settings", "замер сети")
         return {"rows": rows}
+
+    @app.post("/api/roles/restart")
+    def restart_role(body: dict) -> dict:
+        try:
+            return service.restart_role(str((body or {}).get("role") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/rag/bundle")
+    def rag_bundle() -> dict:
+        return service.rag_bundle()
 
     @app.post("/api/power")
     def power_save(body: dict) -> dict:

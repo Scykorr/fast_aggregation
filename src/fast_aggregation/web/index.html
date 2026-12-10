@@ -316,9 +316,13 @@
         <p>
           <button type="button" id="role-embed">Эмбеддинги (bge-m3-Q8_0)</button>
           <button type="button" id="role-rerank" class="ghost">Реранкер (bge-reranker-v2-m3-Q8_0)</button>
+          <button type="button" id="role-restart-embed" class="ghost">Перезапустить роль эмбеддингов</button>
+          <button type="button" id="role-restart-rerank" class="ghost">Перезапустить роль реранкера</button>
+          <button type="button" id="rag-bundle" class="ghost">Проверить связку RAG</button>
           <button type="button" id="program-update" class="ghost">Обновить программу</button>
         </p>
         <p id="role-job" class="muted"></p>
+        <div id="rag-bundle-box"></div>
         <div id="api-box">Загрузка…</div>
       </section>
       <section>
@@ -718,7 +722,7 @@
           <td>${esc(res.cpu_model || "—")}<div class="muted">${res.cpu_percent != null ? Math.round(res.cpu_percent) + "% · " : ""}${mb(res.ram_available_mb)} своб.</div></td>
           <td>${gpus}${rpcLine}</td>
           <td>${res.temperature_c != null ? Math.round(res.temperature_c) + " °C" : "н/д"}<div class="muted">${res.battery_percent != null ? "батарея " + Math.round(res.battery_percent) + "%" : esc(res.device_class || "")}</div></td>
-          <td>${node.bandwidth_mbps != null ? node.bandwidth_mbps + " Мбит/с" : "н/д"}${node.bandwidth_mbps != null && node.bandwidth_mbps < 1000 ? `<div class="warn">медленнее 1 Гбит/с</div>` : ""}<div class="muted">${node.rtt_ms != null ? node.rtt_ms + " мс" : ""}</div></td>
+          <td>${node.bandwidth_mbps != null ? node.bandwidth_mbps + " Мбит/с" : "н/д"}${node.bandwidth_mbps != null && node.bandwidth_mbps < 500 ? `<div class="warn">медленнее 500 Мбит/с, проверьте кабель или порт коммутатора</div>` : ""}<div class="muted">${node.bandwidth_at ? "замер " + new Date(node.bandwidth_at * 1000).toLocaleTimeString() : ""}${node.rtt_ms != null ? " " + node.rtt_ms + " мс" : ""}</div><button type="button" class="ghost" data-measure="${esc(node.node_id)}">Измерить</button></td>
           <td>${node.availability === "starting" ? "запускается" : (node.availability === "unavailable" || !node.online ? "недоступен" : (limits.excluded ? "исключён" : "в расчёте"))}${node.paired === false ? "<div class='warn'>не сопряжён</div>" : ""}${reason && (res.gpus || []).length ? `<div class="warn">${esc(reason)}</div>` : ""}${node.last_error && node.last_error !== reason ? `<div class="warn">${esc(node.last_error)}</div>` : ""}${node.reach && node.reach.text && node.reach.text !== node.last_error ? `<div class="warn">${esc(node.reach.text)}</div>` : ""}${node.reach && node.reach.hint ? `<div class="muted">${esc(node.reach.hint)}</div>` : ""}${node.reach && node.reach.command && !node.reach.local ? `<div class="muted">${esc(node.reach.command)}</div>` : ""}${node.reach && node.reach.local && node.reach.fix === "firewall" ? `<button type="button" class="ghost" data-firewall="${esc(node.host)}">Открыть порт</button>` : ""}${node.mac ? `<button type="button" class="ghost" data-wake="${esc(node.node_id)}">Разбудить</button>` : ""}<div class="muted">${esc(node.summary || "")}</div></td>
           <td>
             ${cacheForm(node)}
@@ -1340,6 +1344,13 @@
         $("#node-msg").textContent = data.detail || bytes;
         refresh();
       }
+      const measure = event.target.dataset && event.target.dataset.measure;
+      if (measure) {
+        const response = await fetch("/api/net/test", {method: "POST"});
+        const data = await response.json();
+        $("#node-msg").textContent = (data.rows || []).map((row) => (row.name || "") + " " + (row.mbps != null ? row.mbps + " Мбит/с" : (row.detail || ""))).join("; ");
+        refresh();
+      }
       const wake = event.target.dataset && event.target.dataset.wake;
       if (wake) {
         const response = await fetch("/api/nodes/wake", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({node_id: wake})});
@@ -1882,6 +1893,13 @@
       const roleWhere = (role) => (role && (role.node_name || "")) || "";
       const roleLine = (title, role) => {
         const where = roleWhere(role);
+        const check = role && role.check;
+        if (check && check.state === "checking") return title + ": проверяем…";
+        if (check && check.state === "ok") return title + ": да" + (where ? ", " + where : "") + (check.latency_ms != null ? ", " + Math.round(check.latency_ms) + " мс" : "");
+        if (check && (check.state === "down" || check.state === "degraded")) {
+          const when = check.last_ok ? ", последняя удача " + new Date(check.last_ok * 1000).toLocaleTimeString() : "";
+          return title + ": " + (check.error || check.detail || "не отвечает") + ". попыток перезапуска " + (check.restarts || 0) + when;
+        }
         if (role && role.available) return title + ": да" + (where ? ", " + where : "");
         if (role && (role.state === "starting" || role.replacing)) return title + ": запускается…" + (where ? " " + where : "");
         if (role && role.error && String(role.error).indexOf("Ждём") === 0) return title + ": " + role.error;
@@ -1969,6 +1987,32 @@
       if (box) box.textContent = "запускается…" + (where ? " " + where : "");
       refresh();
     }
+    async function restartRole(role) {
+      const box = $("#role-job");
+      if (box) box.textContent = "перезапуск роли…";
+      const response = await fetch("/api/roles/restart", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({role})});
+      const data = await response.json().catch(() => ({}));
+      if (box) box.textContent = data.detail || ("Ошибка " + response.status);
+      refresh();
+    }
+    const restartEmbed = $("#role-restart-embed");
+    if (restartEmbed) restartEmbed.onclick = () => restartRole("embedding");
+    const restartRerank = $("#role-restart-rerank");
+    if (restartRerank) restartRerank.onclick = () => restartRole("rerank");
+    const ragBundle = $("#rag-bundle");
+    if (ragBundle) ragBundle.onclick = async () => {
+      const box = $("#rag-bundle-box");
+      if (box) box.textContent = "проверяем связку…";
+      const response = await fetch("/api/rag/bundle", {method: "POST"});
+      const data = await response.json().catch(() => ({}));
+      if (!box) return;
+      const steps = data.steps || [];
+      if (!steps.length) {
+        box.textContent = data.detail || ("Ошибка " + response.status);
+        return;
+      }
+      box.innerHTML = "<table><tr><th>Шаг</th><th>Результат</th><th>мс</th></tr>" + steps.map((step) => "<tr><td>" + esc(step.step) + "</td><td class='" + (step.ok ? "ok" : "bad") + "'>" + esc(step.ok ? "ок" : (step.detail || "ошибка")) + "</td><td>" + (step.latency_ms != null ? Math.round(step.latency_ms) : "") + "</td></tr>").join("") + "</table>";
+    };
     const roleEmbed = $("#role-embed");
     if (roleEmbed) roleEmbed.onclick = () => prepareRole("embedding");
     const roleRerank = $("#role-rerank");

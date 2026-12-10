@@ -182,8 +182,10 @@ def test_installer_search_and_setup_copies_itself(tmp_path: Path):
     assert r"{%USERPROFILE}\.fast_aggregation\updates" in iss
     assert "uninsneveruninstall" in iss
     workflow = (ROOT / ".github" / "workflows" / "windows-installer.yml").read_text(encoding="utf-8")
-    assert "cuda-12.4" not in workflow
-    assert "fastagg-setup-cuda" not in workflow
+    assert "cuda-12.4" in workflow
+    assert "github.ref_type == 'tag'" in workflow
+    assert "inputs.cuda" in workflow
+    assert "fastagg-setup-cuda" in workflow
     assert "packaging\\fastagg.iss" in workflow
     android = (ROOT / ".github" / "workflows" / "android-apk.yml").read_text(encoding="utf-8")
     assert "if: false" in android

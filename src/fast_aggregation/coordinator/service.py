@@ -202,6 +202,10 @@ class CoordinatorService:
         own = self.node.settings.node_id if self.node is not None else ""
         rows = collapse_nodes(self.registry.public_nodes(), own, str(getattr(self, "public_host", "") or ""))
         for row in rows:
+            seen = getattr(self, "_link_seen", {}) or {}
+            node_id = str(row.get("node_id") or "")
+            if node_id in seen:
+                row["bandwidth_at"] = seen[node_id]
             if own and str(row.get("node_id") or "") == own:
                 row["local"] = True
                 rpc = row.get("rpc") if isinstance(row.get("rpc"), dict) else {}
@@ -1918,6 +1922,240 @@ class CoordinatorService:
             self._rag_note(str(exc))
         return self.rag_compose("ollama", down=False)
 
+    def _with_check(self, public: dict, key: str) -> dict:
+        from fast_aggregation.cluster.role_health import public_check
+
+        row = (getattr(self, "_role_checks", {}) or {}).get(key)
+        public = dict(public)
+        if row is None:
+            if public.get("available"):
+                public["check"] = public_check(None)
+            return public
+        public["check"] = public_check(row)
+        if row.get("state") == "ok":
+            public["available"] = True
+        elif row.get("state") in {"down", "degraded"}:
+            public["available"] = False
+            public["state"] = "failed"
+            public["error"] = row.get("error") or row.get("detail")
+        return public
+
+    def _maybe_probe_roles(self) -> None:
+        now = time.time()
+        if now - float(getattr(self, "_role_probe_at", 0) or 0) < 20:
+            return
+        self._role_probe_at = now
+        self.probe_roles_once(now=now)
+        if now - float(getattr(self, "_link_probe_at", 0) or 0) >= 300:
+            self._link_probe_at = now
+            self.measure_links()
+
+    def probe_roles_once(self, *, now: float | None = None, results: dict | None = None) -> dict:
+        """Один проход живых проверок. results подменяет сеть в тестах: role -> (ok, error, latency_ms)."""
+
+        from fast_aggregation.cluster.role_health import fresh_check, mark_restart, note_result, restart_due
+
+        moment = time.time() if now is None else now
+        checks = dict(getattr(self, "_role_checks", {}) or {})
+        supplied = results or {}
+        for key, probe in (
+            ("embedding", self._probe_embedding),
+            ("rerank", self._probe_rerank),
+            ("llm", self._probe_llm),
+        ):
+            previous = checks.get(key) or fresh_check()
+            if key in supplied:
+                ok, error, latency = supplied[key]
+            else:
+                ok, error, latency = probe()
+            current = note_result(previous, ok=ok, error=error, now=moment, latency_ms=latency)
+            if restart_due(current, moment):
+                log.info("Перезапуск роли %s после %s неудачных проверок: %s", key, current.get("fails"), current.get("error"))
+                self._restart_checked_role(key)
+                current = mark_restart(current, moment)
+                log.info("Роль %s отправлена на перезапуск, попыток за окно: %s", key, len(current.get("restarts") or []))
+            checks[key] = current
+        self._role_checks = checks
+        return checks
+
+    def _restart_checked_role(self, key: str) -> None:
+        if key == "llm":
+            launch = dict(getattr(self, "_persisted_llm", None) or self._launch or {})
+            if not launch.get("model_path") and not launch.get("hf_repo"):
+                return
+            try:
+                self.start_cluster(
+                    model_path=launch.get("model_path"),
+                    hf_repo=launch.get("hf_repo"),
+                    ctx_size=launch.get("ctx_size"),
+                    parallel=int(launch.get("parallel") or 1),
+                    allow_cpu=bool(launch.get("allow_cpu")),
+                    reserve_mb=int(launch.get("reserve_mb") or 512),
+                    cache_type=str(launch.get("cache_type") or "f16"),
+                    cache_reuse=int(launch.get("cache_reuse") or 256),
+                    slot_save_path=launch.get("slot_save_path") or None,
+                    placement=str(launch.get("placement") or "auto"),
+                    moe=bool(launch.get("moe")),
+                    restart=self.phase == "running",
+                )
+            except FastAggError as exc:
+                log.info("Перезапуск модели не удался: %s", exc)
+            return
+        spec = (getattr(self, "_roles", {}) or {}).get(key)
+        if not spec:
+            try:
+                self.prepare_role(key)
+            except FastAggError as exc:
+                log.info("Роль %s не назначена заново: %s", key, exc)
+            return
+        node = self.registry.get(str(spec.get("node_id") or ""))
+        spec["status"] = "assigned"
+        spec["state"] = "assigned"
+        spec["error"] = None
+        if node is not None:
+            self._try_launch_assigned(spec, node)
+        else:
+            try:
+                self.prepare_role(key)
+            except FastAggError as exc:
+                log.info("Роль %s не перезапущена: %s", key, exc)
+
+    def restart_role(self, role: str) -> dict:
+        key = "rerank" if role == "reranker" else role
+        if key not in {"embedding", "rerank", "llm"}:
+            raise FastAggError("Роль должна быть embedding, rerank или llm")
+        checks = dict(getattr(self, "_role_checks", {}) or {})
+        row = dict(checks.get(key) or {})
+        row["restart_blocked"] = False
+        row["fails"] = 0
+        row["state"] = "checking"
+        row["detail"] = "проверяем…"
+        checks[key] = row
+        self._role_checks = checks
+        log.info("Ручной перезапуск роли %s", key)
+        self._restart_checked_role(key)
+        return {"role": key, "detail": "перезапуск роли запущен"}
+
+    def _probe_embedding(self) -> tuple[bool, str, float | None]:
+        return self._probe_aux("embedding", {"input": ["ping"]}, "embeddings")
+
+    def _probe_rerank(self) -> tuple[bool, str, float | None]:
+        return self._probe_aux("rerank", {"query": "ping", "documents": ["a", "b"]}, "rerank")
+
+    def _probe_aux(self, role: str, payload: dict, kind: str) -> tuple[bool, str, float | None]:
+        from fast_aggregation.api.bridge import CompatError, _call_role
+
+        started = time.perf_counter()
+        try:
+            data = _call_role(self, role, payload, kind, timeout=8)
+        except CompatError as exc:
+            return False, str(exc.detail), None
+        latency = (time.perf_counter() - started) * 1000
+        if kind == "embeddings":
+            if not data or not data[0]:
+                return False, "Эмбеддинг не вернул вектор", latency
+        elif not isinstance(data, dict):
+            return False, "Реранкер не вернул оценки", latency
+        return True, "", latency
+
+    def _probe_llm(self) -> tuple[bool, str, float | None]:
+        if self.phase != "running" or self.engine is None:
+            return False, "Модель не запущена", None
+        import httpx
+
+        started = time.perf_counter()
+        problems = []
+        try:
+            response = httpx.get(f"http://127.0.0.1:{self.engine_port}/health", timeout=3, trust_env=False)
+            if response.status_code >= 400:
+                problems.append(f"llama-server координатора ответил {response.status_code}")
+        except httpx.HTTPError as exc:
+            problems.append(f"llama-server координатора не ответил: {exc}")
+        if self.plan is not None:
+            local = self.node.settings.node_id if self.node is not None else ""
+            for device in self.plan.devices:
+                if local and device.node_id == local:
+                    continue
+                if not _tcp_open(device.host, int(device.rpc_port or 0), timeout=2):
+                    problems.append(f"RPC {device.node_name}:{device.rpc_port} не отвечает (таймаут)")
+        latency = (time.perf_counter() - started) * 1000
+        if problems:
+            return False, "; ".join(problems), latency
+        return True, "", latency
+
+    def measure_links(self) -> list[dict]:
+        rows = []
+        seen = dict(getattr(self, "_link_seen", {}) or {})
+        for node in self.listed_nodes():
+            host = node.get("host")
+            if not host or node.get("local"):
+                continue
+            method = getattr(self.client, "measure", None)
+            if method is None:
+                continue
+            try:
+                measured = method(host, int(node.get("http_port") or 0))
+            except Exception as exc:
+                rows.append({"name": node.get("name"), "detail": f"Замер не удался: {exc}"})
+                continue
+            mbps = measured.get("bandwidth_mbps") if isinstance(measured, dict) else None
+            if mbps is not None:
+                self.registry.upsert_details(str(node.get("node_id")), bandwidth_mbps=float(mbps), seen=False)
+                seen[str(node.get("node_id"))] = time.time()
+            rows.append({"name": node.get("label") or node.get("name"), "mbps": mbps, "node_id": node.get("node_id")})
+        self._link_seen = seen
+        return rows
+
+    def rag_bundle(self) -> dict:
+        """Те же вызовы, что делает RAG: эмбеддинг, реранкер и короткий ответ."""
+
+        steps = []
+        started = time.perf_counter()
+        try:
+            vectors = self._embed_texts(["ping"])
+            latency = (time.perf_counter() - started) * 1000
+            dim = len(vectors[0]) if vectors and vectors[0] else 0
+            steps.append({"step": "embeddings", "ok": bool(dim), "latency_ms": round(latency, 1), "detail": f"размерность {dim}" if dim else "пустой вектор"})
+        except Exception as exc:
+            steps.append({"step": "embeddings", "ok": False, "latency_ms": None, "detail": str(exc)})
+        started = time.perf_counter()
+        try:
+            from fast_aggregation.api.bridge import _proxy_role
+
+            ranked = _proxy_role(self, "rerank", {"query": "ping", "documents": ["a", "b"]}, "rerank")
+            latency = (time.perf_counter() - started) * 1000
+            scores = ranked.get("results") if isinstance(ranked, dict) else None
+            steps.append({"step": "rerank", "ok": bool(scores), "latency_ms": round(latency, 1), "detail": "оценки есть" if scores else "оценок нет"})
+        except Exception as exc:
+            steps.append({"step": "rerank", "ok": False, "latency_ms": None, "detail": str(exc)})
+        started = time.perf_counter()
+        try:
+            import httpx
+
+            reason = ""
+            from fast_aggregation.api.bridge import _role_not_ready
+
+            reason = _role_not_ready(self, "llm")
+            if reason:
+                raise RuntimeError(reason)
+            response = httpx.post(
+                f"http://127.0.0.1:{self.engine_port}/completion",
+                json={"prompt": "ping", "n_predict": 8, "stream": False},
+                timeout=20,
+                trust_env=False,
+            )
+            latency = (time.perf_counter() - started) * 1000
+            if response.status_code >= 400:
+                steps.append({"step": "chat", "ok": False, "latency_ms": round(latency, 1), "detail": f"ответ {response.status_code}"})
+            else:
+                body = response.json()
+                tokens = int(body.get("tokens_predicted") or 0) or 8
+                per_s = round(tokens / max(latency / 1000, 0.001), 1)
+                steps.append({"step": "chat", "ok": True, "latency_ms": round(latency, 1), "detail": f"{per_s} ток/с"})
+        except Exception as exc:
+            steps.append({"step": "chat", "ok": False, "latency_ms": None, "detail": str(exc)})
+        return {"steps": steps}
+
     def integration_view(self) -> dict:
         roles = getattr(self, "_roles", {}) or {}
         ctx = int((self._launch or {}).get("ctx_size") or 4096)
@@ -1928,9 +2166,9 @@ class CoordinatorService:
             "api_port": getattr(self, "api_port", 11435),
             "api_bind": getattr(self, "api_bind", "127.0.0.1"),
             "effective_ctx": ctx,
-            "llm": self._llm_public(model, ctx),
-            "embedding": _role_public(roles.get("embedding")),
-            "reranker": _role_public(roles.get("rerank")),
+            "llm": self._with_check(self._llm_public(model, ctx), "llm"),
+            "embedding": self._with_check(_role_public(roles.get("embedding")), "embedding"),
+            "reranker": self._with_check(_role_public(roles.get("rerank")), "rerank"),
             "replicas": self.replicas_view(),
             "queue": self.generation_queue().snapshot(),
             "failover_tries": 3,
@@ -4904,6 +5142,10 @@ class CoordinatorService:
         self._watchdog()
         self._maybe_run_scheduled_prepare()
         try:
+            self._maybe_probe_roles()
+        except Exception:
+            log.exception("Живая проверка ролей не выполнена")
+        try:
             from fast_aggregation.coordinator.live import record_metrics
 
             record_metrics(self)
@@ -5015,6 +5257,18 @@ class CoordinatorService:
             return
         if self.plan is not None:
             self.plan.warnings.append("Слои перераспределены: " + message)
+
+
+def _tcp_open(host: str, port: int, timeout: float = 2) -> bool:
+    import socket
+
+    if not host or port <= 0:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def pairing_qr_svg(uri: str) -> str:
