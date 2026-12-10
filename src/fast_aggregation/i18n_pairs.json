@@ -25,6 +25,7 @@
   "Учётки, архив настроек, лимиты, общие подсказки и бот. Узлы ходят к координатору без этой страницы.": "Accounts, settings archive, limits, shared prompts and the bot. Nodes reach the coordinator without this page.",
   "запускается…": "starting…",
   "запущена": "running",
+  "Ждём": "Waiting",
   "CPU-узлы": "CPU nodes",
   "Hugging Face вернул неожиданный список файлов.": "Hugging Face returned an unexpected file list.",
   "JSON-схема": "JSON schema",

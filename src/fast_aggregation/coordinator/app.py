@@ -880,8 +880,8 @@ def create_coordinator_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/models")
-    def models(ctx: int = 4096, allow_cpu: bool = False, reserve_mb: int = DEFAULT_VRAM_RESERVE_MB, moe: bool = False, place: str = "auto") -> dict:
-        rows = service.list_local_models(ctx, allow_cpu, reserve_mb, moe=moe, place=place)
+    def models(ctx: int = 4096, allow_cpu: bool = False, reserve_mb: int = DEFAULT_VRAM_RESERVE_MB, moe: bool = False, place: str = "auto", cache: str = "f16") -> dict:
+        rows = service.list_local_models(ctx, allow_cpu, reserve_mb, moe=moe, place=place, cache=cache)
         usable = sum(int(device.get("memory_mb") or 0) for device in ((service.plan.to_dict() if service.plan else {}).get("devices") or []))
         if not usable:
             for node in service.registry.public_nodes():
@@ -1038,9 +1038,7 @@ def create_coordinator_app(
 
     @app.post("/api/profile")
     def save_profile(body: dict) -> dict:
-        if "moe" in body:
-            return service.set_profile_moe(bool(body.get("moe")))
-        return service.profile_view()
+        return service.set_profile(body if isinstance(body, dict) else {})
 
     @app.post("/api/cluster/start")
     def start_cluster(body: StartBody) -> dict:

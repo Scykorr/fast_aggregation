@@ -103,6 +103,8 @@ class CoordinatorService:
         self.auth_enabled = False
         self._sessions: dict[str, dict] = {}
         self._running_gpu_mb = 0.0
+        self._autostart = True
+        self._profile: dict | None = None
         self._load_auth()
         self._load_sessions()
 
@@ -2209,7 +2211,7 @@ class CoordinatorService:
                     self.node.refresh_resources()
                     self.publish_local()
                 self._refresh_known_nodes()
-                need = estimate_need(model_path, ctx_size=ctx_size, parallel=parallel)
+                need = estimate_need(model_path, ctx_size=ctx_size, parallel=parallel, cache=cache_type or "f16")
                 if same and restart and need is not None and self.node is not None:
                     from fast_aggregation.recovery import credit_gpu_free
 
@@ -2336,11 +2338,19 @@ class CoordinatorService:
                     slot_dir = self.data_dir / "kv" / Path(model_path).stem
                     slot_dir.mkdir(parents=True, exist_ok=True)
                     self._launch["slot_save_path"] = str(slot_dir)
-                self._launch["moe"] = use_moe
+                self._launch["moe"] = bool(moe_on)
                 self._launch["tune"] = bool(tune)
+                seen_nodes: list[str] = []
+                for device in plan.devices:
+                    label = device.node_name or ""
+                    if label and label not in seen_nodes:
+                        seen_nodes.append(label)
+                self._launch["nodes"] = seen_nodes
                 self._launch["override_tensors"] = rules
                 self.plan = plan
                 self._persisted_llm = dict(self._launch)
+                self._profile = dict(self._launch)
+                self._autostart = True
                 self._save_persisted()
                 if mode == "replica":
                     self._activate_replicas(str(model_path), need, int(ctx_size or 4096))
@@ -2611,7 +2621,7 @@ class CoordinatorService:
         self.error = None
         if not keep_launch:
             self._launch = None
-            self._persisted_llm = None
+            self._autostart = False
             self._llm_restore_error = None
             self._llm_restore_give_up = False
             self._restarts = 0
@@ -2784,21 +2794,54 @@ class CoordinatorService:
         return False
 
     def profile_view(self) -> dict:
-        saved = getattr(self, "_persisted_llm", None) or self._launch or {}
+        saved = dict(getattr(self, "_profile", None) or getattr(self, "_persisted_llm", None) or self._launch or {})
+        ctx = saved.get("ctx_size")
         return {
             "moe": bool(saved.get("moe")),
             "model_path": saved.get("model_path") or "",
-            "ctx_size": saved.get("ctx_size"),
+            "ctx_size": int(ctx) if ctx else 4096,
             "cache_type": saved.get("cache_type") or "f16",
             "placement": saved.get("placement") or "auto",
+            "draft_path": saved.get("draft_path") or "",
+            "lora_path": saved.get("lora_path") or "",
+            "lora_scale": saved.get("lora_scale") if saved.get("lora_scale") is not None else 1,
+            "jinja": bool(saved.get("jinja")),
+            "tune": bool(saved.get("tune")) if "tune" in saved else True,
+            "allow_cpu": bool(saved.get("allow_cpu")),
+            "nodes": [str(item) for item in (saved.get("nodes") or []) if item],
+            "autostart": bool(getattr(self, "_autostart", True)),
         }
 
-    def set_profile_moe(self, moe: bool) -> dict:
-        saved = dict(getattr(self, "_persisted_llm", None) or {})
-        saved["moe"] = bool(moe)
-        self._persisted_llm = saved
+    def set_profile(self, fields: dict) -> dict:
+        """Пишет поля формы на диск и не затирает последний успешный запуск."""
+
+        current = dict(getattr(self, "_profile", None) or self.profile_view())
+        allowed = {
+            "model_path",
+            "ctx_size",
+            "cache_type",
+            "placement",
+            "moe",
+            "draft_path",
+            "lora_path",
+            "lora_scale",
+            "jinja",
+            "tune",
+            "allow_cpu",
+        }
+        for key in allowed:
+            if key in fields:
+                current[key] = fields[key]
+        if "ctx_size" in current and current["ctx_size"]:
+            current["ctx_size"] = int(current["ctx_size"])
+        if "moe" in current:
+            current["moe"] = bool(current["moe"])
+        self._profile = current
         self._save_persisted()
         return self.profile_view()
+
+    def set_profile_moe(self, moe: bool) -> dict:
+        return self.set_profile({"moe": bool(moe)})
 
     def _project_fit(
         self,
@@ -2813,7 +2856,7 @@ class CoordinatorService:
     ) -> None:
         """Проверка до остановки. Падающий перезапуск не гасит уже запущенную модель."""
 
-        raw = estimate_need(model_path, ctx_size=ctx_size, parallel=parallel)
+        raw = estimate_need(model_path, ctx_size=ctx_size, parallel=parallel, cache=str((self._launch or {}).get("cache_type") or "f16"))
         plan = self.preview_plan(
             allow_cpu=allow_cpu,
             reserve_mb=reserve_mb,
@@ -3073,7 +3116,7 @@ class CoordinatorService:
             ram_free_mb=float(self._coordinator_ram_mb()),
         )
 
-    def list_local_models(self, ctx: int, allow_cpu: bool, reserve_mb: int, moe: bool = False, place: str = "auto") -> list[dict]:
+    def list_local_models(self, ctx: int, allow_cpu: bool, reserve_mb: int, moe: bool = False, place: str = "auto", cache: str = "f16") -> list[dict]:
         folders = [folder for folder in self.model_folders() if folder.is_dir()]
         if not folders:
             return []
@@ -3092,7 +3135,7 @@ class CoordinatorService:
         for parts in group_local_gguf(files):
             primary = parts[0]
             try:
-                row = self.describe_model(str(primary), ctx=ctx, allow_cpu=allow_cpu, reserve_mb=reserve_mb, moe=moe, place=place)
+                row = self.describe_model(str(primary), ctx=ctx, allow_cpu=allow_cpu, reserve_mb=reserve_mb, moe=moe, place=place, cache=cache)
             except (MemoryError, OSError, ValueError) as exc:
                 log.error("Файл модели не разобран: %s: %s", primary, exc)
                 rows.append(_unreadable_model(primary, exc))
@@ -3123,10 +3166,10 @@ class CoordinatorService:
             rows.append(row)
         return rows
 
-    def describe_model(self, path: str, *, ctx: int, allow_cpu: bool, reserve_mb: int, moe: bool = False, place: str = "auto") -> dict:
+    def describe_model(self, path: str, *, ctx: int, allow_cpu: bool, reserve_mb: int, moe: bool = False, place: str = "auto", cache: str = "f16") -> dict:
         file = Path(path)
         try:
-            need = estimate_need(str(file), ctx_size=ctx, parallel=1) if file.is_file() else None
+            need = estimate_need(str(file), ctx_size=ctx, parallel=1, cache=cache or "f16") if file.is_file() else None
         except (MemoryError, OSError, ValueError) as exc:
             log.error("Файл модели не разобран: %s: %s", file, exc)
             return _unreadable_model(file, exc)
@@ -3910,14 +3953,15 @@ class CoordinatorService:
             model = Path(str(persisted["model_path"])).name
         elif not model and persisted.get("hf_repo"):
             model = str(persisted["hf_repo"])
+        waiting = str(getattr(self, "_llm_restore_error", "") or "")
         if self.phase == "running":
             state, error = "available", None
         elif self.phase == "starting":
             state, error = "starting", None
         elif self.phase == "error":
-            state, error = "failed", self.error
+            state, error = "failed", self.error or waiting
         elif persisted:
-            state, error = "assigned", getattr(self, "_llm_restore_error", None)
+            state, error = "assigned", waiting or None
         else:
             state, error = "assigned", None
             model = model or None
@@ -3942,7 +3986,13 @@ class CoordinatorService:
         if llm is None and self._launch and (self._launch.get("model_path") or self._launch.get("hf_repo")):
             llm = dict(self._launch)
         roles = getattr(self, "_roles", {}) or {}
-        payload = {"llm": llm, "embedding": _persisted_role(roles.get("embedding")), "rerank": _persisted_role(roles.get("rerank"))}
+        payload = {
+            "llm": llm,
+            "profile": getattr(self, "_profile", None),
+            "autostart": bool(getattr(self, "_autostart", True)),
+            "embedding": _persisted_role(roles.get("embedding")),
+            "rerank": _persisted_role(roles.get("rerank")),
+        }
         path = self._roles_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".json.tmp")
@@ -3971,6 +4021,13 @@ class CoordinatorService:
                 llm["override_tensors"] = clean_rules
                 sanitized = True
             self._persisted_llm = llm
+        profile = payload.get("profile")
+        if isinstance(profile, dict):
+            self._profile = profile
+        elif isinstance(llm, dict):
+            self._profile = dict(llm)
+        if "autostart" in payload:
+            self._autostart = bool(payload.get("autostart"))
         from fast_aggregation.cluster.roles import SUGGESTED_ROLES
 
         roles = getattr(self, "_roles", None)
@@ -4010,7 +4067,12 @@ class CoordinatorService:
                 return
 
     def _roles_settled(self) -> bool:
-        if getattr(self, "_persisted_llm", None) and self.phase != "running" and not getattr(self, "_llm_restore_give_up", False):
+        if (
+            getattr(self, "_autostart", True)
+            and getattr(self, "_persisted_llm", None)
+            and self.phase != "running"
+            and not getattr(self, "_llm_restore_give_up", False)
+        ):
             return False
         for spec in (getattr(self, "_roles", {}) or {}).values():
             if spec.get("status") in {"assigned", "starting"}:
@@ -4039,17 +4101,43 @@ class CoordinatorService:
         except FastAggError as exc:
             self._note_recovery("повтор плана", name, "failed", str(exc), hint=str(exc))
 
+    def _restore_waiting_for_nodes(self, llm: dict) -> str:
+        """Разрез прошлого успешного запуска не пересчитывается, пока нет всех его машин."""
+
+        names = [str(item) for item in (llm.get("nodes") or []) if str(item).strip()]
+        placement = str(llm.get("placement") or "auto")
+        if len(names) < 2 or placement not in {"split", "auto", "replica"}:
+            return ""
+        online = {node.name for node in self.registry.cluster_nodes() if node.online}
+        missing = [name for name in names if name not in online]
+        if not missing:
+            return ""
+        return "Ждём узел " + ", ".join(missing) + ". Разрез не запускаю, пока его нет."
+
     def restore_once(self) -> None:
         """Поднимает сохранённые роли. Пока узлов нет, LLM остаётся assigned и попытка повторяется."""
 
         self.publish_local()
         llm = getattr(self, "_persisted_llm", None)
-        if llm and self.phase in {"idle", "error"} and not getattr(self, "_llm_restore_give_up", False):
+        if (
+            llm
+            and getattr(self, "_autostart", True)
+            and self.phase in {"idle", "error"}
+            and not getattr(self, "_llm_restore_give_up", False)
+        ):
             if time.time() < float(getattr(self, "_restore_not_before", 0) or 0):
                 pass
             elif not self.registry.cluster_nodes():
                 self._llm_restore_error = "Ждём появления узла"
+                self._watch_banner = self._llm_restore_error
             else:
+                waiting = self._restore_waiting_for_nodes(llm)
+                if waiting:
+                    self._llm_restore_error = waiting
+                    self._watch_banner = waiting
+                    self.phase = "idle"
+                    self.reconcile_aux()
+                    return
                 self._llm_restore_error = None
                 self._restore_call = True
                 try:
@@ -4967,6 +5055,7 @@ def _persisted_role(spec: dict | None) -> dict | None:
         "gguf",
         "embedding_model_id",
         "node",
+        "node_label",
         "model",
         "device",
         "placement",

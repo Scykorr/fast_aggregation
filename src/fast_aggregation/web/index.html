@@ -1101,13 +1101,56 @@
       if (saved === "1" || saved === "0") box.checked = saved === "1";
       box.addEventListener("change", () => {
         localStorage.setItem("fastagg-moe", box.checked ? "1" : "0");
-        fetch("/api/profile", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({moe: box.checked})}).catch(() => {});
+        saveProfile();
         refresh();
       });
     }
+    function applyProfile(profile) {
+      if (!profile || window.__profileApplied) return;
+      window.__profileApplied = true;
+      const ctx = Number(profile.ctx_size) || 0;
+      if (ctx && $("#ctx")) $("#ctx").value = String(ctx);
+      const preset = $("#ctx-preset");
+      if (preset && ctx) {
+        const known = ["4096", "8192", "16384", "32768"];
+        preset.value = known.indexOf(String(ctx)) >= 0 ? String(ctx) : "custom";
+      }
+      if (profile.cache_type && $("#kv-cache")) $("#kv-cache").value = profile.cache_type;
+      if (profile.placement && $("#placement")) $("#placement").value = profile.placement;
+      if (typeof profile.moe === "boolean" && $("#moe-offload")) {
+        $("#moe-offload").checked = profile.moe;
+        localStorage.setItem("fastagg-moe", profile.moe ? "1" : "0");
+      }
+      if ($("#draft-path") && profile.draft_path) $("#draft-path").value = profile.draft_path;
+      if ($("#lora-scale") && profile.lora_scale != null) $("#lora-scale").value = profile.lora_scale;
+      if ($("#use-jinja")) $("#use-jinja").checked = !!profile.jinja;
+      if ($("#tune-split") && typeof profile.tune === "boolean") $("#tune-split").checked = profile.tune;
+      if ($("#allow-cpu") && typeof profile.allow_cpu === "boolean") $("#allow-cpu").checked = profile.allow_cpu;
+    }
+    function currentProfile() {
+      return {
+        ctx_size: Number(($("#ctx") && $("#ctx").value) || 4096),
+        cache_type: ($("#kv-cache") && $("#kv-cache").value) || "f16",
+        placement: ($("#placement") && $("#placement").value) || "auto",
+        moe: moeEnabled(),
+        draft_path: ($("#draft-path") && $("#draft-path").value) || "",
+        lora_path: ($("#lora-pick") && $("#lora-pick").value) || "",
+        lora_scale: Number(($("#lora-scale") && $("#lora-scale").value) || 1),
+        jinja: Boolean($("#use-jinja") && $("#use-jinja").checked),
+        tune: Boolean($("#tune-split") && $("#tune-split").checked),
+        allow_cpu: Boolean($("#allow-cpu") && $("#allow-cpu").checked)
+      };
+    }
+    function saveProfile() {
+      fetch("/api/profile", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(currentProfile())}).catch(() => {});
+    }
     function bindPlacement() {
       const select = $("#placement");
-      if (select) select.addEventListener("change", () => refresh());
+      if (select) select.addEventListener("change", () => { saveProfile(); refresh(); });
+      ["kv-cache", "ctx", "ctx-preset", "tune-split", "allow-cpu", "use-jinja"].forEach((id) => {
+        const node = document.getElementById(id);
+        if (node) node.addEventListener("change", () => saveProfile());
+      });
     }
     function bindPower() {
       const stopAll = $("#stop-all");
@@ -1157,9 +1200,11 @@
       clearFetchError("#overview-error");
       clearFetchError("#nodes-error");
       state = await response.json();
+      applyProfile(state.profile);
       const ctx = Number($("#ctx").value) || 4096;
       const allow = $("#allow-cpu").checked;
       const moe = moeEnabled() ? "1" : "0";
+      const cache = ($("#kv-cache") && $("#kv-cache").value) || "f16";
       const cap = await fetch(`/api/capacity?ctx=${ctx}&allow_cpu=${allow}`);
       if (cap.ok) {
         capacity = await cap.json();
@@ -1172,11 +1217,13 @@
       const place = ($("#placement") && $("#placement").value) || "auto";
       const integ = await fetch("/api/integration");
       if (integ.ok && typeof renderIntegration === "function") renderIntegration(await integ.json());
-      const files = await fetch(`/api/models?ctx=${ctx}&allow_cpu=${allow}&moe=${moe}&place=${encodeURIComponent(place)}`);
+      const files = await fetch(`/api/models?ctx=${ctx}&allow_cpu=${allow}&moe=${moe}&place=${encodeURIComponent(place)}&cache=${encodeURIComponent(cache)}`);
       if (!files.ok) {
         showFetchError("#models-error", files, await files.json().catch(() => ({})));
       } else {
         clearFetchError("#models-error");
+        const banner = $("#request-error");
+        if (banner) banner.textContent = "";
         const body = await files.json();
         models = body.models || [];
         modelsAdvice = body.advice || [];
@@ -1344,7 +1391,14 @@
       });
       refresh();
     });
-    $("#ctx-form").addEventListener("submit", (event) => { event.preventDefault(); refresh(); });
+    $("#ctx-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      saveProfile();
+      const banner = $("#request-error");
+      if (banner) banner.textContent = "";
+      clearFetchError("#models-error");
+      refresh();
+    });
     const preset = $("#ctx-preset");
     if (preset) preset.addEventListener("change", () => {
       if (preset.value !== "custom") $("#ctx").value = preset.value;
@@ -1810,6 +1864,7 @@
       const port = info.api_port || 11435;
       const hostUrl = scheme + "://127.0.0.1:" + port;
       const wslUrl = scheme + "://host.docker.internal:" + port;
+      const dockerBase = scheme + "://host.docker.internal:" + port;
       const lines = [
         "OLLAMA_HOST=" + hostUrl,
         "OLLAMA_MODEL=fastagg",
@@ -1817,23 +1872,35 @@
         "RERANK_URL=" + hostUrl + "/v1/rerank",
         "FASTAGG_TOKEN="
       ];
+      const dockerLines = [
+        "OLLAMA_HOST=" + dockerBase,
+        "OLLAMA_MODEL=fastagg",
+        "EMBEDDING_URL=" + dockerBase + "/v1/embeddings",
+        "RERANK_URL=" + dockerBase + "/v1/rerank",
+        "FASTAGG_TOKEN="
+      ];
       const roleWhere = (role) => (role && (role.node_name || "")) || "";
       const roleLine = (title, role) => {
         const where = roleWhere(role);
         if (role && role.available) return title + ": да" + (where ? ", " + where : "");
-        if (role && (role.state === "starting" || role.replacing || (role.state === "assigned" && where))) return title + ": запускается…" + (where ? " " + where : "");
-        if (role && role.state === "failed") return title + ": ошибка. " + (role.error || role.detail || "");
+        if (role && (role.state === "starting" || role.replacing)) return title + ": запускается…" + (where ? " " + where : "");
+        if (role && role.error && String(role.error).indexOf("Ждём") === 0) return title + ": " + role.error;
+        if (role && (role.state === "failed" || role.error)) return title + ": ошибка. " + (role.error || role.detail || "");
         return title + ": нет" + (role && role.detail ? ". " + role.detail : "");
       };
       $("#api-box").innerHTML = "<p>Хост: " + esc(hostUrl) + "</p><p>Из контейнера WSL: " + esc(wslUrl) + "</p>"
         + "<pre>" + esc(lines.join("\n")) + "</pre>"
+        + "<button type='button' class='ghost' id='copy-env'>Копировать env</button>"
+        + "<p>Docker:</p><pre>" + esc(dockerLines.join("\n")) + "</pre>"
+        + "<button type='button' class='ghost' id='copy-env-docker'>Копировать env для Docker</button>"
         + "<p>" + esc(roleLine("Модель", info.llm)) + "</p>"
         + "<p>" + esc(roleLine("Эмбеддинги", info.embedding)) + "</p>"
         + "<p>" + esc(roleLine("Реранкер", info.reranker)) + "</p>"
-        + "<p class='muted'>Очередь: активно " + ((info.queue || {}).active || 0) + ", ждёт " + ((info.queue || {}).waiting || 0) + "</p>"
-        + "<button type='button' class='ghost' id='copy-env'>Копировать env</button>";
+        + "<p class='muted'>Очередь: активно " + ((info.queue || {}).active || 0) + ", ждёт " + ((info.queue || {}).waiting || 0) + "</p>";
       const button = document.querySelector("#copy-env");
       if (button) button.onclick = async () => { try { await navigator.clipboard.writeText(lines.join("\n")); } catch (error) {} };
+      const dockerButton = document.querySelector("#copy-env-docker");
+      if (dockerButton) dockerButton.onclick = async () => { try { await navigator.clipboard.writeText(dockerLines.join("\n")); } catch (error) {} };
     }
     function renderRag(info) {
       if (!info) return;
