@@ -1068,7 +1068,15 @@ def create_coordinator_app(
         if not body.model_path:
             raise HTTPException(status_code=400, detail="Нужен путь к GGUF")
         try:
-            return service.switch_model(body.model_path)
+            return service.switch_model(
+                body.model_path,
+                ctx_size=body.ctx_size,
+                cache_type=body.cache_type,
+                placement=body.placement,
+                moe=body.moe,
+                allow_cpu=body.allow_cpu,
+                reserve_mb=body.reserve_mb,
+            )
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -38,6 +38,7 @@
   "перезапуск роли…": "restarting the role…",
   "проверяем связку…": "checking the path…",
   "Роль должна быть embedding, rerank или llm": "The role must be embedding, rerank or llm",
+  ": не развёрнута": ": not deployed",
   "CPU-узлы": "CPU nodes",
   "Hugging Face вернул неожиданный список файлов.": "Hugging Face returned an unexpected file list.",
   "JSON-схема": "JSON schema",

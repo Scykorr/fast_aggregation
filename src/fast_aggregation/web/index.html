@@ -105,7 +105,7 @@
       <div id="active-model" class="muted"></div>
       <div class="muted">Локальный кластер. Интерфейс не ходит в интернет.</div>
     </div>
-      <div>Состояние: <span id="phase" class="phase">…</span><div id="pair" class="muted"></div><button type="button" id="lang-toggle" class="ghost">English</button><div id="watch-banner" class="warn" hidden></div><div id="deploy-box" hidden></div></div>
+      <div>Состояние: <span id="phase" class="phase">…</span><div id="header-gpu" class="muted"></div><div id="pair" class="muted"></div><button type="button" id="lang-toggle" class="ghost">English</button><div id="watch-banner" class="warn" hidden></div><div id="deploy-box" hidden></div></div>
   </header>
   <nav>
     <button type="button" data-tab="overview" class="active">Обзор</button>
@@ -648,6 +648,21 @@
             + (nodes ? "<div class='muted'>" + nodes + "</div>" : "");
         }
       }
+      const headerGpu = $("#header-gpu");
+      if (headerGpu) {
+        const panel = state.cluster_panel || [];
+        const row = panel[0];
+        if (row && row.vram_total_mb) {
+          const used = row.vram_total_mb - (row.vram_free_mb || 0);
+          headerGpu.textContent = row.name + " " + Math.round(row.utilization || 0) + "% · " + Math.round(used) + "/" + Math.round(row.vram_total_mb) + " МиБ";
+        } else headerGpu.textContent = "";
+      }
+      if (state.phase === "running" || (state.phase === "idle" && !state.error)) {
+        const fileMsg = $("#file-msg");
+        if (fileMsg) fileMsg.textContent = "";
+        const banner = $("#request-error");
+        if (banner) banner.textContent = "";
+      }
       const phase = $("#phase");
       phase.textContent = state.phase + (state.error ? " — " + state.error : "");
       phase.className = "phase " + (state.phase || "");
@@ -1035,7 +1050,8 @@
         const rows = state.nodes || [];
         nodesBox.innerHTML = rows.length ? "<table><thead><tr><th>Машина</th><th>GPU</th><th>ОЗУ</th><th>Сеть</th></tr></thead><tbody>" + rows.map((node) => {
           const res = node.resources || {};
-          const gpu = (res.gpus || [])[0] || {};
+          const gpus = res.gpus || [];
+          const gpu = gpus.find((item) => item && String(item.vendor || "").toLowerCase() === "nvidia" && item.vram_total_mb) || gpus.find((item) => item && item.vram_total_mb) || gpus[0] || {};
           return "<tr><td>" + esc(node.label || node.name) + "</td><td>" + esc(gpu.name || "нет") + " " + (gpu.vram_free_mb != null ? Math.round(gpu.vram_free_mb) + " МиБ свободно" : "") + (gpu.temperature_c != null ? ", " + Math.round(gpu.temperature_c) + " °C" : "") + "</td><td>" + (res.ram_available_mb != null ? Math.round(res.ram_available_mb) + " МиБ" : "н/д") + "</td><td>" + (node.bandwidth_mbps != null ? node.bandwidth_mbps + " Мбит/с" : "н/д") + (node.rtt_ms != null ? ", " + node.rtt_ms + " мс" : "") + "</td></tr>";
         }).join("") + "</tbody></table>" : "Узлов нет.";
       }
@@ -1161,6 +1177,10 @@
       if (stopAll) stopAll.onclick = async () => {
         if (!confirm("Остановить модель и роли на всех узлах? Видеокарты освободятся, координатор останется.")) return;
         await fetch("/api/cluster/stop", {method: "POST"});
+        const fileMsg = $("#file-msg");
+        if (fileMsg) fileMsg.textContent = "";
+        const banner = $("#request-error");
+        if (banner) banner.textContent = "";
         refresh();
       };
       const power = $("#power-off");
@@ -1502,7 +1522,11 @@
       const data = await response.json();
       clearInterval(watch);
       if (!response.ok) $("#file-msg").textContent = (data.detail || "Развернуть модель не удалось");
-      else $("#file-msg").textContent = "";
+      else {
+        $("#file-msg").textContent = "";
+        const banner = $("#request-error");
+        if (banner) banner.textContent = "";
+      }
       event.target.disabled = false;
       refresh();
     });
@@ -1894,6 +1918,7 @@
       const roleLine = (title, role) => {
         const where = roleWhere(role);
         const check = role && role.check;
+        if (check && check.state === "absent") return title + ": не развёрнута";
         if (check && check.state === "checking") return title + ": проверяем…";
         if (check && check.state === "ok") return title + ": да" + (where ? ", " + where : "") + (check.latency_ms != null ? ", " + Math.round(check.latency_ms) + " мс" : "");
         if (check && (check.state === "down" || check.state === "degraded")) {
