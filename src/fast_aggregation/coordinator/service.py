@@ -699,7 +699,7 @@ class CoordinatorService:
         for node in self.listed_nodes():
             res = node.get("resources") or {}
             gpus = res.get("gpus") or []
-            gpu = gpus[0] if gpus else {}
+            gpu = _discrete_gpu(gpus)
             label = str(node.get("label") or node.get("name") or node.get("host"))
             raw: list[str] = []
             for key in (str(node.get("name") or ""), label):
@@ -1931,14 +1931,32 @@ class CoordinatorService:
             if public.get("available"):
                 public["check"] = public_check(None)
             return public
-        public["check"] = public_check(row)
+        if row.get("state") == "absent":
+            public["check"] = public_check(row)
+            public["available"] = False
+            public["error"] = None
+            return public
+        shown = public_check(row)
+        launch_error = str(public.get("error") or "")
+        probe_error = str(shown.get("error") or "")
+        if launch_error and (not probe_error or "не размещена" in probe_error):
+            shown["error"] = launch_error
+            shown["detail"] = launch_error
+        public["check"] = shown
         if row.get("state") == "ok":
             public["available"] = True
         elif row.get("state") in {"down", "degraded"}:
             public["available"] = False
             public["state"] = "failed"
-            public["error"] = row.get("error") or row.get("detail")
+            public["error"] = shown.get("error") or launch_error or shown.get("detail")
         return public
+
+    def _role_configured(self, key: str) -> bool:
+        spec = (getattr(self, "_roles", {}) or {}).get(key) or {}
+        if spec.get("model_path"):
+            return True
+        status = str(spec.get("status") or "")
+        return status in {"assigned", "starting", "up", "failed", "replacing"}
 
     def _maybe_probe_roles(self) -> None:
         now = time.time()
@@ -1963,6 +1981,18 @@ class CoordinatorService:
             ("rerank", self._probe_rerank),
             ("llm", self._probe_llm),
         ):
+            if key != "llm" and not self._role_configured(key):
+                checks[key] = {
+                    "state": "absent",
+                    "error": "",
+                    "detail": "не развёрнута",
+                    "last_ok": None,
+                    "latency_ms": None,
+                    "fails": 0,
+                    "restarts": [],
+                    "restart_blocked": False,
+                }
+                continue
             previous = checks.get(key) or fresh_check()
             if key in supplied:
                 ok, error, latency = supplied[key]
@@ -2722,15 +2752,29 @@ class CoordinatorService:
             return None
         return {"name": Path(path).name if path else repo, "path": path}
 
-    def switch_model(self, model_path: str) -> dict:
+    def switch_model(
+        self,
+        model_path: str,
+        *,
+        ctx_size: int | None = None,
+        cache_type: str | None = None,
+        placement: str | None = None,
+        moe: bool | None = None,
+        allow_cpu: bool | None = None,
+        reserve_mb: int | None = None,
+    ) -> dict:
         from fast_aggregation.cluster.fit import estimate_need
         from fast_aggregation.cluster.v11 import append_audit, can_overlap
 
         previous = (self.active_model() or {}).get("name") or "текущей"
         launch = dict(self._launch or {})
+        moe_on = self._moe_flag(moe, model_path)
+        ctx = ctx_size if ctx_size else launch.get("ctx_size")
+        cache = cache_type or str(launch.get("cache_type") or "f16")
+        place = placement or str(launch.get("placement") or "auto")
         try:
-            need = estimate_need(model_path, ctx_size=launch.get("ctx_size"), parallel=1)
-        except OSError:
+            need = estimate_need(model_path, ctx_size=ctx, parallel=1, cache=cache)
+        except (OSError, ValueError):
             need = None
         if self.phase == "running" and self.plan is not None and can_overlap(self.plan.devices, need.total_mb if need else None):
             try:
@@ -2740,17 +2784,17 @@ class CoordinatorService:
             except Exception as exc:
                 append_audit(self.data_dir, "model", f"Бесшовное переключение не удалось: {exc}")
                 raise FastAggError(f"Новая модель не поднялась, старая остаётся: {exc}") from exc
-        moe_on = self._moe_flag(None, str(launch.get("model_path") or model_path))
         if self.phase == "running":
             try:
                 self._project_fit(
                     model_path,
-                    ctx_size=launch.get("ctx_size"),
+                    ctx_size=ctx,
                     parallel=int(launch.get("parallel") or 1),
-                    allow_cpu=bool(launch.get("allow_cpu")),
-                    reserve_mb=int(launch.get("reserve_mb") or 512),
-                    placement=str(launch.get("placement") or "auto"),
+                    allow_cpu=bool(launch.get("allow_cpu") if allow_cpu is None else allow_cpu),
+                    reserve_mb=int(launch.get("reserve_mb") if reserve_mb is None else reserve_mb),
+                    placement=place,
                     moe_on=moe_on,
+                    cache=cache,
                 )
             except FastAggError as exc:
                 raise FastAggError(f"Переключение не начато, работающая модель на месте. {exc}") from exc
@@ -2761,15 +2805,15 @@ class CoordinatorService:
         return self.start_cluster(
             model_path=model_path,
             hf_repo=None,
-            ctx_size=launch.get("ctx_size"),
+            ctx_size=ctx,
             parallel=int(launch.get("parallel") or 1),
-            allow_cpu=bool(launch.get("allow_cpu")),
-            reserve_mb=int(launch.get("reserve_mb") or 512),
-            cache_type=str(launch.get("cache_type") or "f16"),
+            allow_cpu=bool(launch.get("allow_cpu") if allow_cpu is None else allow_cpu),
+            reserve_mb=int(launch.get("reserve_mb") if reserve_mb is None else reserve_mb),
+            cache_type=cache,
             cache_reuse=int(launch.get("cache_reuse") or 256),
             slot_save_path=launch.get("slot_save_path") or None,
-            placement=str(launch.get("placement") or "auto"),
-            moe=bool(launch.get("moe")),
+            placement=place,
+            moe=moe_on,
         )
 
     def _swap_live(self, model_path: str, launch: dict) -> dict:
@@ -3091,10 +3135,12 @@ class CoordinatorService:
         reserve_mb: int,
         placement: str,
         moe_on: bool,
+        cache: str | None = None,
     ) -> None:
         """Проверка до остановки. Падающий перезапуск не гасит уже запущенную модель."""
 
-        raw = estimate_need(model_path, ctx_size=ctx_size, parallel=parallel, cache=str((self._launch or {}).get("cache_type") or "f16"))
+        cache_name = cache or str((self._launch or {}).get("cache_type") or "f16")
+        raw = estimate_need(model_path, ctx_size=ctx_size, parallel=parallel, cache=cache_name)
         plan = self.preview_plan(
             allow_cpu=allow_cpu,
             reserve_mb=reserve_mb,
@@ -3104,13 +3150,7 @@ class CoordinatorService:
         need, expert = self._shape_plan(model_path, raw, plan, mode, moe_on)
         if expert.get("error"):
             raise PlacementError(str(expert["error"]))
-        credit = 0.0
-        if self.phase == "running" and raw is not None:
-            from fast_aggregation.recovery import releasable_weight_mb
-
-            active = self.active_model() or {}
-            if active.get("path") == model_path:
-                credit = releasable_weight_mb(True, raw.weight_mb)
+        credit = self._running_gpu_credit() if self.phase == "running" else 0.0
         assert_fits(plan, need, credit_mb=credit)
 
     def _filter_launch_argv(self, binary: Path, argv: list[str]) -> list[str]:
@@ -4848,7 +4888,18 @@ class CoordinatorService:
         model = str(spec.get("model_path") or "")
         if not model:
             raise FastAggError("На узле не указан локальный путь к GGUF роли")
-        host, http_port = self._control_endpoint(str(spec.get("node_id") or ""), host, http_port)
+        local = self.node.settings.node_id if self.node is not None else ""
+        node_id = str(spec.get("node_id") or "")
+        if self.node is not None and local and node_id == local and getattr(self, "aux_starter", None) is None:
+            try:
+                self.node.start_aux(str(spec.get("role") or ""), model, int(spec.get("port") or 0), list(spec.get("argv") or []))
+            except FastAggError:
+                raise
+            except Exception as exc:
+                raise FastAggError(f"Локальная роль не запустилась: {exc}") from exc
+            spec["host"] = "127.0.0.1"
+            return
+        host, http_port = self._control_endpoint(node_id, host, http_port)
         payload = {
             "role": spec.get("role"),
             "model_path": model,
@@ -5257,6 +5308,23 @@ class CoordinatorService:
             return
         if self.plan is not None:
             self.plan.warnings.append("Слои перераспределены: " + message)
+
+
+def _discrete_gpu(gpus: list) -> dict:
+    """Видеокарта для шапки: дискретная NVIDIA, а не пустой Intel UHD в начале списка."""
+
+    rows = [gpu for gpu in gpus or [] if isinstance(gpu, dict)]
+    nvidia = [
+        gpu
+        for gpu in rows
+        if str(gpu.get("vendor") or "").lower() == "nvidia" and int(gpu.get("vram_total_mb") or 0) > 0
+    ]
+    if nvidia:
+        return max(nvidia, key=lambda gpu: int(gpu.get("vram_total_mb") or 0))
+    usable = [gpu for gpu in rows if int(gpu.get("vram_total_mb") or 0) > 0]
+    if usable:
+        return usable[0]
+    return rows[0] if rows else {}
 
 
 def _tcp_open(host: str, port: int, timeout: float = 2) -> bool:
