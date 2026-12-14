@@ -165,6 +165,8 @@ class CoordinatorService:
         self._stop.clear()
         self._thread = threading.Thread(target=self._poll_loop, name="fa-poll", daemon=True)
         self._thread.start()
+        self._supervisor_thread = threading.Thread(target=self._supervisor_loop, name="fa-supervisor", daemon=True)
+        self._supervisor_thread.start()
         self._schedule_restore()
 
     def shutdown(self) -> None:
@@ -212,6 +214,14 @@ class CoordinatorService:
                 if not rpc.get("running"):
                     row["availability"] = "starting"
                     row["online"] = True
+            view = (getattr(self, "_process_views", {}) or {}).get(node_id) or {}
+            if view:
+                row["processes"] = list(view.get("rows") or [])
+                row["process_banner"] = view.get("banner") or ""
+            if own and node_id == own:
+                row["processes"] = list(getattr(self, "_process_rows", []) or [])
+                row["process_banner"] = getattr(self, "_process_banner", "") or ""
+                row["local"] = True
         return rows
 
     def apply_payload(self, payload: dict, *, manual: bool) -> None:
@@ -242,6 +252,24 @@ class CoordinatorService:
             mac=str(payload.get("mac") or "") or None,
             rpc_cache=payload.get("rpc_cache") if isinstance(payload.get("rpc_cache"), dict) else None,
         )
+        notes = getattr(self, "_firewall_notes", None)
+        if not isinstance(notes, dict):
+            notes = {}
+            self._firewall_notes = notes
+        banner = str(payload.get("firewall_banner") or "")
+        if banner:
+            notes[node_id] = banner
+        else:
+            notes.pop(node_id, None)
+        if "processes" in payload or payload.get("process_banner"):
+            views = getattr(self, "_process_views", None)
+            if not isinstance(views, dict):
+                views = {}
+                self._process_views = views
+            views[node_id] = {
+                "rows": list(payload.get("processes") or []),
+                "banner": str(payload.get("process_banner") or ""),
+            }
 
     def add_manual(self, address: str) -> dict:
         host, port = parse_address(address)
@@ -2319,14 +2347,24 @@ class CoordinatorService:
         row = dict(checks.get(key) or {})
         row["restart_blocked"] = False
         row["fails"] = 0
-        row["restarts"] = []
         row["state"] = "checking"
         row["detail"] = "проверяем…"
+        row["error"] = ""
         checks[key] = row
         self._role_checks = checks
         log.info("Ручной перезапуск роли %s", key)
         self._restart_checked_role(key)
-        return {"role": key, "detail": "перезапуск роли запущен"}
+        spec = (getattr(self, "_roles", {}) or {}).get(key) or {}
+        row = dict(self._role_checks.get(key) or {})
+        if spec.get("status") == "up":
+            row.update({"state": "ok", "error": "", "detail": "роль отвечает", "fails": 0})
+        elif spec.get("error"):
+            from fast_aggregation.cluster.role_health import mark_restart
+
+            row = mark_restart(row, time.time())
+            row.update({"state": "degraded", "error": spec.get("error"), "detail": spec.get("error")})
+        self._role_checks[key] = row
+        return {"role": key, "detail": row.get("detail") or "перезапуск роли запущен"}
 
     def _probe_embedding(self) -> tuple[bool, str, float | None]:
         return self._probe_aux("embedding", {"input": ["ping"]}, "embeddings")
@@ -2974,6 +3012,10 @@ class CoordinatorService:
                     ),
                 )
                 log_path = self.data_dir / "logs" / "llama-server.log"
+                try:
+                    self.supervise_once()
+                except Exception:
+                    log.exception("Надзор перед запуском модели")
                 process = self._process_factory(argv, binary.parent, log_path)
                 self._stamp_engine_env(process)
                 self.engine = process
@@ -5147,8 +5189,9 @@ class CoordinatorService:
         spec["state"] = "starting"
         spec["launch_at"] = time.time()
         gpu = spec.get("device") == "gpu"
+        agent_port = self._agent_http_port(node, spec)
         try:
-            self._launch_aux(node.host, node.http_port, spec)
+            self._launch_aux(node.host, agent_port, spec)
         except FastAggError as exc:
             if gpu and _gpu_runtime_failure(str(exc)):
                 self._note_recovery(
@@ -5160,7 +5203,7 @@ class CoordinatorService:
                 )
                 self._apply_cpu_fallback(spec, str(exc))
                 try:
-                    self._launch_aux(node.host, node.http_port, spec)
+                    self._launch_aux(node.host, agent_port, spec)
                 except FastAggError as again:
                     exc = again
                 else:
@@ -5359,16 +5402,32 @@ class CoordinatorService:
         dashboard = int(getattr(self, "public_port", 0) or 0)
         return bool(dashboard) and str(host) in {"127.0.0.1", "localhost"} and int(port or 0) == dashboard
 
-    def _explain_aux_failure(self, node, role: str, message: str) -> str:
+    def _agent_http_port(self, node, spec: dict | None) -> int:
+        """Перезапуск роли идёт на HTTP агента, не на порт llama-server роли."""
+
+        from fast_aggregation.constants import NODE_HTTP_PORT
+
+        port = int(getattr(node, "http_port", 0) or 0)
+        role_port = int((spec or {}).get("bound_port") or (spec or {}).get("port") or 0)
+        if port <= 0 or port == role_port or 18080 <= port <= 18099:
+            return int(NODE_HTTP_PORT)
+        return port
+
+    def _explain_aux_failure(self, node, role: str, message: str, called_port: int | None = None) -> str:
         name = getattr(node, "name", "") or "узел"
         host = getattr(node, "host", "") or ""
-        port = getattr(node, "http_port", "") or ""
+        port = int(called_port if called_port is not None else getattr(node, "http_port", 0) or 0)
         lowered = message.lower()
-        agent = "disconnected" in lowered or "нет связи" in lowered or "timed out" in lowered or "timeout" in lowered
-        if agent:
+        agent = "disconnected" in lowered or "нет связи" in lowered or "timed out" in lowered or "timeout" in lowered or "таймаут" in lowered
+        if 18080 <= port <= 18099:
             lead = (
-                f"Агент узла {name} ({host}:{port}) не ответил на запуск роли {role}. "
-                "Процесс llama-server на этом узле не стартовал."
+                f"Перезапуск роли {role} ушёл на порт роли {port}, а не на агент узла {name}. "
+                "Процесс не запускался."
+            )
+        elif agent:
+            lead = (
+                f"Агент узла {name} ({host}:{port}) недоступен. "
+                "Запрос шёл на порт агента, не на порт роли. Процесс роли не запускался."
             )
         else:
             lead = f"Процесс llama-server роли {role} на узле {name} ({host}:{port}) завершился с ошибкой."
@@ -5434,7 +5493,12 @@ class CoordinatorService:
                 if attempt < 2:
                     sleep(min(backoff_seconds(attempt), 2))
         if last is not None:
-            explained = self._explain_aux_failure(tracked or type("N", (), {"name": host, "host": host, "http_port": http_port, "node_id": node_id})(), role, str(last))
+            explained = self._explain_aux_failure(
+                tracked or type("N", (), {"name": host, "host": host, "http_port": http_port, "node_id": node_id})(),
+                role,
+                str(last),
+                called_port=http_port,
+            )
             spec["log_tail"] = self._read_role_log(tracked, role) if tracked is not None else ""
             raise FastAggError(explained) from last
         self._started_aux.append((host, http_port, role))
@@ -6157,6 +6221,87 @@ class CoordinatorService:
 
         self._recover_not_before = time.monotonic() + (backoff_seconds(attempt) if failed else 10)
         return events
+
+    def _supervisor_loop(self) -> None:
+        while not self._stop.wait(30):
+            try:
+                self.supervise_once()
+            except Exception:
+                log.exception("Надзор процессов")
+
+    def _expected_processes(self) -> list[dict]:
+        import os
+
+        rows: list[dict] = []
+        own = os.getpid()
+        ports = {11435, 18090, 47080, int(getattr(self, "api_port", 0) or 0), int(getattr(self, "public_port", 0) or 0)}
+        for port in ports:
+            if port:
+                rows.append({"role": "agent", "pid": own, "port": int(port)})
+        engine = self.engine
+        if engine is not None and engine.running() and engine.pid():
+            port = int(getattr(self, "_traffic_port", 0) or 0) or int(self.engine_port or 0)
+            rows.append({"role": "llm", "pid": int(engine.pid()), "port": port})
+        node = self.node
+        if node is not None:
+            proc = getattr(node, "_process", None)
+            if proc is not None and proc.running() and proc.pid():
+                rows.append({"role": "rpc", "pid": int(proc.pid()), "port": int(node.settings.rpc_port or 0)})
+            for role, item in (getattr(node, "_aux", {}) or {}).items():
+                aux = item.get("process") if isinstance(item, dict) else None
+                if aux is not None and aux.running() and aux.pid():
+                    rows.append({"role": str(role), "pid": int(aux.pid()), "port": int(item.get("port") or 0)})
+        for port, proc in (getattr(self, "_slot_processes", {}) or {}).items():
+            if proc is not None and proc.running() and proc.pid():
+                rows.append({"role": "slot", "pid": int(proc.pid()), "port": int(port)})
+        return rows
+
+    def supervise_once(self) -> dict:
+        import os
+
+        from fast_aggregation.cluster.v11 import append_audit
+        from fast_aggregation.runtime.processes import kill_process_tree
+        from fast_aggregation.runtime.supervisor import reconcile_processes, snapshot_processes
+
+        snapshot = getattr(self, "_process_snapshot", None)
+        seen = snapshot() if callable(snapshot) else snapshot_processes()
+        expected = self._expected_processes()
+        roots = [self.data_dir / "runtimes"]
+        if self.node is not None:
+            roots.append(self.node.settings.data_dir / "runtimes")
+        serving: set[int] = set()
+        engine = self.engine
+        if engine is not None and engine.running() and engine.pid() and self.phase == "running":
+            serving.add(int(engine.pid()))
+        busy = set(serving) if self._work_busy() else set()
+        result = reconcile_processes(expected, seen, roots=roots, serving_pids=serving, busy_pids=busy)
+        kill = getattr(self, "_process_kill", None) or kill_process_tree
+        for stop in result["stops"]:
+            if int(stop["pid"]) == os.getpid():
+                continue
+            try:
+                kill(int(stop["pid"]))
+            except Exception:
+                log.exception("Не удалось остановить pid %s", stop["pid"])
+            append_audit(
+                self.data_dir,
+                "process",
+                f"pid {stop['pid']} порт {stop['port']}: {stop['reason']}",
+                "система",
+            )
+        self._process_rows = result["rows"]
+        self._process_banner = (
+            "Убраны лишние процессы: " + ", ".join(f"{item['role']} pid {item['pid']}" for item in result["stops"])
+            if result["stops"]
+            else ""
+        )
+        own = self.node.settings.node_id if self.node is not None else "coordinator"
+        views = getattr(self, "_process_views", None)
+        if not isinstance(views, dict):
+            views = {}
+            self._process_views = views
+        views[own] = {"rows": self._process_rows, "banner": self._process_banner}
+        return result
 
     def _live_pids(self) -> set[int]:
         found: set[int] = set()

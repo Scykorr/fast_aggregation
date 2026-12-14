@@ -57,6 +57,36 @@ API_RANGES: tuple[tuple[int, int], ...] = (
     (11436, 11450),
     (18083, 18089),
 )
+# Порты ролей и llama-server, до которых координатор ходит по сети.
+ROLE_RANGES: tuple[tuple[int, int], ...] = ((18080, 18099),)
+
+
+def _port_span(start: int, end: int) -> str:
+    return str(start) if start == end else f"{start}-{end}"
+
+
+def firewall_rules() -> tuple[tuple[str, str, str], ...]:
+    """Имя правила, протокол, порты. Установщик и агент узла держат один список.
+
+    Сюда входят окна, которые bindpick может выбрать для службы, доступной с другой машины.
+    """
+
+    rules: list[tuple[str, str, str]] = [
+        ("fastagg-discovery", "UDP", "45221"),
+        ("fastagg-node", "TCP", "47000"),
+        ("fastagg-roles", "TCP", "18080-18099"),
+    ]
+    rpc_names = ("fastagg-rpc", "fastagg-rpc-fallback", "fastagg-rpc-alt")
+    for index, (start, end) in enumerate(RPC_RANGES):
+        rules.append((rpc_names[index], "TCP", _port_span(start, end)))
+    dash_names = ("fastagg-dashboard", "fastagg-dashboard-fallback", "fastagg-dashboard-alt", "fastagg-dashboard-wide")
+    for index, (start, end) in enumerate(DASHBOARD_RANGES):
+        span = _port_span(start, end)
+        if start == 18090:
+            span = "18100-18189"
+        rules.append((dash_names[index], "TCP", span))
+    rules.append(("fastagg-api", "TCP", "11435-11450"))
+    return tuple(rules)
 
 
 @dataclass(frozen=True)
@@ -115,18 +145,33 @@ def vpn_port_message(port: int) -> str:
     )
 
 
-def _bindable(port: int, host: str, probe) -> bool:
-    if probe is not None:
-        return bool(probe(port, host))
+def exclusive_bind_free(port: int, host: str = "0.0.0.0") -> bool:
+    """Порт свободен, если его можно занять эксклюзивно.
+
+    На Windows обычный bind с SO_REUSEADDR не видит чужой llama-server на том же порту.
+    """
+
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        sock.bind((host, port))
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if exclusive is not None:
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+            except OSError:
+                pass
+        sock.bind((host or "0.0.0.0", int(port)))
     except OSError:
         return False
     else:
         return True
     finally:
         sock.close()
+
+
+def _bindable(port: int, host: str, probe) -> bool:
+    if probe is not None:
+        return bool(probe(port, host))
+    return exclusive_bind_free(port, host)
 
 
 def _ephemeral(host: str) -> int:

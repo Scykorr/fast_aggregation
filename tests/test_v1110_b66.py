@@ -202,3 +202,237 @@ def test_weak_profile_4gb_plus_6gb_wifi_keeps_user_ctx(tmp_path: Path):
         now=time.time(),
     )
     assert service._rpc_probe_timeout("heilerin") >= 8
+
+
+def test_installer_opens_role_ports_and_bindpick_fallbacks():
+    from fast_aggregation.bindpick import firewall_rules
+
+    iss = Path("packaging/fastagg.iss").read_text(encoding="utf-8")
+    uninstall = iss.split("[UninstallRun]", 1)[1].split("[Code]", 1)[0]
+    for name, _proto, ports in firewall_rules():
+        assert name in iss
+        assert ports in iss
+        assert f'name=""{name}""' in uninstall or f"name={name}" in iss
+    assert "fastagg-roles" in iss and "18080-18099" in iss
+    assert "50160-50240" in iss and "47150-47249" in iss
+    page = Path("src/fast_aggregation/web/index.html").read_text(encoding="utf-8")
+    assert "check.restarts ?" in page
+    assert '. попыток перезапуска " + (check.restarts || 0)' not in page
+
+
+def test_node_adds_firewall_rules_or_keeps_a_banner():
+    from fast_aggregation.node.firewall import ensure_firewall_rules
+
+    seen: list[list[str]] = []
+
+    def ok(args):
+        seen.append(args)
+        return 0
+
+    result = ensure_firewall_rules(ok)
+    assert result["ok"] is True
+    flat = " ".join(" ".join(item) for item in seen)
+    assert "name=fastagg-roles" in flat and "localport=18080-18099" in flat
+    assert "name=fastagg-rpc-fallback" in flat
+
+    def denied(args):
+        return 1 if "add" in args else 0
+
+    blocked = ensure_firewall_rules(denied)
+    assert blocked["ok"] is False
+    assert "нет прав администратора" in blocked["banner"]
+
+
+def test_role_restart_uses_the_node_agent_not_the_role_port(tmp_path: Path):
+    service = _service(tmp_path)
+    service.registry.upsert_details("heilerin", name="heilerin", host="192.168.1.13", http_port=18081, rpc_port=50052, now=time.time())
+    service.client.model_exists = lambda *_args, **_kwargs: {"present": True}
+    calls: list[tuple] = []
+
+    def starter(host, port, payload):
+        calls.append((host, port, payload.get("role"), payload.get("port")))
+        return {"port": 18083, "running": True}
+
+    service.aux_starter = starter
+    service._roles = {
+        "embedding": {
+            "role": "embedding",
+            "status": "up",
+            "host": "192.168.1.13",
+            "port": 18081,
+            "bound_port": 18081,
+            "node_id": "heilerin",
+            "node_label": "heilerin · 192.168.1.13",
+            "model_path": "bge.gguf",
+            "device": "cpu",
+            "argv": ["-ngl", "0"],
+        }
+    }
+    service._role_checks = {"embedding": {"state": "down", "detail": "таймаут", "error": "таймаут", "restarts": [], "fails": 1}}
+    service.restart_role("embedding")
+    assert calls == [("192.168.1.13", 47000, "embedding", 18081)]
+    assert service._roles["embedding"]["status"] == "up"
+    assert service._role_checks["embedding"]["state"] == "ok"
+    text = service._explain_aux_failure(
+        type("N", (), {"name": "heilerin", "host": "192.168.1.13", "http_port": 47000})(),
+        "embedding",
+        "timed out",
+        called_port=47000,
+    )
+    assert "Агент узла heilerin (192.168.1.13:47000) недоступен" in text
+    assert "18081" not in text
+
+
+def test_restarting_a_role_leaves_one_process(tmp_path: Path):
+    from fast_aggregation.node.service import NodeService, NodeSettings
+
+    folder = tmp_path / "cpu-runtime"
+    folder.mkdir()
+    (folder / "llama-server").write_text("srv", encoding="utf-8")
+    (folder / "llama-server.exe").write_text("srv", encoding="utf-8")
+    made: list = []
+
+    class _Proc:
+        def __init__(self, args, cwd, log_path):
+            self.args = args
+            self.alive = True
+            made.append(self)
+
+        def start(self):
+            self.alive = True
+
+        def running(self):
+            return self.alive
+
+        def stop(self, timeout=8):
+            self.alive = False
+
+        def kill(self):
+            self.alive = False
+
+        def tail(self, limit=80):
+            return []
+
+        def exit_code(self):
+            return None
+
+        def pid(self):
+            return 100 + len(made)
+
+    node = NodeService(
+        NodeSettings(
+            node_id="heilerin",
+            name="heilerin",
+            http_port=47000,
+            rpc_port=50052,
+            advertise_host="192.168.1.13",
+            data_dir=tmp_path / "node",
+            preferred_backend="cpu",
+            release="b12359",
+        ),
+        prober=lambda: machine(gpus=[gpu(total=6144, free=5000)]),
+        runtime_fetcher=lambda *_args: folder,
+        process_factory=lambda argv, cwd, log_path: _Proc(argv, cwd, log_path),
+        port_ready=lambda port, host="127.0.0.1": True,
+    )
+    model = tmp_path / "bge.gguf"
+    model.write_bytes(b"GGUF")
+    node._process_snapshot = lambda: []
+    node.start_aux("embedding", str(model), 18081, ["--embedding"])
+    node.start_aux("embedding", str(model), 18081, ["--embedding"])
+    assert len(made) == 2
+    assert made[0].running() is False
+    assert made[1].running() is True
+    assert node._aux["embedding"]["process"] is made[1]
+
+
+def test_supervisor_cleans_duplicates_and_keeps_the_serving_llama(tmp_path: Path):
+    from fast_aggregation.bindpick import exclusive_bind_free
+    from fast_aggregation.runtime.supervisor import reconcile_processes
+
+    root = tmp_path / "runtimes"
+    root.mkdir()
+    ours = str(root / "llama-server.exe")
+    rpc = str(root / "ggml-rpc-server.exe")
+    foreign = str(tmp_path / "other" / "llama-server.exe")
+    seen = [
+        {"pid": 10, "exe": ours, "argv": ["llama-server", "--port", "18080"], "ports": [18080], "vram_mb": 3900},
+        {"pid": 11, "exe": ours, "argv": ["llama-server", "--port", "18080"], "ports": [18080], "vram_mb": 3900},
+        {"pid": 12, "exe": ours, "argv": ["llama-server", "--port", "18110"], "ports": [18110]},
+        {"pid": 20, "exe": rpc, "argv": ["ggml-rpc-server"], "ports": [50052]},
+        {"pid": 21, "exe": rpc, "argv": ["ggml-rpc-server"], "ports": [50052]},
+        {"pid": 30, "exe": ours, "argv": ["llama-server", "--embedding"], "ports": [18081]},
+        {"pid": 40, "exe": str(tmp_path / "fastagg.exe"), "argv": ["fastagg"], "ports": [47080]},
+        {"pid": 99, "exe": foreign, "argv": ["llama-server"], "ports": [18080]},
+    ]
+    expected = [
+        {"role": "llm", "pid": 10, "port": 18080},
+        {"role": "rpc", "pid": 20, "port": 50052},
+        {"role": "agent", "pid": 1, "port": 47080},
+        {"role": "agent", "pid": 1, "port": 11435},
+        {"role": "agent", "pid": 1, "port": 18090},
+    ]
+    result = reconcile_processes(expected, seen, roots=[root], serving_pids={10}, busy_pids={10})
+    stopped = {item["pid"] for item in result["stops"]}
+    assert stopped == {11, 12, 21, 30, 40}
+    assert 10 not in stopped and 20 not in stopped and 99 not in stopped
+    roles = {item["pid"]: item["status"] for item in result["rows"]}
+    assert roles[10] == "expected"
+    assert roles[11] == "extra"
+
+    service = _service(tmp_path)
+    service.phase = "running"
+    service.engine = type("E", (), {"pid": lambda self: 10, "running": lambda self: True})()
+    service.engine_port = 18080
+    service._chat_active = 1
+    killed: list[int] = []
+    service._process_kill = killed.append
+    service._process_snapshot = lambda: seen
+    service.supervise_once()
+    assert 10 not in killed and 99 not in killed
+    assert 11 in killed and 12 in killed
+    assert any(row.get("local") or row.get("processes") for row in service.listed_nodes()) or service._process_rows
+    assert any(item["pid"] == 10 and item["status"] == "expected" for item in service._process_rows)
+    page = Path("src/fast_aggregation/web/index.html").read_text(encoding="utf-8")
+    assert "node.processes" in page and "ожидаемый" in page and "лишний" in page
+
+    sock = __import__("socket").socket()
+    sock.bind(("127.0.0.1", 0))
+    held = sock.getsockname()[1]
+    try:
+        assert exclusive_bind_free(held, "127.0.0.1") is False
+    finally:
+        sock.close()
+
+
+def test_role_port_timeout_names_the_firewall(monkeypatch):
+    import httpx
+
+    from fast_aggregation.api.bridge import _call_role
+
+    service = type("S", (), {})()
+    service._roles = {
+        "embedding": {
+            "status": "up",
+            "host": "192.168.1.13",
+            "port": 18081,
+            "bound_port": 18081,
+            "node_label": "heilerin · 192.168.1.13",
+        }
+    }
+
+    def timed_out(*_args, **_kwargs):
+        raise httpx.ConnectTimeout("timed out")
+
+    monkeypatch.setattr(httpx, "post", timed_out)
+    with pytest.raises(Exception, match="порт 18081 закрыт брандмауэром на узле heilerin") as caught:
+        _call_role(service, "embedding", {"input": ["ping"]}, "embeddings")
+    assert "18081" in str(caught.value)
+    assert "таймаут соединения" not in str(caught.value)
+
+    def refused(*_args, **_kwargs):
+        raise httpx.ConnectError("WinError 10061")
+
+    monkeypatch.setattr(httpx, "post", refused)
+    with pytest.raises(Exception, match="не слушает процесс"):
+        _call_role(service, "embedding", {"input": ["ping"]}, "embeddings")

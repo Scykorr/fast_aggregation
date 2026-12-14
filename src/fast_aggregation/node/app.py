@@ -352,6 +352,11 @@ def create_node_app(
         guard(request)
         return service.aux_status()
 
+    @app.get("/v1/processes")
+    def processes(request: Request) -> dict:
+        guard(request)
+        return service.process_view()
+
     @app.post("/v1/rpc/stop")
     def stop_rpc(request: Request) -> dict:
         guard(request)

@@ -169,6 +169,20 @@ def _role_not_ready(service, role: str) -> str:
     return str(row.get("error") or row.get("detail") or "Роль не готова")
 
 
+def _role_node_name(spec: dict, host: str) -> str:
+    label = str(spec.get("node_label") or "")
+    if "·" in label:
+        return label.split("·", 1)[0].strip() or host
+    return label or host
+
+
+def _role_port_error(spec: dict, host: str, port: int, *, filtered: bool) -> CompatError:
+    name = _role_node_name(spec, host)
+    if filtered:
+        return CompatError(503, f"порт {port} закрыт брандмауэром на узле {name}")
+    return CompatError(503, f"Порт роли {port} на узле {name} не слушает процесс")
+
+
 def _call_role(service, role: str, payload: dict, kind: str, *, timeout: float = 8, allow_starting: bool = False):
     """Прямой запрос к llama-server роли, без проверки «уже живая»."""
 
@@ -188,16 +202,15 @@ def _call_role(service, role: str, payload: dict, kind: str, *, timeout: float =
     try:
         response = httpx.post(url, json=payload, timeout=timeout, trust_env=False)
     except httpx.ConnectTimeout as exc:
-        label = spec.get("node_label") or host
-        raise CompatError(503, f"Узел {label}:{port} недоступен (таймаут соединения)") from exc
+        raise _role_port_error(spec, host, port, filtered=True) from exc
     except httpx.HTTPError as exc:
-        label = spec.get("node_label") or host
         text = str(exc)
         if "10061" in text or "connection refused" in text.lower():
-            raise CompatError(503, f"Узел {label}:{port} недоступен (таймаут соединения)") from exc
+            raise _role_port_error(spec, host, port, filtered=False) from exc
         if "timed out" in text.lower() or "10060" in text or "Timeout" in text:
-            raise CompatError(503, f"Узел {label}:{port} не отвечает (таймаут)") from exc
-        raise CompatError(503, f"Узел {label}:{port} не отвечает: {text}") from exc
+            raise _role_port_error(spec, host, port, filtered=True) from exc
+        name = _role_node_name(spec, host)
+        raise CompatError(503, f"Порт роли {port} на узле {name} не отвечает: {text}") from exc
     if response.status_code >= 400:
         raise CompatError(503, f"Узел роли {role} ответил {response.status_code}: {response.text.strip()[:300]}")
     data = response.json()
