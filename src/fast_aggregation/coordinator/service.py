@@ -2064,16 +2064,25 @@ class CoordinatorService:
         return public
 
     def _role_busy(self, key: str) -> bool:
-        """Пока роль качается или поднимается, промах проверки не считается отказом."""
+        """Только пока сама модель стартует или останавливается. Назначенную роль уже можно опрашивать."""
 
-        if key == "llm" and self.phase in {"starting", "stopping"}:
-            return True
+        return bool(key == "llm" and self.phase in {"starting", "stopping"})
+
+    def _role_in_grace(self, key: str) -> bool:
+        """Пока роль только что запущена или качается, закрытый порт не считается падением."""
+
         spec = (getattr(self, "_roles", {}) or {}).get(key) or {}
         status = str(spec.get("status") or "")
-        if spec.get("replacing") or status in {"starting", "replacing", "assigned", "downloading"}:
-            return True
         job = getattr(self, "_role_job", None) or {}
-        return bool(job.get("role") == key and job.get("status") == "running")
+        if job.get("role") == key and job.get("status") == "running":
+            return True
+        if not (spec.get("replacing") or status in {"starting", "replacing", "assigned", "downloading"}):
+            return False
+        started = float(spec.get("launch_at") or 0)
+        if started <= 0:
+            return False
+        grace = 600.0 if status == "downloading" or (job.get("role") == key and job.get("status") == "running") else 120.0
+        return (time.time() - started) < grace
 
     def _reset_role_check(self, key: str) -> None:
         from fast_aggregation.cluster.role_health import fresh_check
@@ -2127,8 +2136,10 @@ class CoordinatorService:
         now = time.time()
         if now - float(getattr(self, "_role_probe_at", 0) or 0) < 20:
             return
+        if self._job_alive("role-probe"):
+            return
         self._role_probe_at = now
-        self.probe_roles_once(now=now, defer=True)
+        self._spawn("role-probe", lambda: self.probe_roles_once(now=now, defer=True))
         if now - float(getattr(self, "_link_probe_at", 0) or 0) >= 300:
             self._link_probe_at = now
             self.measure_links()
@@ -2185,6 +2196,13 @@ class CoordinatorService:
                 ok, error, latency = probe()
             if key in {"embedding", "rerank"} and not ok and _connect_timeout(error) and int((previous or {}).get("fails") or 0) >= 2:
                 self._spawn(f"move-{key}", lambda key=key: self._move_failed_role(key))
+            if key in {"embedding", "rerank"} and not ok and self._role_in_grace(key):
+                current = dict(previous)
+                current["state"] = "checking"
+                current["detail"] = "запускается…"
+                current["error"] = ""
+                checks[key] = current
+                continue
             if key in {"embedding", "rerank"} and not ok and _slow_aux_response(error):
                 current = dict(previous)
                 if previous.get("state") == "ok" or not previous.get("state"):
@@ -2200,7 +2218,16 @@ class CoordinatorService:
                 if tail and tail not in str(current.get("error") or ""):
                     current["error"] = (str(current.get("error") or error) + " Журнал: " + tail).strip()
                     current["detail"] = current["error"]
-            if restart_due(current, moment):
+            if ok and key in {"embedding", "rerank"}:
+                self._promote_role(key)
+            if ok and key == "llm":
+                current.pop("fail_at", None)
+                note = str(getattr(self, "_llm_rpc_note", "") or "")
+                if note:
+                    current["detail"] = note
+            elif key == "llm" and not ok and not current.get("fail_at"):
+                current["fail_at"] = moment
+            if restart_due(current, moment) and self._restart_allowed(key, current, moment):
                 log.info("Перезапуск роли %s после %s неудачных проверок: %s", key, current.get("fails"), current.get("error"))
                 if defer:
                     self._spawn(f"restart-{key}", lambda key=key: self._restart_checked_role(key))
@@ -2211,6 +2238,31 @@ class CoordinatorService:
             checks[key] = current
         self._role_checks = checks
         return checks
+
+    def _promote_role(self, key: str) -> None:
+        spec = (getattr(self, "_roles", {}) or {}).get(key)
+        if not spec:
+            return
+        changed = spec.get("status") != "up" or spec.get("state") != "available"
+        if spec.get("status") in {"assigned", "starting", "replacing", "up"}:
+            spec["status"] = "up"
+            spec["state"] = "available"
+            spec["error"] = None
+            spec["detail"] = "роль отвечает"
+            if changed:
+                self._save_persisted()
+
+    def _restart_allowed(self, key: str, current: dict, moment: float) -> bool:
+        if key != "llm":
+            return True
+        engine = self.engine
+        dead = engine is None or not engine.running()
+        if not dead and self._work_busy():
+            return False
+        started = float(current.get("fail_at") or moment)
+        if moment - started < 30:
+            return False
+        return True
 
     def _restart_checked_role(self, key: str) -> None:
         if key == "llm":
@@ -2286,7 +2338,7 @@ class CoordinatorService:
             from fast_aggregation.cluster.roles import role_on_cpu
 
             timeout = 90 if role_on_cpu(spec) else 20
-            data = _call_role(self, role, payload, kind, timeout=timeout)
+            data = _call_role(self, role, payload, kind, timeout=timeout, allow_starting=True)
         except CompatError as exc:
             return False, str(exc.detail), None
         latency = (time.perf_counter() - started) * 1000
@@ -2297,29 +2349,41 @@ class CoordinatorService:
             return False, "Реранкер не вернул оценки", latency
         return True, "", latency
 
+    def _rpc_probe_timeout(self, node_id: str = "") -> float:
+        """Диагностический таймаут RPC. На медленном Wi-Fi 2 секунд мало, но это не повод гасить модель."""
+
+        tracked = self.registry.get(node_id) if node_id else None
+        rtt = float(getattr(tracked, "rtt_ms", 0) or 0) if tracked is not None else 0.0
+        mbps = float(getattr(tracked, "bandwidth_mbps", 0) or 0) if tracked is not None else 0.0
+        timeout = max(2.0, rtt / 1000.0 * 15.0)
+        if mbps and mbps < 100:
+            timeout = max(timeout, 8.0)
+        return min(20.0, timeout)
+
     def _probe_llm(self) -> tuple[bool, str, float | None]:
-        if self.phase != "running" or self.engine is None:
-            return False, "Модель не запущена", None
+        engine = self.engine
+        if self.phase != "running" or engine is None or not engine.running():
+            return False, "llama-server не запущен", None
         import httpx
 
         started = time.perf_counter()
-        problems = []
         try:
-            response = httpx.get(f"http://127.0.0.1:{self.engine_port}/health", timeout=3, trust_env=False)
+            response = httpx.get(f"http://127.0.0.1:{self.engine_port}/health", timeout=5, trust_env=False)
             if response.status_code >= 400:
-                problems.append(f"llama-server координатора ответил {response.status_code}")
+                return False, f"llama-server координатора ответил {response.status_code}", None
         except httpx.HTTPError as exc:
-            problems.append(f"llama-server координатора не ответил: {exc}")
+            return False, f"llama-server координатора не ответил: {exc}", None
+        notes = []
         if self.plan is not None:
             local = self.node.settings.node_id if self.node is not None else ""
             for device in self.plan.devices:
                 if local and device.node_id == local:
                     continue
-                if not _tcp_open(device.host, int(device.rpc_port or 0), timeout=2):
-                    problems.append(f"RPC {device.node_name}:{device.rpc_port} не отвечает (таймаут)")
+                timeout = self._rpc_probe_timeout(device.node_id)
+                if not _tcp_open(device.host, int(device.rpc_port or 0), timeout=timeout):
+                    notes.append(f"RPC {device.node_name}:{device.rpc_port} медленный, модель не перезапускаю")
+        self._llm_rpc_note = "; ".join(notes)
         latency = (time.perf_counter() - started) * 1000
-        if problems:
-            return False, "; ".join(problems), latency
         return True, "", latency
 
     def measure_links(self) -> list[dict]:
@@ -3192,7 +3256,6 @@ class CoordinatorService:
             "participate": self.node is not None,
             "release": self.release,
             "engine_port": self.engine_port,
-            "ports": self.ports_view(),
             "requirements": {"min_ctx": self._client_min_ctx()},
             "local_node_id": self.node.settings.node_id if self.node else None,
             "plan": plan,
@@ -3202,7 +3265,7 @@ class CoordinatorService:
             "bench": self.bench_view(),
             "version": product_version(),
             "fastagg_version": full_version(),
-            "ports": self.integration_view()["ports"],
+            "ports": {**self.integration_view()["ports"], **self.ports_view()},
             "adapter": getattr(self, "adapter_name", ""),
             "adapter_ip": getattr(self, "public_host", ""),
             "role_job": getattr(self, "_role_job", None),
@@ -4828,7 +4891,8 @@ class CoordinatorService:
         spec["error"] = None
         spec["replacing"] = False
         spec["tries"] = 0
-        spec["port"] = self._claim_role_port(int(spec.get("port") or 18081))
+        spec["port"] = self._claim_role_port(int(spec.get("port") or 18081), tracked)
+        spec["launch_at"] = time.time()
         if model_path:
             spec["model_path"] = model_path
             spec["detail"] = "Узел выбран, llama-server запустится при следующем опросе"
@@ -5055,6 +5119,7 @@ class CoordinatorService:
         spec["replacing"] = True
         spec["status"] = "starting"
         spec["state"] = "starting"
+        spec["launch_at"] = time.time()
         gpu = spec.get("device") == "gpu"
         try:
             self._launch_aux(node.host, node.http_port, spec)
@@ -5295,12 +5360,13 @@ class CoordinatorService:
         role = str(spec.get("role") or "")
         if self._aux_targets_local_dashboard(node_id, host, http_port):
             try:
-                self.node.start_aux(role, model, int(spec.get("port") or 0), list(spec.get("argv") or []))
+                result = self.node.start_aux(role, model, int(spec.get("port") or 0), list(spec.get("argv") or []))
             except FastAggError as exc:
                 raise FastAggError(self._explain_aux_failure(self._local_tracked(), role, str(exc))) from exc
             except Exception as exc:
                 raise FastAggError(self._explain_aux_failure(self._local_tracked(), role, str(exc))) from exc
             spec["host"] = "127.0.0.1"
+            self._remember_aux_port(spec, result)
             return
         host, http_port = self._control_endpoint(node_id, host, http_port)
         if self._aux_targets_local_dashboard(node_id, host, http_port):
@@ -5315,7 +5381,8 @@ class CoordinatorService:
         log.info("aux/start %s → %s:%s payload=%s", role, host, http_port, payload)
         starter = getattr(self, "aux_starter", None)
         if starter is not None:
-            starter(host, http_port, payload)
+            result = starter(host, http_port, payload)
+            self._remember_aux_port(spec, result)
             self._started_aux.append((host, http_port, role))
             return
         method = getattr(self.client, "start_aux", None)
@@ -5328,7 +5395,8 @@ class CoordinatorService:
         tracked = self.registry.get(node_id)
         for attempt in range(3):
             try:
-                method(host, http_port, payload)
+                result = method(host, http_port, payload)
+                self._remember_aux_port(spec, result)
                 last = None
                 break
             except FastAggError as exc:
@@ -5344,6 +5412,11 @@ class CoordinatorService:
             spec["log_tail"] = self._read_role_log(tracked, role) if tracked is not None else ""
             raise FastAggError(explained) from last
         self._started_aux.append((host, http_port, role))
+
+    def _remember_aux_port(self, spec: dict, result) -> None:
+        if isinstance(result, dict) and result.get("port"):
+            spec["port"] = int(result["port"])
+            spec["bound_port"] = spec["port"]
 
     def _local_tracked(self):
         if self.node is None:
@@ -5404,6 +5477,11 @@ class CoordinatorService:
                 f"Файл модели не найден на координаторе: {model_path}. "
                 "GGUF должен лежать на машине координатора, воркеры получают веса по RPC."
             )
+
+    def _job_alive(self, key: str) -> bool:
+        jobs = getattr(self, "_bg_jobs", None)
+        current = jobs.get(key) if isinstance(jobs, dict) else None
+        return bool(current is not None and current.is_alive())
 
     def _spawn(self, key: str, fn) -> bool:
         jobs = getattr(self, "_bg_jobs", None)
@@ -5676,7 +5754,13 @@ class CoordinatorService:
         self._saved_engine_port = self.engine_port
         return self.engine_port
 
-    def _claim_role_port(self, preferred: int) -> int:
+    def _claim_role_port(self, preferred: int, node=None) -> int:
+        """На чужом узле порт подтверждает сам узел. На координаторе проверяем 127.0.0.1."""
+
+        own = self.node.settings.node_id if self.node is not None else ""
+        remote = node is not None and own and str(getattr(node, "node_id", "") or "") != own
+        if remote:
+            return int(preferred)
         from fast_aggregation.bindpick import choose_listening_port
 
         choice = choose_listening_port(int(preferred), host="127.0.0.1", ranges=((int(preferred), int(preferred) + 20),), label="роли")

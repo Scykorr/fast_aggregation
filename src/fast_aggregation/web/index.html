@@ -802,6 +802,7 @@
 
     function adviceLine(name) {
       const own = (models || []).find((item) => item.name === name);
+      if (own && own.fits) return "";
       if (own && own.fit_text) return "";
       const groups = (modelsAdvice || []);
       for (const group of groups) {
@@ -1287,7 +1288,10 @@
       }
       if (typeof fillRoleNodes === "function") fillRoleNodes();
       const minCtx = $("#min-ctx");
-      if (minCtx && state.requirements) minCtx.textContent = "Минимальный контекст клиента: " + state.requirements.min_ctx + (state.ports ? ". Порт модели: " + state.ports.engine : "");
+      if (minCtx && state.requirements) {
+        const enginePort = (state.ports && state.ports.engine) || state.engine_port;
+        minCtx.textContent = "Минимальный контекст клиента: " + state.requirements.min_ctx + (enginePort ? ". Порт модели: " + enginePort : "");
+      }
       const confirmFit = $("#confirm-fit");
       if (confirmFit) {
         confirmFit.hidden = !(state.role_banner && state.role_banner.indexOf("подтверждение") >= 0);

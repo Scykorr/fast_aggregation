@@ -450,18 +450,24 @@ class NodeService:
         host = self.settings.bind_host or "127.0.0.1"
         if host == "0.0.0.0":
             host = "127.0.0.1"
-        argv = [str(binary), "--host", host, "--port", str(port), "--model", model_path, *args]
         log_path = self.settings.data_dir / "logs" / f"aux-{role}.log"
-        process = self._process_factory(argv, binary.parent, log_path)
-        self._stamp_llama_env(process)
-        process.start()
-        self._note_server_pid(process)
-        if not self._probe_port(port, host):
+        last_error = ""
+        for candidate in range(int(port or 0), int(port or 0) + 20):
+            argv = [str(binary), "--host", host, "--port", str(candidate), "--model", model_path, *args]
+            process = self._process_factory(argv, binary.parent, log_path)
+            self._stamp_llama_env(process)
+            process.start()
+            self._note_server_pid(process)
+            if self._probe_port(candidate, host):
+                self._aux[role] = {"process": process, "port": candidate, "model": model_path, "running": True}
+                return {"role": role, "port": candidate, "running": True, "model": model_path}
             tail = "\n".join(process.tail(40))
+            code = process.exit_code()
             process.stop()
-            raise RuntimeError_(f"llama-server роли {role} не открыл {host}:{port}. {tail}".rstrip())
-        self._aux[role] = {"process": process, "port": port, "model": model_path, "running": True}
-        return {"role": role, "port": port, "running": True, "model": model_path}
+            last_error = f"llama-server роли {role} не открыл {host}:{candidate}. {tail}".rstrip()
+            if code is None:
+                raise RuntimeError_(last_error)
+        raise RuntimeError_(last_error or f"llama-server роли {role} не открыл порт")
 
     def model_file(self, name: str) -> Path:
         safe = Path(name).name

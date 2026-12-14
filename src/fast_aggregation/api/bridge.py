@@ -169,14 +169,16 @@ def _role_not_ready(service, role: str) -> str:
     return str(row.get("error") or row.get("detail") or "Роль не готова")
 
 
-def _call_role(service, role: str, payload: dict, kind: str, *, timeout: float = 8):
+def _call_role(service, role: str, payload: dict, kind: str, *, timeout: float = 8, allow_starting: bool = False):
     """Прямой запрос к llama-server роли, без проверки «уже живая»."""
 
     spec = (getattr(service, "_roles", {}) or {}).get(role)
-    if not spec or spec.get("status") != "up":
+    status = str((spec or {}).get("status") or "")
+    allowed = {"up"} | ({"assigned", "starting", "replacing"} if allow_starting else set())
+    if not spec or status not in allowed:
         raise CompatError(503, f"Роль {role} не размещена или узел недоступен")
     host = str(spec.get("host") or "127.0.0.1")
-    port = int(spec.get("port") or 0)
+    port = int(spec.get("bound_port") or spec.get("port") or 0)
     loopback = getattr(service, "loopback_for_role", None)
     if loopback:
         forced = loopback(spec)
