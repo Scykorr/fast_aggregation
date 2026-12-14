@@ -82,6 +82,24 @@ def create_compat_app(
             return JSONResponse({"error": "Нужен Bearer-токен fastagg"}, status_code=401)
         return await call_next(request)
 
+    @app.post("/fastagg/requirements")
+    def requirements(body: dict):
+        value = int(body.get("min_ctx") or 4096)
+        return bridge.service.set_requirements(value)
+
+    @app.post("/fastagg/run/begin")
+    def run_begin(body: dict | None = None):
+        body = body or {}
+        return bridge.service.begin_run(int(body.get("ttl_sec") or 3600))
+
+    @app.post("/fastagg/run/end")
+    def run_end():
+        return bridge.service.end_run()
+
+    @app.get("/fastagg/ports")
+    def ports() -> dict:
+        return bridge.service.ports_view()
+
     @app.post("/fastagg/roles")
     def assign_role(body: dict):
         from fastapi import HTTPException

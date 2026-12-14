@@ -315,7 +315,9 @@
     <div id="api" class="panel">
       <section>
         <h2>Интеграции / API</h2>
-        <p class="muted">Порт для RAG на этой же машине. Из Docker адрес подставляется сам.</p>
+        <p class="muted">Порт для RAG на этой же машине. Из Docker адрес подставляется сам. Минимальный контекст клиента по умолчанию 4096. RAG может запросить больше.</p>
+        <p id="min-ctx" class="muted"></p>
+        <button type="button" id="confirm-fit" class="ghost" hidden>Подтвердить деградацию</button>
         <div id="rag-banner" class="warn" hidden></div>
         <p>
           <label>Узел эмбеддингов<select id="role-embed-node"><option value="auto">авто</option></select></label>
@@ -1284,6 +1286,13 @@
         }
       }
       if (typeof fillRoleNodes === "function") fillRoleNodes();
+      const minCtx = $("#min-ctx");
+      if (minCtx && state.requirements) minCtx.textContent = "Минимальный контекст клиента: " + state.requirements.min_ctx + (state.ports ? ". Порт модели: " + state.ports.engine : "");
+      const confirmFit = $("#confirm-fit");
+      if (confirmFit) {
+        confirmFit.hidden = !(state.role_banner && state.role_banner.indexOf("подтверждение") >= 0);
+        confirmFit.onclick = async () => { await fetch("/api/fit/confirm", {method: "POST"}); refresh(); };
+      }
       render();
     }
 

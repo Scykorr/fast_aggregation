@@ -331,6 +331,13 @@ def create_coordinator_app(
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/fit/confirm")
+    def confirm_fit() -> dict:
+        try:
+            return service.confirm_fit()
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/roles/move")
     def role_move(body: RolePrepareBody) -> dict:
         try:

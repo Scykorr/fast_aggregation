@@ -105,9 +105,24 @@ class TrackedNode:
         }
 
 
+def peer_ttl_sec() -> float:
+    """PEER_TTL_SEC, либо FASTAGG_PEER_TTL из окружения, если он задан и больше нуля."""
+
+    import os
+
+    raw = os.environ.get("FASTAGG_PEER_TTL", "").strip()
+    if not raw:
+        return PEER_TTL_SEC
+    try:
+        value = float(raw)
+    except ValueError:
+        return PEER_TTL_SEC
+    return value if value > 0 else PEER_TTL_SEC
+
+
 @dataclass
 class NodeRegistry:
-    ttl: float = PEER_TTL_SEC
+    ttl: float = field(default_factory=peer_ttl_sec)
     _nodes: dict[str, TrackedNode] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 

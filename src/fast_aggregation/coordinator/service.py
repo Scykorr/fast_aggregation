@@ -2618,7 +2618,21 @@ class CoordinatorService:
             return None
         return preview_command(argv)
 
-    def start_cluster(
+    def start_cluster(self, **kwargs):
+        try:
+            return self._start_cluster_once(**kwargs)
+        except _RetryFit as step:
+            self._record_fit_step(step.reason)
+            return self.start_cluster(
+                **{
+                    **kwargs,
+                    "cache_type": step.cache,
+                    "ctx_size": step.ctx,
+                    "allow_cpu": step.cpu or kwargs.get("allow_cpu", False),
+                }
+            )
+
+    def _start_cluster_once(
         self,
         *,
         model_path: str | None,
@@ -2684,6 +2698,15 @@ class CoordinatorService:
             self._started_remote = []
             self._set_deploy("check", "Проверка сборки", 0)
             try:
+                fitted = self._fit_before_launch(model_path, cache_type, ctx_size, allow_cpu, reserve_mb)
+                if fitted.get("deferred"):
+                    raise FastAggError(str(fitted["reason"]))
+                cache_type = str(fitted["cache_type"])
+                ctx_size = int(fitted["ctx_size"])
+                if fitted.get("cpu_layers"):
+                    allow_cpu = True
+                parallel = int(fitted["parallel"])
+                self._claim_engine_port()
                 self._validate_model(model_path, hf_repo)
                 if self.node is not None:
                     self.node.refresh_resources()
@@ -2937,6 +2960,11 @@ class CoordinatorService:
                     self.phase = "running"
                     self.error = None
                     raise FastAggError(f"Перезапуск не начат, работающая модель на месте. {exc}") from exc
+                if self._can_retry_fit(exc, cache_type, ctx_size, allow_cpu):
+                    self._stop_processes(force=True, keep_local_rpc=True)
+                    self.phase = "idle"
+                    self.error = None
+                    raise self._fit_retry
                 self.error = str(exc)
                 self.phase = "error"
                 stage = str(self.deploy.get("label") or "запуск")
@@ -3164,6 +3192,8 @@ class CoordinatorService:
             "participate": self.node is not None,
             "release": self.release,
             "engine_port": self.engine_port,
+            "ports": self.ports_view(),
+            "requirements": {"min_ctx": self._client_min_ctx()},
             "local_node_id": self.node.settings.node_id if self.node else None,
             "plan": plan,
             "nodes": self.listed_nodes(),
@@ -4555,6 +4585,8 @@ class CoordinatorService:
             "llm": llm,
             "profile": getattr(self, "_profile", None),
             "autostart": bool(getattr(self, "_autostart", True)),
+            "requirements": {"min_ctx": int(getattr(self, "_min_ctx", 4096) or 4096)},
+            "ports": {"engine": int(getattr(self, "_saved_engine_port", 0) or self.engine_port)},
             "embedding": _persisted_role(roles.get("embedding")),
             "rerank": _persisted_role(roles.get("rerank")),
         }
@@ -4593,6 +4625,13 @@ class CoordinatorService:
             self._profile = dict(llm)
         if "autostart" in payload:
             self._autostart = bool(payload.get("autostart"))
+        requirements = payload.get("requirements") if isinstance(payload.get("requirements"), dict) else {}
+        if requirements.get("min_ctx"):
+            self._min_ctx = int(requirements["min_ctx"])
+        ports = payload.get("ports") if isinstance(payload.get("ports"), dict) else {}
+        if ports.get("engine"):
+            self._saved_engine_port = int(ports["engine"])
+            self.engine_port = int(ports["engine"])
         from fast_aggregation.cluster.roles import SUGGESTED_ROLES
 
         roles = getattr(self, "_roles", None)
@@ -4789,6 +4828,7 @@ class CoordinatorService:
         spec["error"] = None
         spec["replacing"] = False
         spec["tries"] = 0
+        spec["port"] = self._claim_role_port(int(spec.get("port") or 18081))
         if model_path:
             spec["model_path"] = model_path
             spec["detail"] = "Узел выбран, llama-server запустится при следующем опросе"
@@ -5323,6 +5363,10 @@ class CoordinatorService:
         )()
 
     def schedule_bench(self) -> None:
+        if self._work_busy():
+            self._deferred_step = {"reason": "Замер скорости отложен до конца запроса или прогона"}
+            return
+
         def wait_and_run() -> None:
             for _ in range(120):
                 if self.phase != "running":
@@ -5435,6 +5479,217 @@ class CoordinatorService:
                 spec["error"] = None
         if roles:
             self._save_persisted()
+
+    def _work_busy(self) -> bool:
+        try:
+            if int(self.generation_queue().active or 0) > 0:
+                return True
+        except Exception:
+            pass
+        return time.time() < float(getattr(self, "_run_until", 0) or 0)
+
+    def set_requirements(self, min_ctx: int) -> dict:
+        value = max(256, int(min_ctx or 4096))
+        self._min_ctx = value
+        self._save_persisted()
+        from fast_aggregation.cluster.v11 import append_audit
+
+        append_audit(self.data_dir, "requirements", f"Минимальный контекст клиента {value}", "клиент")
+        return {"min_ctx": value}
+
+    def begin_run(self, ttl_sec: int = 3600) -> dict:
+        ttl = max(30, int(ttl_sec or 3600))
+        self._run_until = time.time() + ttl
+        return {"running": True, "until": self._run_until, "ttl_sec": ttl}
+
+    def end_run(self) -> dict:
+        self._run_until = 0
+        pending = getattr(self, "_deferred_step", None)
+        if pending:
+            self._role_banner = "Прогон закончился. " + str(pending.get("reason") or "Можно применить отложенный шаг.")
+        return {"running": False, "deferred": pending}
+
+    def confirm_fit(self) -> dict:
+        pending = getattr(self, "_pending_confirm", None)
+        if not pending:
+            raise FastAggError("Нет шага, который ждёт подтверждения")
+        self._allow_below_min = True
+        self._pending_confirm = None
+        self._role_banner = ""
+        from fast_aggregation.cluster.v11 import append_audit
+
+        append_audit(self.data_dir, "fit", "Подтверждена деградация ниже минимума клиента", "пользователь")
+        launch = dict(self._launch or {})
+        return self.start_cluster(
+            model_path=launch.get("model_path") or pending.get("model_path"),
+            hf_repo=launch.get("hf_repo"),
+            ctx_size=max(256, int(self._min_ctx or 4096) // 2),
+            parallel=1,
+            allow_cpu=True,
+            reserve_mb=int(launch.get("reserve_mb") or 512),
+            cache_type=str(pending.get("cache_type") or "q4_0"),
+            placement=str(launch.get("placement") or "auto"),
+            moe=bool(launch.get("moe")),
+        )
+
+    def _client_min_ctx(self) -> int:
+        return max(256, int(getattr(self, "_min_ctx", 4096) or 4096))
+
+    def _fit_before_launch(self, model_path, cache_type, ctx_size, allow_cpu, reserve_mb) -> dict:
+        from fast_aggregation.cluster.ladder import walk_ladder
+
+        free, ram, weight, kv = self._fit_budget(model_path, ctx_size, reserve_mb)
+        if free <= 0 and ram <= 0:
+            from fast_aggregation.cluster.v11 import choose_parallel
+
+            picked = choose_parallel(0, int(ctx_size or self._client_min_ctx()), 0, self._client_min_ctx())
+            return {
+                "deferred": False,
+                "cache_type": cache_type or "f16",
+                "ctx_size": int(picked["ctx"]),
+                "cpu_layers": False,
+                "parallel": int(picked["parallel"]),
+            }
+        form = walk_ladder(
+            weight_mb=weight,
+            kv_f16_mb=kv,
+            base_ctx=int(ctx_size or self._client_min_ctx()),
+            ctx=int(ctx_size or self._client_min_ctx()),
+            cache=str(cache_type or "f16"),
+            free_mb=free,
+            min_ctx=self._client_min_ctx(),
+            cpu_layers=bool(allow_cpu),
+            ram_mb=ram,
+        )
+        if self._work_busy() and form["steps"]:
+            self._deferred_step = {"reason": form["steps"][0]["reason"]}
+            self._role_banner = "Идёт запрос или прогон. " + form["steps"][0]["reason"] + " Отложено."
+            from fast_aggregation.cluster.v11 import append_audit
+
+            append_audit(self.data_dir, "fit", self._role_banner, "система")
+            return {
+                "deferred": True,
+                "reason": self._role_banner,
+                "cache_type": cache_type or "f16",
+                "ctx_size": int(ctx_size or self._client_min_ctx()),
+                "cpu_layers": False,
+                "parallel": 1,
+            }
+        for step in form["steps"]:
+            self._record_fit_step(step["reason"])
+        if form.get("confirm") and not getattr(self, "_allow_below_min", False):
+            self._pending_confirm = {"cache_type": form["cache_type"], "model_path": model_path, "reason": form["confirm"]["reason"]}
+            self._role_banner = form["confirm"]["reason"] + " Нажмите «Подтвердить деградацию»."
+            from fast_aggregation.cluster.v11 import append_audit
+
+            append_audit(self.data_dir, "fit", self._role_banner, "система")
+            return {
+                "deferred": True,
+                "reason": self._role_banner,
+                "cache_type": form["cache_type"],
+                "ctx_size": form["ctx_size"],
+                "cpu_layers": form["cpu_layers"],
+                "parallel": 1,
+            }
+        from fast_aggregation.cluster.v11 import choose_parallel
+
+        picked = choose_parallel(int(free), int(form["ctx_size"]), 0, self._client_min_ctx())
+        return {
+            "deferred": False,
+            "cache_type": form["cache_type"],
+            "ctx_size": int(picked["ctx"]),
+            "cpu_layers": form["cpu_layers"],
+            "parallel": int(picked["parallel"]),
+        }
+
+    def _fit_budget(self, model_path, ctx_size, reserve_mb) -> tuple[float, float, float, float]:
+        weight = 0.0
+        if model_path:
+            try:
+                weight = Path(model_path).stat().st_size / (1024 * 1024)
+            except OSError:
+                weight = 0.0
+        kv = weight * 0.2 * (int(ctx_size or 4096) / 4096)
+        free = 0.0
+        ram = 0.0
+        for node in self.registry.cluster_nodes():
+            resources = node.resources
+            if resources is None:
+                continue
+            ram += float(resources.ram_available_mb or 0)
+            for gpu in resources.gpus:
+                if gpu.vram_free_mb:
+                    free += float(gpu.vram_free_mb)
+        free = max(0.0, free - float(reserve_mb or 0))
+        if free <= 0 and ram:
+            free = ram * 0.25
+        return free, ram, weight, kv
+
+    def _can_retry_fit(self, exc: BaseException, cache_type, ctx_size, allow_cpu) -> bool:
+        text = str(exc).lower()
+        if "out of memory" not in text and "oom" not in text and "не хватает" not in text and "не влез" not in text:
+            return False
+        if self._work_busy() or getattr(self, "_in_fit_retry", False):
+            return False
+        from fast_aggregation.cluster.ladder import walk_ladder
+
+        free, ram, weight, kv = self._fit_budget("", ctx_size, 512)
+        form = walk_ladder(
+            weight_mb=max(weight, 1000),
+            kv_f16_mb=max(kv, 400),
+            base_ctx=int(ctx_size or 4096),
+            ctx=int(ctx_size or 4096),
+            cache=str(cache_type or "f16"),
+            free_mb=max(1.0, free * 0.5),
+            min_ctx=self._client_min_ctx(),
+            cpu_layers=bool(allow_cpu),
+            ram_mb=ram,
+        )
+        if not form["steps"] or form.get("confirm"):
+            if form.get("confirm"):
+                self._pending_confirm = {"cache_type": form["cache_type"], "reason": form["confirm"]["reason"]}
+                self._role_banner = form["confirm"]["reason"]
+            return False
+        step = form["steps"][0]
+        self._fit_retry = _RetryFit(
+            str(step.get("cache_type") or cache_type),
+            int(step.get("ctx_size") or ctx_size or 0),
+            step.get("kind") == "cpu",
+            str(step["reason"]),
+        )
+        return True
+
+    def _record_fit_step(self, reason: str) -> None:
+        self._role_banner = reason
+        self._set_deploy("check", reason, 0, detail=reason)
+        from fast_aggregation.cluster.v11 import append_audit
+
+        append_audit(self.data_dir, "fit", reason, "система")
+
+    def _claim_engine_port(self) -> int:
+        from fast_aggregation.bindpick import choose_listening_port
+        from fast_aggregation.constants import ENGINE_PORT
+
+        preferred = int(getattr(self, "_saved_engine_port", 0) or self.engine_port or ENGINE_PORT)
+        choice = choose_listening_port(preferred, host="127.0.0.1", ranges=((preferred, preferred + 20),), label="модели")
+        self.engine_port = int(choice.port)
+        self._saved_engine_port = self.engine_port
+        return self.engine_port
+
+    def _claim_role_port(self, preferred: int) -> int:
+        from fast_aggregation.bindpick import choose_listening_port
+
+        choice = choose_listening_port(int(preferred), host="127.0.0.1", ranges=((int(preferred), int(preferred) + 20),), label="роли")
+        return int(choice.port)
+
+    def ports_view(self) -> dict:
+        roles = getattr(self, "_roles", {}) or {}
+        return {
+            "engine": self.engine_port,
+            "embedding": (roles.get("embedding") or {}).get("port"),
+            "rerank": (roles.get("rerank") or {}).get("port"),
+            "min_ctx": self._client_min_ctx(),
+        }
 
     def _move_failed_role(self, key: str) -> None:
         spec = (getattr(self, "_roles", {}) or {}).get(key)
@@ -5998,6 +6253,14 @@ def _node_free_mb(node) -> int:
         if gpu.vram_free_mb is not None:
             free = max(free, int(gpu.vram_free_mb))
     return free
+
+
+class _RetryFit(Exception):
+    def __init__(self, cache: str, ctx: int, cpu: bool, reason: str) -> None:
+        self.cache = cache
+        self.ctx = int(ctx or 0)
+        self.cpu = bool(cpu)
+        self.reason = reason
 
 
 def _slow_aux_response(text: str) -> bool:
