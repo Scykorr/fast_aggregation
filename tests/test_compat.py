@@ -187,11 +187,12 @@ def test_role_failover_moves_then_stops_after_three_tries(tmp_path):
     assigned = service.assign_role("embedding", "dead")
     assigned["model_path"] = "D:/models/bge-m3-Q8_0.gguf"
     assigned["status"] = "up"
+    assigned["pin"] = False
     registry.upsert_details("dead", seen=True, now=now - 30)
+    service._tcp_open = lambda host, port, timeout=0.4: host == "10.0.0.3"
     service.reconcile_aux()
-    assert calls == []
-    assert service._roles["embedding"]["node_id"] == "dead"
-    assert "Автоперенос" in (service._roles["embedding"].get("error") or "")
+    assert calls == ["10.0.0.3"]
+    assert service._roles["embedding"]["node_id"] == "live"
     assert service.integration_view()["embedding"]["replacing"] is False
 
     import time
@@ -216,7 +217,5 @@ def test_role_failover_moves_then_stops_after_three_tries(tmp_path):
     service.aux_starter = fail
     for _ in range(3):
         service.reconcile_aux()
-    view = service.integration_view()["embedding"]
-    assert view["available"] is False
-    assert view["node"] == "dead" or service._roles["embedding"]["node_id"] == "dead"
-    assert view["replacing"] is False
+    assert service._roles["embedding"]["node_id"] == "live"
+    assert service.integration_view()["embedding"]["replacing"] is False

@@ -177,15 +177,22 @@ def _call_role(service, role: str, payload: dict, kind: str, *, timeout: float =
         raise CompatError(503, f"Роль {role} не размещена или узел недоступен")
     host = str(spec.get("host") or "127.0.0.1")
     port = int(spec.get("port") or 0)
-    node = getattr(service, "node", None)
-    if node is not None and str(spec.get("node_id") or "") == node.settings.node_id:
-        host = "127.0.0.1"
+    loopback = getattr(service, "loopback_for_role", None)
+    if loopback:
+        forced = loopback(spec)
+        if forced:
+            host = forced
     url = f"http://{host}:{port}/v1/{'embeddings' if kind == 'embeddings' else 'rerank'}"
     try:
         response = httpx.post(url, json=payload, timeout=timeout, trust_env=False)
+    except httpx.ConnectTimeout as exc:
+        label = spec.get("node_label") or host
+        raise CompatError(503, f"Узел {label}:{port} недоступен (таймаут соединения)") from exc
     except httpx.HTTPError as exc:
         label = spec.get("node_label") or host
         text = str(exc)
+        if "10061" in text or "connection refused" in text.lower():
+            raise CompatError(503, f"Узел {label}:{port} недоступен (таймаут соединения)") from exc
         if "timed out" in text.lower() or "10060" in text or "Timeout" in text:
             raise CompatError(503, f"Узел {label}:{port} не отвечает (таймаут)") from exc
         raise CompatError(503, f"Узел {label}:{port} не отвечает: {text}") from exc

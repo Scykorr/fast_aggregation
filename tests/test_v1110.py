@@ -166,9 +166,10 @@ def test_aux_stays_on_the_chosen_node(tmp_path: Path):
     assert service._retarget_aux_model(spec, node) is None
     assert spec["node_id"] == "dod"
     assert "не переносится" in spec["error"]
+    spec["pin"] = True
     service._failover_role(spec, {"dod": node})
     assert spec["node_id"] == "dod"
-    assert "Автоперенос" in spec["error"]
+    assert "Перенести на координатор" in (spec.get("error") or "")
 
 
 def test_slow_cpu_aux_is_not_counted_as_down(tmp_path: Path):

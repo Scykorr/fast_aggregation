@@ -27,6 +27,8 @@ class ManualNodeBody(BaseModel):
 
 class RolePrepareBody(BaseModel):
     role: str = Field(min_length=1)
+    node_id: str = ""
+    device: str = ""
 
 
 class AdapterBody(BaseModel):
@@ -325,7 +327,14 @@ def create_coordinator_app(
     @app.post("/api/roles/prepare")
     def role_prepare(body: RolePrepareBody) -> dict:
         try:
-            return service.prepare_role(body.role)
+            return service.prepare_role(body.role, body.node_id or None, body.device)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/roles/move")
+    def role_move(body: RolePrepareBody) -> dict:
+        try:
+            return service.move_role_to_coordinator(body.role)
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1089,7 +1098,7 @@ def create_coordinator_app(
 
     @app.post("/api/cluster/stop")
     def stop_cluster() -> dict:
-        return service.stop_cluster()
+        return service.stop_cluster(reason="Остановить всё", actor="пользователь")
 
     @app.post("/api/cluster/shutdown")
     def shutdown_cluster() -> dict:

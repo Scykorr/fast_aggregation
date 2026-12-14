@@ -461,7 +461,7 @@ class CoordinatorService:
         state["notes"] = notes
         return state
 
-    def prepare_role(self, role: str) -> dict:
+    def prepare_role(self, role: str, node_id: str | None = None, device: str = "") -> dict:
         from fast_aggregation.cluster.modelfolders import find_gguf
         from fast_aggregation.cluster.roles import SUGGESTED_ROLES
 
@@ -473,7 +473,8 @@ class CoordinatorService:
         if found is None:
             job = self.start_role_download(role)
             return {"role": role, "status": "downloading", "detail": job.get("detail") or "Скачивание", "job": job}
-        return self.assign_role(role, None, str(found))
+        chosen = None if not node_id or node_id == "auto" else node_id
+        return self.assign_role(role, chosen, str(found), pin=bool(chosen), device=device)
 
     def start_role_download(self, role: str) -> dict:
         from fast_aggregation.cluster.roles import SUGGESTED_ROLES
@@ -1465,23 +1466,7 @@ class CoordinatorService:
         if attempt > 3 or "llama-server" not in dead or not self._launch:
             return
         launch = dict(self._launch)
-        try:
-            self.start_cluster(
-                model_path=launch.get("model_path"),
-                hf_repo=launch.get("hf_repo"),
-                ctx_size=launch.get("ctx_size"),
-                parallel=int(launch.get("parallel") or 1),
-                allow_cpu=bool(launch.get("allow_cpu")),
-                reserve_mb=int(launch.get("reserve_mb") or 512),
-                cache_type=str(launch.get("cache_type") or "f16"),
-                cache_reuse=int(launch.get("cache_reuse") or 256),
-                slot_save_path=launch.get("slot_save_path") or None,
-                placement=str(launch.get("placement") or "auto"),
-                restart=True,
-                draft_path=launch.get("draft_path") or None,
-            )
-        except FastAggError as exc:
-            self._watch_banner = str(exc)
+        self._spawn("llm-restart", lambda: self._restart_llm(launch, reason="llama-server остановился"))
 
     def _remote_nodes_offline(self) -> bool:
         own = self.node.settings.node_id if self.node is not None else ""
@@ -2143,12 +2128,12 @@ class CoordinatorService:
         if now - float(getattr(self, "_role_probe_at", 0) or 0) < 20:
             return
         self._role_probe_at = now
-        self.probe_roles_once(now=now)
+        self.probe_roles_once(now=now, defer=True)
         if now - float(getattr(self, "_link_probe_at", 0) or 0) >= 300:
             self._link_probe_at = now
             self.measure_links()
 
-    def probe_roles_once(self, *, now: float | None = None, results: dict | None = None) -> dict:
+    def probe_roles_once(self, *, now: float | None = None, results: dict | None = None, defer: bool = False) -> dict:
         """Один проход живых проверок. results подменяет сеть в тестах: role -> (ok, error, latency_ms)."""
 
         from fast_aggregation.cluster.role_health import fresh_check, mark_restart, note_result, restart_due
@@ -2161,6 +2146,19 @@ class CoordinatorService:
             ("rerank", self._probe_rerank),
             ("llm", self._probe_llm),
         ):
+            spec = (getattr(self, "_roles", {}) or {}).get(key) or {}
+            if spec.get("status") == "stopped":
+                checks[key] = {
+                    "state": "absent",
+                    "error": "",
+                    "detail": "остановлена",
+                    "last_ok": None,
+                    "latency_ms": None,
+                    "fails": 0,
+                    "restarts": [],
+                    "restart_blocked": False,
+                }
+                continue
             if self._role_busy(key):
                 previous = dict(checks.get(key) or fresh_check())
                 previous["state"] = "checking"
@@ -2185,6 +2183,8 @@ class CoordinatorService:
                 ok, error, latency = supplied[key]
             else:
                 ok, error, latency = probe()
+            if key in {"embedding", "rerank"} and not ok and _connect_timeout(error) and int((previous or {}).get("fails") or 0) >= 2:
+                self._spawn(f"move-{key}", lambda key=key: self._move_failed_role(key))
             if key in {"embedding", "rerank"} and not ok and _slow_aux_response(error):
                 current = dict(previous)
                 if previous.get("state") == "ok" or not previous.get("state"):
@@ -2202,7 +2202,10 @@ class CoordinatorService:
                     current["detail"] = current["error"]
             if restart_due(current, moment):
                 log.info("Перезапуск роли %s после %s неудачных проверок: %s", key, current.get("fails"), current.get("error"))
-                self._restart_checked_role(key)
+                if defer:
+                    self._spawn(f"restart-{key}", lambda key=key: self._restart_checked_role(key))
+                else:
+                    self._restart_checked_role(key)
                 current = mark_restart(current, moment)
                 log.info("Роль %s отправлена на перезапуск, попыток за окно: %s", key, len(current.get("restarts") or []))
             checks[key] = current
@@ -3107,22 +3110,29 @@ class CoordinatorService:
         append_audit(self.data_dir, "model", f"Трафик переключён на {Path(model_path).name}, прежний процесс остановлен")
         return self.state()
 
-    def stop_cluster(self, *, keep_launch: bool = False, keep_aux: bool = False) -> dict:
+    def stop_cluster(self, *, keep_launch: bool = False, keep_aux: bool = False, reason: str = "", actor: str = "") -> dict:
         with self._lock:
-            self._stop_unlocked(keep_launch=keep_launch, keep_aux=keep_aux)
+            self._stop_unlocked(keep_launch=keep_launch, keep_aux=keep_aux, reason=reason, actor=actor)
             return self.state()
 
-    def _stop_unlocked(self, *, keep_launch: bool = False, keep_aux: bool = False) -> None:
+    def _stop_unlocked(self, *, keep_launch: bool = False, keep_aux: bool = False, reason: str = "", actor: str = "") -> None:
         self._user_stop = True
         self.phase = "stopping"
         run = getattr(self, "_bench", None)
         if run is not None:
             run.cancel()
         self._stop_processes(keep_aux=keep_aux)
+        self._mark_roles_stopped()
+        why = reason or ("перезапуск модели" if keep_launch else "остановка кластера")
+        who = actor or "система"
+        self._stop_reason = f"{who}: {why}"
+        from fast_aggregation.cluster.v11 import append_audit
+
+        append_audit(self.data_dir, "stop", why, who)
         self.phase = "idle"
         self.plan = None
         self._running_gpu_mb = 0.0
-        self.error = None
+        self.error = self._stop_reason
         if not keep_launch:
             self._launch = None
             self._autostart = False
@@ -3145,6 +3155,8 @@ class CoordinatorService:
         return {
             "phase": self.phase,
             "error": self.error,
+            "stop_reason": getattr(self, "_stop_reason", "") or "",
+            "role_banner": getattr(self, "_role_banner", "") or "",
             "deploy": self._public_deploy(),
             "active_model": self.active_model(),
             "failed_model": self.failed_model(),
@@ -4600,6 +4612,7 @@ class CoordinatorService:
             spec["tries"] = 0
             spec.setdefault("detail", "Роль восстановлена, ждём узел")
             roles[key] = spec
+        self._rewrite_local_role_hosts()
         if sanitized:
             self._save_persisted()
 
@@ -4747,7 +4760,7 @@ class CoordinatorService:
                     self._restore_call = False
         self.reconcile_aux()
 
-    def assign_role(self, role: str, node_id: str | None = None, model_path: str = "") -> dict:
+    def assign_role(self, role: str, node_id: str | None = None, model_path: str = "", *, pin: bool | None = None, device: str = "") -> dict:
         from fast_aggregation.cluster.identity import resolve_node
         from fast_aggregation.cluster.modelfolders import find_gguf
         from fast_aggregation.cluster.roles import SUGGESTED_ROLES
@@ -4789,7 +4802,13 @@ class CoordinatorService:
         spec["node"] = tracked.node_id
         spec["node_label"] = f"{tracked.name} · {tracked.host}" if tracked.host else tracked.name
         if model_path and tracked is not None:
-            self._apply_aux_placement(spec, tracked)
+            if device == "cpu":
+                self._apply_cpu_fallback(spec, "выбрано вручную")
+            else:
+                self._apply_aux_placement(spec, tracked)
+        spec["pin"] = bool(node_id) if pin is None else bool(pin)
+        if device in {"cpu", "gpu"}:
+            spec["device"] = device
         roles[role] = spec
         self._save_persisted()
         return spec
@@ -4805,7 +4824,7 @@ class CoordinatorService:
             node = nodes.get(str(spec.get("node_id") or ""))
             online = bool(node and node.online)
             status = spec.get("status") or "down"
-            if status in {"down", "failed"}:
+            if status in {"down", "failed", "stopped"}:
                 continue
             if online and status == "up":
                 if not self._local_aux_running(spec):
@@ -4820,26 +4839,16 @@ class CoordinatorService:
                 spec["state"] = "available"
                 spec["error"] = None
                 continue
-            if not online and status in {"assigned", "starting"}:
-                spec["status"] = "assigned"
-                spec["state"] = "assigned"
-                spec["replacing"] = False
-                if not spec.get("error"):
-                    spec["detail"] = "Ждём появления узла"
-                continue
             if online and status in {"assigned", "starting"}:
                 retry_after = float(spec.get("retry_after") or 0)
                 if retry_after and time.monotonic() < retry_after:
                     continue
                 self._try_launch_assigned(spec, node)
                 continue
-            kept = spec.get("node_label") or spec.get("node_id") or "выбранном узле"
-            spec["status"] = "failed"
-            spec["state"] = "failed"
-            spec["replacing"] = False
-            spec["error"] = f"Роль остаётся на {kept}. Автоперенос на другую машину выключен."
-            spec["detail"] = spec["error"]
-            self._save_persisted()
+            if node is not None and not self._remote_port_down(node):
+                spec["detail"] = "Пульс устарел, порт узла открыт. Роль и модель не трогаю."
+                continue
+            self._consider_role_move(spec)
 
     def _best_aux_node(self, spec: dict, model_path: str):
         """GPU, только если роль влезает целиком. Иначе узел с самой свободной ОЗУ и запасом, чтобы не уйти в своп."""
@@ -4852,7 +4861,7 @@ class CoordinatorService:
         best = None
         best_rank: tuple | None = None
         for node in self.registry.cluster_nodes():
-            if not node.online:
+            if not node.online or _node_excluded(node):
                 continue
             placement, nvidia = self._placement_on(spec, node, model_path)
             ram = int(node.resources.ram_available_mb or 0) if node.resources else 0
@@ -4948,7 +4957,11 @@ class CoordinatorService:
             return ""
         import hashlib
 
-        digest = hashlib.sha256(file.read_bytes()).hexdigest()
+        digest = hashlib.sha256()
+        with file.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        digest = digest.hexdigest()
         name = file.name
         try:
             info = status(node.host, node.http_port, {"name": name, "size": file.stat().st_size, "sha256": digest})
@@ -5086,16 +5099,110 @@ class CoordinatorService:
         return bool(process is not None and process.running())
 
     def _failover_role(self, spec: dict, nodes: dict) -> None:
-        """Роль не переезжает. Падение эмбеддинга не должно поднимать её на HTTPS-панели координатора."""
-
         del nodes
-        kept = spec.get("node_label") or spec.get("node_id") or "выбранном узле"
-        spec["replacing"] = False
-        spec["status"] = "failed"
-        spec["state"] = "failed"
-        spec["error"] = f"Роль остаётся на {kept}. Автоперенос на другую машину выключен."
-        spec["detail"] = spec["error"]
+        self._consider_role_move(spec)
+
+    def _role_pinned(self, spec: dict) -> bool:
+        return bool(spec.get("pin"))
+
+    def _consider_role_move(self, spec: dict) -> None:
+        """Недоступный узел: роль едет на живой, сначала на координатор. Закреплённую только предлагаем."""
+
+        if self._role_pinned(spec):
+            self._offer_role_move(spec)
+            return
+        self._move_role_to_live(spec)
+
+    def _offer_role_move(self, spec: dict) -> None:
+        label = spec.get("node_label") or spec.get("node_id") or "выбранном узле"
+        role = str(spec.get("role") or "")
+        text = f"Роль {role} закреплена на {label}, узел недоступен. Нажмите «Перенести на координатор»."
+        spec["move_offer"] = True
+        spec["detail"] = text
+        spec["error"] = text
+        self._role_banner = text
+        from fast_aggregation.cluster.v11 import append_audit
+
+        append_audit(self.data_dir, "role", text, "система")
         self._save_persisted()
+
+    def move_role_to_coordinator(self, role: str) -> dict:
+        key = "rerank" if role == "reranker" else role
+        spec = (getattr(self, "_roles", {}) or {}).get(key)
+        if not spec:
+            raise FastAggError("Роль не назначена")
+        spec["pin"] = False
+        spec["move_offer"] = False
+        self._role_banner = ""
+        self._move_role_to_live(spec)
+        return spec
+
+    def _move_role_to_live(self, spec: dict) -> None:
+        path = str(spec.get("model_path") or "")
+        local = self._coordinator_target()
+        if local is not None and path and Path(path).is_file() and not _node_excluded(local):
+            self._move_aux_role(spec, local, path, "Роль перенесена на координатор: прежний узел недоступен, файл уже есть локально.")
+            spec["pin"] = False
+            self._try_launch_assigned(spec, local)
+            from fast_aggregation.cluster.v11 import append_audit
+
+            append_audit(self.data_dir, "role", spec.get("detail") or "перенос на координатор", "система")
+            return
+        target = self._best_aux_node(spec, path)
+        previous = str(spec.get("node_id") or "")
+        if target is None or target.node_id == previous or self._remote_port_down(target):
+            kept = spec.get("node_label") or previous or "выбранном узле"
+            spec["status"] = "failed"
+            spec["state"] = "failed"
+            spec["error"] = f"Роль остаётся на {kept}: живого узла с запасом нет."
+            spec["detail"] = spec["error"]
+            self._save_persisted()
+            return
+        self._move_aux_role(spec, target, path, f"Роль перенесена на {target.name}: прежний узел недоступен.")
+        spec["pin"] = False
+        self._try_launch_assigned(spec, target)
+
+    def _coordinator_target(self):
+        if self.node is None:
+            return None
+        tracked = self.registry.get(self.node.settings.node_id)
+        if tracked is not None:
+            return tracked
+        return type(
+            "N",
+            (),
+            {
+                "node_id": self.node.settings.node_id,
+                "name": "координатор",
+                "host": "127.0.0.1",
+                "http_port": int(getattr(self, "public_port", 0) or 0),
+                "rpc_port": int(getattr(self, "rpc_port", 0) or 0),
+                "limits": None,
+                "resources": getattr(self.node, "resources", None),
+            },
+        )()
+
+    def _remote_port_down(self, node) -> bool:
+        """Чужой узел снят только после двух неудачных TCP-проверок порта, не по устаревшему пульсу."""
+
+        if node is None:
+            return True
+        own = self.node.settings.node_id if self.node is not None else ""
+        if own and str(getattr(node, "node_id", "") or "") == own:
+            return False
+        port = int(getattr(node, "rpc_port", 0) or 0) or int(getattr(node, "http_port", 0) or 0)
+        host = str(getattr(node, "host", "") or "")
+        if not host or port <= 0:
+            return True
+        opener = getattr(self, "_tcp_open", None) or _tcp_open
+        for _ in range(2):
+            try:
+                if opener(host, port, timeout=0.4):
+                    return False
+            except TypeError:
+                if opener(host, port):
+                    return False
+        return True
 
     def _control_endpoint(self, node_id: str, host: str, port: int) -> tuple[str, int]:
         """Свой узел координатора обслуживается по loopback, не по LAN-IP."""
@@ -5253,6 +5360,170 @@ class CoordinatorService:
                 f"Файл модели не найден на координаторе: {model_path}. "
                 "GGUF должен лежать на машине координатора, воркеры получают веса по RPC."
             )
+
+    def _spawn(self, key: str, fn) -> bool:
+        jobs = getattr(self, "_bg_jobs", None)
+        if not isinstance(jobs, dict):
+            jobs = {}
+            self._bg_jobs = jobs
+        current = jobs.get(key)
+        if current is not None and current.is_alive():
+            return False
+
+        def wrapped() -> None:
+            try:
+                fn()
+            except Exception:
+                log.exception("Фоновая операция %s", key)
+
+        thread = threading.Thread(target=wrapped, name=f"fa-{key}", daemon=True)
+        jobs[key] = thread
+        thread.start()
+        return True
+
+    def _restart_llm(self, launch: dict, reason: str) -> None:
+        try:
+            self.start_cluster(
+                model_path=launch.get("model_path"),
+                hf_repo=launch.get("hf_repo"),
+                ctx_size=launch.get("ctx_size"),
+                parallel=int(launch.get("parallel") or 1),
+                allow_cpu=bool(launch.get("allow_cpu")),
+                reserve_mb=int(launch.get("reserve_mb") or 512),
+                cache_type=str(launch.get("cache_type") or "f16"),
+                cache_reuse=int(launch.get("cache_reuse") or 256),
+                slot_save_path=launch.get("slot_save_path") or None,
+                placement=str(launch.get("placement") or "auto"),
+                restart=self.phase == "running",
+                draft_path=launch.get("draft_path") or None,
+                lora_path=launch.get("lora_path") or None,
+                lora_scale=launch.get("lora_scale"),
+                mmproj_path=launch.get("mmproj_path") or None,
+                jinja=bool(launch.get("jinja")),
+                moe=bool(launch.get("moe")),
+                tune=bool(launch.get("tune")),
+                disable_thinking=bool(launch.get("disable_thinking")),
+            )
+        except FastAggError as exc:
+            self.phase = "error"
+            self.error = f"{reason}. {exc}"
+            self._watch_banner = self.error
+            from fast_aggregation.cluster.v11 import append_audit
+
+            append_audit(self.data_dir, "stop", self.error, "система")
+
+    def _note_stable_running(self) -> None:
+        if self.phase != "running":
+            self._running_since = None
+            return
+        now = time.time()
+        since = getattr(self, "_running_since", None)
+        if since is None:
+            self._running_since = now
+            return
+        if now - float(since) >= float(getattr(self, "_stable_after", 300) or 300):
+            self._restarts = 0
+            self._degrade_once = False
+
+    def _mark_roles_stopped(self) -> None:
+        roles = getattr(self, "_roles", {}) or {}
+        for spec in roles.values():
+            if spec.get("status") in {"up", "starting", "assigned", "replacing"}:
+                spec["status"] = "stopped"
+                spec["state"] = "stopped"
+                spec["host"] = ""
+                spec["error"] = None
+        if roles:
+            self._save_persisted()
+
+    def _move_failed_role(self, key: str) -> None:
+        spec = (getattr(self, "_roles", {}) or {}).get(key)
+        if not spec:
+            return
+        self._consider_role_move(spec)
+
+    def _self_names(self) -> set[str]:
+        names = {str(getattr(self, "_host_name", "") or "")}
+        try:
+            import platform
+
+            names.add(platform.node())
+        except Exception:
+            pass
+        if self.node is not None:
+            names.add(self.node.settings.node_id)
+            names.add(str(getattr(self.node.settings, "name", "") or ""))
+        return {item.lower() for item in names if item}
+
+    def _is_self_node(self, node) -> bool:
+        node_id = str(getattr(node, "node_id", "") or "")
+        name = str(getattr(node, "name", "") or "")
+        own = self.node.settings.node_id if self.node is not None else ""
+        if own and node_id == own:
+            return True
+        names = self._self_names()
+        return bool(node_id.lower() in names or name.lower() in names)
+
+    def _spec_is_coordinator(self, spec: dict) -> bool:
+        own = self.node.settings.node_id if self.node is not None else ""
+        if own and str(spec.get("node_id") or "") == own:
+            return True
+        host = str(spec.get("host") or "")
+        remembered = {str(getattr(self, "public_host", "") or ""), str(getattr(self, "_lost_lan", "") or "")}
+        if host and host in remembered and not host.startswith("127."):
+            return True
+        label = str(spec.get("node_label") or "").split("·")[0].strip().lower()
+        return bool(label and label in self._self_names())
+
+    def loopback_for_role(self, spec: dict) -> str:
+        if self._spec_is_coordinator(spec):
+            return "127.0.0.1"
+        return ""
+
+    def _rewrite_local_role_hosts(self) -> None:
+        roles = getattr(self, "_roles", {}) or {}
+        changed = False
+        for spec in roles.values():
+            if not self._spec_is_coordinator(spec):
+                continue
+            if str(spec.get("host") or "") != "127.0.0.1":
+                spec["host"] = "127.0.0.1"
+                changed = True
+        if changed:
+            self._save_persisted()
+
+    def _watch_local_address(self) -> None:
+        """Пропажа или смена LAN-адреса не делает координатор недоступным."""
+
+        from fast_aggregation.netinfo import interface_addresses
+
+        try:
+            ips = {ip for ip, _name in interface_addresses()}
+        except Exception:
+            return
+        if getattr(self, "_lan_ips", None) is not None:
+            ips = set(self._lan_ips)
+        previous = str(getattr(self, "public_host", "") or "")
+        if not previous or previous.startswith("127."):
+            return
+        if previous in ips:
+            return
+        replacement = next((ip for ip in ips if not ip.startswith("127.")), "")
+        self._lost_lan = previous
+        if getattr(self, "_lan_loss_noted", "") == previous and not replacement:
+            self._rewrite_local_role_hosts()
+            return
+        self._lan_loss_noted = previous
+        if replacement:
+            detail = f"Адрес координатора сменился с {previous} на {replacement}. Локальные сервисы остаются на 127.0.0.1."
+            self.public_host = replacement
+        else:
+            detail = f"Адрес координатора {previous} пропал с сетевого адаптера. Локальная работа продолжается через 127.0.0.1."
+        self._role_banner = detail
+        self._rewrite_local_role_hosts()
+        from fast_aggregation.cluster.v11 import append_audit
+
+        append_audit(self.data_dir, "network", detail, "система")
 
     def _poll_loop(self) -> None:
         while not self._stop.wait(self.poll_interval):
@@ -5477,6 +5748,8 @@ class CoordinatorService:
 
         if self.phase == "running":
             self._retry_on_return = False
+        self._watch_local_address()
+        self._rewrite_local_role_hosts()
         if self.node is not None:
             self.node.refresh_resources()
             self.publish_local()
@@ -5503,7 +5776,7 @@ class CoordinatorService:
             log.exception("Не удалось проверить простой")
         solo = solo_mode(self.link_mode())
         for node in self.registry.cluster_nodes():
-            if self.node is not None and node.node_id == self.node.settings.node_id:
+            if self._is_self_node(node):
                 continue
             if not node.host or not node.http_port:
                 continue
@@ -5568,39 +5841,54 @@ class CoordinatorService:
                     )
                 except (FastAggError, OSError, TypeError, KeyError):
                     pass
-        self.reconcile_aux()
-        self._maybe_degrade()
+        self._note_stable_running()
+        self._spawn("aux", self.reconcile_aux)
+        if self._degrade_pending():
+            self._spawn("degrade", self._run_degrade_once)
         try:
             self.recover_once()
         except Exception:
             log.exception("Автоисправление остановилось и будет повторено позже")
 
-    def _maybe_degrade(self) -> None:
+    def _degrade_pending(self) -> bool:
         if self.phase != "running" or self.plan is None or not self._launch:
-            return
+            return False
+        if getattr(self, "_degrade_once", False):
+            return False
         if time.monotonic() < self._degrade_not_before:
+            return False
+        return bool(self._confirmed_shed())
+
+    def _confirmed_shed(self) -> list[tuple[str, str]]:
+        own = self.node.settings.node_id if self.node is not None else ""
+        rough = shed_reasons(self.plan, self.registry.cluster_nodes(), local_id=own, local_names=self._self_names())
+        confirmed = []
+        for node_id, reason in rough:
+            tracked = self.registry.get(node_id)
+            if tracked is not None and self._remote_port_down(tracked):
+                confirmed.append((node_id, reason))
+        return confirmed
+
+    def _run_degrade_once(self) -> None:
+        """Один перезапуск, если из плана пропал чужой узел. Роли и свой узел модель не гасят."""
+
+        if getattr(self, "_degrade_once", False) or self.phase != "running":
             return
-        reasons = shed_reasons(self.plan, self.registry.cluster_nodes())
+        reasons = self._confirmed_shed()
         if not reasons:
             return
+        self._degrade_once = True
         self._degrade_not_before = time.monotonic() + 20
         self._restarts += 1
-        launch = dict(self._launch)
         message = "; ".join(reason for _node_id, reason in reasons)
-        if self._restarts > 3:
-            self.stop_cluster()
-            self.phase = "error"
-            self.error = "Остановлено после повторных отказов узлов: " + message
-            return
-        self.stop_cluster(keep_launch=True)
-        try:
-            self.start_cluster(**launch)
-        except FastAggError as exc:
-            self.phase = "error"
-            self.error = f"Узел выбыл ({message}), заново модель не помещается: {exc}"
-            return
+        launch = dict(self._launch or {})
+        self._restart_llm(launch, reason=f"узел плана недоступен: {message}")
         if self.plan is not None:
-            self.plan.warnings.append("Слои перераспределены: " + message)
+            self.plan.warnings.append("Один перезапуск из-за узла плана: " + message)
+
+    def _maybe_degrade(self) -> None:
+        if self._degrade_pending():
+            self._run_degrade_once()
 
 
 def _discrete_gpu(gpus: list) -> dict:
@@ -5696,6 +5984,7 @@ def _persisted_role(spec: dict | None) -> dict | None:
         "n_ctx",
         "n_batch",
         "n_ubatch",
+        "pin",
     )
     return {key: spec.get(key) for key in keys}
 
@@ -5712,8 +6001,22 @@ def _node_free_mb(node) -> int:
 
 
 def _slow_aux_response(text: str) -> bool:
+    """Медленный ответ уже установленного соединения. Таймаут соединения сюда не входит."""
+
     lowered = (text or "").lower()
-    return any(marker in lowered for marker in ("таймаут", "timed out", "timeout", "10060"))
+    if "соединения" in lowered or "10061" in lowered or "connection refused" in lowered:
+        return False
+    return any(marker in lowered for marker in ("не отвечает (таймаут)", "timed out", "timeout"))
+
+
+def _connect_timeout(text: str) -> bool:
+    lowered = (text or "").lower()
+    return "таймаут соединения" in lowered or "10060" in lowered or "10061" in lowered
+
+
+def _node_excluded(node) -> bool:
+    limits = getattr(node, "limits", None)
+    return bool(limits is not None and getattr(limits, "excluded", False))
 
 
 def _certificate_error(text: str) -> bool:

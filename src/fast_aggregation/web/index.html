@@ -318,8 +318,11 @@
         <p class="muted">Порт для RAG на этой же машине. Из Docker адрес подставляется сам.</p>
         <div id="rag-banner" class="warn" hidden></div>
         <p>
+          <label>Узел эмбеддингов<select id="role-embed-node"><option value="auto">авто</option></select></label>
+          <label>Узел реранкера<select id="role-rerank-node"><option value="auto">авто</option></select></label>
           <button type="button" id="role-embed">Эмбеддинги (bge-m3-Q8_0)</button>
           <button type="button" id="role-rerank" class="ghost">Реранкер (bge-reranker-v2-m3-Q8_0)</button>
+          <button type="button" id="role-move" class="ghost" hidden>Перенести на координатор</button>
           <button type="button" id="role-restart-embed" class="ghost">Перезапустить роль эмбеддингов</button>
           <button type="button" id="role-restart-rerank" class="ghost">Перезапустить роль реранкера</button>
           <button type="button" id="rag-bundle" class="ghost">Проверить связку RAG</button>
@@ -1280,6 +1283,7 @@
           if (input && !input.value) input.value = body.directory;
         }
       }
+      if (typeof fillRoleNodes === "function") fillRoleNodes();
       render();
     }
 
@@ -2045,10 +2049,30 @@
         if (button) button.onclick = () => ragPost("/api/rag/prepare", {});
       }
     }).catch(() => {});
+    function fillRoleNodes() {
+      const names = (state.nodes || []).map((node) => ({id: node.node_id, label: node.label || node.name || node.host}));
+      ["role-embed-node", "role-rerank-node"].forEach((id) => {
+        const select = document.getElementById(id);
+        if (!select) return;
+        const current = select.value || "auto";
+        select.innerHTML = "<option value=\"auto\">авто</option>" + names.map((node) => "<option value=\"" + esc(node.id) + "\">" + esc(node.label) + "</option>").join("");
+        if ([...select.options].some((option) => option.value === current)) select.value = current;
+      });
+      const move = $("#role-move");
+      if (move) {
+        move.hidden = !(state.role_banner && state.role_banner.indexOf("Перенести") >= 0);
+        move.onclick = async () => {
+          const role = state.role_banner && state.role_banner.indexOf("rerank") >= 0 ? "rerank" : "embedding";
+          await fetch("/api/roles/move", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({role})});
+          refresh();
+        };
+      }
+    }
     async function prepareRole(role) {
       const box = $("#role-job");
       if (box) box.textContent = "запускается…";
-      const response = await fetch("/api/roles/prepare", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({role})});
+      const pick = document.getElementById(role === "rerank" ? "role-rerank-node" : "role-embed-node");
+      const response = await fetch("/api/roles/prepare", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({role, node_id: pick ? pick.value : "auto"})});
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
         if (box) box.textContent = data.detail || ("Ошибка " + response.status);
