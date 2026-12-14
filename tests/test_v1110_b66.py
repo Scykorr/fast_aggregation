@@ -363,6 +363,7 @@ def test_supervisor_cleans_duplicates_and_keeps_the_serving_llama(tmp_path: Path
         {"pid": 21, "exe": rpc, "argv": ["ggml-rpc-server"], "ports": [50052]},
         {"pid": 30, "exe": ours, "argv": ["llama-server", "--embedding"], "ports": [18081]},
         {"pid": 40, "exe": str(tmp_path / "fastagg.exe"), "argv": ["fastagg"], "ports": [47080]},
+        {"pid": 41, "exe": str(tmp_path / "fastagg.exe"), "argv": ["fastagg"], "ports": []},
         {"pid": 99, "exe": foreign, "argv": ["llama-server"], "ports": [18080]},
     ]
     expected = [
@@ -375,7 +376,7 @@ def test_supervisor_cleans_duplicates_and_keeps_the_serving_llama(tmp_path: Path
     result = reconcile_processes(expected, seen, roots=[root], serving_pids={10}, busy_pids={10})
     stopped = {item["pid"] for item in result["stops"]}
     assert stopped == {11, 12, 21, 30, 40}
-    assert 10 not in stopped and 20 not in stopped and 99 not in stopped
+    assert 10 not in stopped and 20 not in stopped and 99 not in stopped and 41 not in stopped
     roles = {item["pid"]: item["status"] for item in result["rows"]}
     assert roles[10] == "expected"
     assert roles[11] == "extra"

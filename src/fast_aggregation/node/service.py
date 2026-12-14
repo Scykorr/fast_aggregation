@@ -128,10 +128,6 @@ class NodeService:
         """Обновляет снимок и поднимает ggml-rpc-server, если его нет."""
 
         self.ensure_listen_firewall()
-        try:
-            self.supervise_once()
-        except Exception:
-            pass
         if self._maintain is not None:
             return
         stop = threading.Event()
@@ -288,6 +284,8 @@ class NodeService:
 
             kill = kill_process_tree
         for stop in result["stops"]:
+            if int(stop["pid"]) == os.getpid():
+                continue
             try:
                 kill(int(stop["pid"]))
             except Exception:

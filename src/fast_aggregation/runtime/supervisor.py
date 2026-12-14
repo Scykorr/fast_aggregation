@@ -29,15 +29,22 @@ def _under(path: Path, root: Path) -> bool:
         return left == right or left.startswith(right.rstrip("\\/") + os.sep)
 
 
-def is_ours(item: dict, roots: list[Path]) -> bool:
+def _exe_name(item: dict) -> str:
+    return Path(str(item.get("exe") or "")).name.lower()
+
+
+def is_runtime(item: dict, roots: list[Path]) -> bool:
+    """llama-server и ggml-rpc-server только из нашего каталога сборок."""
+
+    name = _exe_name(item)
     exe = str(item.get("exe") or "")
-    name = Path(exe).name.lower() if exe else ""
-    if name in PRODUCT_NAMES:
-        return True
-    if not exe or name not in RUNTIME_NAMES:
+    if name not in RUNTIME_NAMES or not exe:
         return False
-    path = Path(exe)
-    return any(_under(path, root) for root in roots)
+    return any(_under(Path(exe), root) for root in roots)
+
+
+def is_product(item: dict) -> bool:
+    return _exe_name(item) in PRODUCT_NAMES
 
 
 def _role_guess(item: dict) -> str:
@@ -78,7 +85,9 @@ def reconcile_processes(
     rows: list[dict] = []
     stops: list[dict] = []
     for item in seen:
-        if not is_ours(item, roots):
+        runtime = is_runtime(item, roots)
+        product = is_product(item)
+        if not runtime and not product:
             continue
         pid = int(item.get("pid") or 0)
         if pid <= 0:
@@ -97,15 +106,18 @@ def reconcile_processes(
                 }
             )
             continue
+        # Родительский fastagg.exe установщика порты не слушает. Это не вторая панель.
+        if product and not runtime and not any(port in SINGLE_PORTS or port in by_port for port in ports):
+            continue
         port = ports[0] if ports else 0
         reason = "осиротевший процесс"
-        role = _role_guess(item)
+        role = "agent" if product and not runtime else _role_guess(item)
         for candidate in ports:
             holders = by_port.get(candidate) or []
             if holders:
                 port = candidate
                 role = str(holders[0].get("role") or role)
-                reason = "дубль на порту"
+                reason = "второй экземпляр" if role == "agent" else "дубль на порту"
                 break
             if candidate in SINGLE_PORTS:
                 port = candidate
@@ -128,23 +140,24 @@ def snapshot_processes() -> list[dict]:
         import psutil
     except ImportError:
         return []
-    ports_by_pid: dict[int, list[int]] = {}
-    try:
-        for conn in psutil.net_connections(kind="tcp"):
-            if getattr(conn, "status", "") != psutil.CONN_LISTEN or not conn.pid or not conn.laddr:
-                continue
-            ports_by_pid.setdefault(int(conn.pid), []).append(int(conn.laddr.port))
-    except (psutil.Error, OSError):
-        ports_by_pid = {}
+    names = RUNTIME_NAMES | PRODUCT_NAMES
     rows: list[dict] = []
-    for proc in psutil.process_iter(["pid", "exe", "cmdline"]):
+    for proc in psutil.process_iter(["pid", "exe", "name", "cmdline"]):
         try:
+            name = str(proc.info.get("name") or Path(str(proc.info.get("exe") or "")).name).lower()
+            if name not in names:
+                continue
             pid = int(proc.info["pid"])
             exe = str(proc.info.get("exe") or "")
             argv = [str(part) for part in (proc.info.get("cmdline") or [])]
+            ports: list[int] = []
+            try:
+                for conn in proc.net_connections(kind="tcp"):
+                    if getattr(conn, "status", "") == psutil.CONN_LISTEN and conn.laddr:
+                        ports.append(int(conn.laddr.port))
+            except (psutil.Error, OSError):
+                ports = []
         except (psutil.Error, TypeError, ValueError, KeyError):
             continue
-        if not exe and not argv:
-            continue
-        rows.append({"pid": pid, "exe": exe, "argv": argv, "ports": ports_by_pid.get(pid, [])})
+        rows.append({"pid": pid, "exe": exe, "argv": argv, "ports": ports})
     return rows
