@@ -301,6 +301,11 @@ def create_node_app(
         guard(request)
         return service.model_exists(str(body.get("path") or ""))
 
+    @app.post("/v1/models/weight")
+    def model_weight(body: dict, request: Request) -> dict:
+        guard(request)
+        return service.weight_present(str(body.get("name") or ""), int(body.get("size") or 0), str(body.get("fingerprint") or ""))
+
     @app.post("/v1/models/status")
     def model_status(body: dict, request: Request) -> dict:
         guard(request)

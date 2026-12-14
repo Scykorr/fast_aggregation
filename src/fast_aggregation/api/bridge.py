@@ -70,6 +70,45 @@ class ServiceBridge:
             raise CompatError(503, f"llama-server ответил {response.status_code}")
         return [str(response.json().get("content") or "")]
 
+    def complete_chat(self, messages: list, *, temperature, num_predict: int, stop) -> list[str]:
+        """Qwen3: /no_think в тексте и enable_thinking=false в шаблоне, иначе первый токен ждёт рассуждение."""
+
+        prepared = []
+        marked = False
+        for item in messages:
+            if not isinstance(item, dict):
+                continue
+            row = dict(item)
+            if not marked and row.get("role") == "user":
+                content = row.get("content") or ""
+                if isinstance(content, str) and not content.lstrip().startswith("/no_think"):
+                    row["content"] = "/no_think\n" + content
+                marked = True
+            prepared.append(row)
+        payload: dict = {
+            "messages": prepared,
+            "temperature": 0 if temperature is None else temperature,
+            "max_tokens": num_predict,
+            "stream": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        if stop:
+            payload["stop"] = stop if isinstance(stop, list) else [stop]
+        try:
+            response = httpx.post(
+                f"http://127.0.0.1:{self.service.engine_port}/v1/chat/completions",
+                json=payload,
+                timeout=300,
+            )
+        except httpx.HTTPError as exc:
+            raise CompatError(503, f"llama-server недоступен: {exc}") from exc
+        if response.status_code >= 400:
+            raise CompatError(503, f"llama-server ответил {response.status_code}")
+        data = response.json()
+        choices = data.get("choices") or []
+        message = (choices[0].get("message") or {}) if choices else {}
+        return [str(message.get("content") or "")]
+
     def embed(self, texts: list[str]) -> list[list[float]]:
         return _proxy_role(self.service, "embedding", {"input": texts}, "embeddings")
 
@@ -165,7 +204,10 @@ def _proxy_role(service, role: str, payload: dict, kind: str):
     reason = _role_not_ready(service, role)
     if reason:
         raise CompatError(503, reason)
-    return _call_role(service, role, payload, kind, timeout=30)
+    from fast_aggregation.cluster.roles import role_on_cpu
+
+    timeout = 120 if role_on_cpu(spec) else 45
+    return _call_role(service, role, payload, kind, timeout=timeout)
 
 
 def candidates_for(service, *, device: str = "auto") -> list[AuxCandidate]:

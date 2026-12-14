@@ -189,9 +189,9 @@ def test_role_failover_moves_then_stops_after_three_tries(tmp_path):
     assigned["status"] = "up"
     registry.upsert_details("dead", seen=True, now=now - 30)
     service.reconcile_aux()
-    assert calls == ["10.0.0.3"]
-    assert service._roles["embedding"]["node_id"] == "live"
-    assert service._roles["embedding"]["status"] == "up"
+    assert calls == []
+    assert service._roles["embedding"]["node_id"] == "dead"
+    assert "Автоперенос" in (service._roles["embedding"].get("error") or "")
     assert service.integration_view()["embedding"]["replacing"] is False
 
     import time
@@ -218,5 +218,5 @@ def test_role_failover_moves_then_stops_after_three_tries(tmp_path):
         service.reconcile_aux()
     view = service.integration_view()["embedding"]
     assert view["available"] is False
-    assert view["status"] == "down"
+    assert view["node"] == "dead" or service._roles["embedding"]["node_id"] == "dead"
     assert view["replacing"] is False

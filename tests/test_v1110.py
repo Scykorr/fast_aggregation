@@ -121,3 +121,78 @@ def test_header_uses_the_nvidia_gpu_not_the_empty_igpu(tmp_path: Path):
     text = page.read_text(encoding="utf-8")
     assert 'id="header-gpu"' in text
     assert "не развёрнута" in text
+
+
+def test_role_failure_does_not_replace_the_deployed_llm(tmp_path: Path):
+    service = CoordinatorService(registry=NodeRegistry(ttl=60), data_dir=tmp_path, node=None, background=False)
+    service._persisted_llm = {
+        "model_path": r"D:\models\Qwen3-30B-A3B-Q8_0.gguf",
+        "ctx_size": 8192,
+        "placement": "split",
+    }
+    service._launch = {"model_path": r"D:\models\Qwen3-14B-Q5_K_M.gguf", "ctx_size": 4096}
+    service._save_persisted()
+    saved = service._roles_path().read_text(encoding="utf-8")
+    assert "Qwen3-30B-A3B-Q8_0" in saved
+    assert "8192" in saved
+    seen = {}
+
+    def start_cluster(**kwargs):
+        seen.update(kwargs)
+        raise FastAggError("узел занят")
+
+    service.start_cluster = start_cluster
+    service.phase = "idle"
+    service.prepare_rag()
+    assert seen["model_path"].endswith("Qwen3-30B-A3B-Q8_0.gguf")
+    assert seen["ctx_size"] == 8192
+
+
+def test_aux_stays_on_the_chosen_node(tmp_path: Path):
+    registry = NodeRegistry(ttl=60)
+    registry.upsert_details("dod", name="DOD-VC", host="10.32.237.73", http_port=47080)
+    service = CoordinatorService(registry=registry, data_dir=tmp_path, node=None, background=False)
+    service.client.model_exists = lambda *args, **kwargs: {"present": False}
+    node = registry.get("dod")
+    spec = {
+        "role": "embedding",
+        "node_id": "dod",
+        "node_label": "DOD-VC · 10.32.237.73",
+        "model_path": r"D:\models\bge-m3-Q8_0.gguf",
+        "device": "cpu",
+        "argv": ["-ngl", "0"],
+        "port": 18081,
+    }
+    assert service._retarget_aux_model(spec, node) is None
+    assert spec["node_id"] == "dod"
+    assert "не переносится" in spec["error"]
+    service._failover_role(spec, {"dod": node})
+    assert spec["node_id"] == "dod"
+    assert "Автоперенос" in spec["error"]
+
+
+def test_slow_cpu_aux_is_not_counted_as_down(tmp_path: Path):
+    service = CoordinatorService(registry=NodeRegistry(ttl=60), data_dir=tmp_path, node=None, background=False)
+    service._roles = {
+        "embedding": {
+            "role": "embedding",
+            "status": "up",
+            "node_id": "dod",
+            "model_path": "bge.gguf",
+            "argv": ["-ngl", "0"],
+            "device": "cpu",
+        }
+    }
+    calls = []
+    service._restart_checked_role = lambda key: calls.append(key)
+    service.probe_roles_once(
+        now=10,
+        results={
+            "embedding": (False, "Узел DOD-VC:18081 не отвечает (таймаут)", None),
+            "rerank": (True, "", 4.0),
+            "llm": (True, "", 5.0),
+        },
+    )
+    assert calls == []
+    assert service._role_checks["embedding"]["detail"].startswith("Ответ роли медленный")
+    assert int(service._role_checks["embedding"].get("fails") or 0) == 0

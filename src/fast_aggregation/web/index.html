@@ -221,6 +221,7 @@
         <form id="ctx-form">
           <label>Контекст
             <select id="ctx-preset">
+              <option value="auto">авто</option>
               <option value="4096">4k</option>
               <option value="8192">8k</option>
               <option value="16384">16k</option>
@@ -252,6 +253,8 @@
           <label>Шаблоны jinja<input id="use-jinja" type="checkbox" /></label>
           <label>Подогнать разрез<input id="tune-split" type="checkbox" checked /></label>
           <label>Эксперты MoE на CPU<input id="moe-offload" type="checkbox" /></label>
+          <label>Без размышлений Qwen3<input id="no-think" type="checkbox" /></label>
+          <p class="muted">Галочка выключена: модель думает, как сейчас, первый токен может идти 30–46 с. Галочка включена: в запросы API добавляется /no_think и enable_thinking=false, первый токен обычно 4–7 с.</p>
           <button type="button" id="show-split" class="ghost">Показать разрез</button>
           <button type="button" id="kv-save" class="ghost">Сохранить KV</button>
           <div id="split-box" class="muted"></div>
@@ -303,6 +306,7 @@
           <button type="submit" class="ghost">Этот интерфейс</button>
         </form>
         <p id="models-dir" class="muted">Папка моделей координатора. Её можно сменить флагом --models-dir.</p>
+        <div id="model-job" class="muted"></div>
         <div id="file-msg" class="bad"></div>
         <div id="models-error" class="bad"></div>
         <div id="files">Папка не задана.</div>
@@ -320,6 +324,7 @@
           <button type="button" id="role-restart-rerank" class="ghost">Перезапустить роль реранкера</button>
           <button type="button" id="rag-bundle" class="ghost">Проверить связку RAG</button>
           <button type="button" id="program-update" class="ghost">Обновить программу</button>
+          <button type="button" id="copy-diagnostics" class="ghost">Скопировать диагностику</button>
         </p>
         <p id="role-job" class="muted"></p>
         <div id="rag-bundle-box"></div>
@@ -624,8 +629,12 @@
       if (metricsBox && state.metrics) metricsBox.textContent = "Точек графика: " + state.metrics.length;
       const mismatches = (state.nodes || []).filter((node) => node.version_mismatch);
       const warn = $("#version-warn");
-      warn.hidden = mismatches.length === 0;
-      warn.textContent = mismatches.map((node) => (node.label || node.name || node.host || "узел") + ": " + (node.version_detail || "другая версия")).join(" · ");
+      const warnBits = mismatches.map((node) => (node.label || node.name || node.host || "узел") + ": " + (node.version_detail || "другая версия"));
+      const clusterUpdate = state.cluster_update || {};
+      if (clusterUpdate.banner) warnBits.push("Версии узлов отличаются от координатора.");
+      if ((clusterUpdate.manual || []).length) warnBits.push((clusterUpdate.manual || []).join(", ") + ": обновите вручную один раз. Поставьте маленький установщик и выберите роль «Узел». После 0.7.1 обновления приходят с координатора.");
+      warn.hidden = warnBits.length === 0;
+      warn.textContent = warnBits.join(" ");
       const watch = $("#watch-banner");
       if (watch) {
         const text = (state.watchdog && state.watchdog.banner) || "";
@@ -657,11 +666,18 @@
           headerGpu.textContent = row.name + " " + Math.round(row.utilization || 0) + "% · " + Math.round(used) + "/" + Math.round(row.vram_total_mb) + " МиБ";
         } else headerGpu.textContent = "";
       }
-      if (state.phase === "running" || (state.phase === "idle" && !state.error)) {
+      const modelJob = $("#model-job");
+      if (modelJob) {
+        if (window.__modelError) modelJob.textContent = window.__modelError;
+        else if (state.deploy && state.deploy.stage && state.deploy.stage !== "idle" && state.deploy.stage !== "ready") {
+          const deploy = state.deploy;
+          const nodes = (deploy.nodes || []).map((item) => (item.name || "") + " " + (item.status || "")).join(", ");
+          modelJob.textContent = (deploy.label || "") + (deploy.detail ? " — " + deploy.detail : "") + (nodes ? " · " + nodes : "");
+        } else if (state.phase === "running") modelJob.textContent = "";
+      }
+      if (window.__modelError) {
         const fileMsg = $("#file-msg");
-        if (fileMsg) fileMsg.textContent = "";
-        const banner = $("#request-error");
-        if (banner) banner.textContent = "";
+        if (fileMsg) fileMsg.textContent = window.__modelError;
       }
       const phase = $("#phase");
       phase.textContent = state.phase + (state.error ? " — " + state.error : "");
@@ -809,7 +825,7 @@
           <td>${mb(item.size_mib)}</td>
           <td>${mb(item.need_mib)}</td>
           <td class="${item.running || item.fits ? "ok" : "bad"}">${esc(item.running ? "запущена" : (item.fit_text || (item.fits ? "влезет" : (item.error || "не влезет"))))}${item.running ? "" : (item.placement_note ? " " + esc(item.placement_note) : "")}</td>
-          <td>${modelMark(item)}<button class="ghost" data-start="${esc(item.path)}" data-restart="${item.path && state.phase === "running" && state.active_model && state.active_model.path === item.path ? "1" : ""}">${item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path === item.path ? "Перезапустить" : (item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path !== item.path ? "Переключиться на эту" : "Развернуть")}</button></td>
+          <td>${item.folder ? `<div class="muted">${esc(item.folder)}</div>` : ""}${modelMark(item)}${item.aux ? "" : `<button class="ghost" data-start="${esc(item.path)}" data-restart="${item.path && state.phase === "running" && state.active_model && state.active_model.path === item.path ? "1" : ""}">${item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path === item.path ? "Перезапустить" : (item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path !== item.path ? "Переключиться на эту" : "Развернуть")}</button>`}</td>
         </tr>`).join("") + "</tbody></table>";
     }
 
@@ -1141,6 +1157,8 @@
         $("#moe-offload").checked = profile.moe;
         localStorage.setItem("fastagg-moe", profile.moe ? "1" : "0");
       }
+      if ($("#no-think")) $("#no-think").checked = !!profile.disable_thinking;
+      if (preset && (!ctx || String(profile.ctx_size) === "0")) preset.value = "auto";
       if ($("#draft-path") && profile.draft_path) $("#draft-path").value = profile.draft_path;
       if ($("#lora-scale") && profile.lora_scale != null) $("#lora-scale").value = profile.lora_scale;
       if ($("#use-jinja")) $("#use-jinja").checked = !!profile.jinja;
@@ -1149,7 +1167,7 @@
     }
     function currentProfile() {
       return {
-        ctx_size: Number(($("#ctx") && $("#ctx").value) || 4096),
+        ctx_size: ($("#ctx-preset") && $("#ctx-preset").value === "auto") ? 0 : Number(($("#ctx") && $("#ctx").value) || 4096),
         cache_type: ($("#kv-cache") && $("#kv-cache").value) || "f16",
         placement: ($("#placement") && $("#placement").value) || "auto",
         moe: moeEnabled(),
@@ -1158,7 +1176,8 @@
         lora_scale: Number(($("#lora-scale") && $("#lora-scale").value) || 1),
         jinja: Boolean($("#use-jinja") && $("#use-jinja").checked),
         tune: Boolean($("#tune-split") && $("#tune-split").checked),
-        allow_cpu: Boolean($("#allow-cpu") && $("#allow-cpu").checked)
+        allow_cpu: Boolean($("#allow-cpu") && $("#allow-cpu").checked),
+        disable_thinking: Boolean($("#no-think") && $("#no-think").checked)
       };
     }
     function saveProfile() {
@@ -1167,7 +1186,7 @@
     function bindPlacement() {
       const select = $("#placement");
       if (select) select.addEventListener("change", () => { saveProfile(); refresh(); });
-      ["kv-cache", "ctx", "ctx-preset", "tune-split", "allow-cpu", "use-jinja"].forEach((id) => {
+      ["kv-cache", "ctx", "ctx-preset", "tune-split", "allow-cpu", "use-jinja", "no-think"].forEach((id) => {
         const node = document.getElementById(id);
         if (node) node.addEventListener("change", () => saveProfile());
       });
@@ -1177,10 +1196,13 @@
       if (stopAll) stopAll.onclick = async () => {
         if (!confirm("Остановить модель и роли на всех узлах? Видеокарты освободятся, координатор останется.")) return;
         await fetch("/api/cluster/stop", {method: "POST"});
+        window.__modelError = "";
         const fileMsg = $("#file-msg");
         if (fileMsg) fileMsg.textContent = "";
         const banner = $("#request-error");
         if (banner) banner.textContent = "";
+        const job = $("#model-job");
+        if (job) job.textContent = "";
         refresh();
       };
       const power = $("#power-off");
@@ -1491,13 +1513,17 @@
       const path = event.target.dataset && event.target.dataset.start;
       if (!path) return;
       event.target.disabled = true;
+      window.__modelError = "";
       const box = $("#deploy-box");
       if (box) { box.hidden = false; box.textContent = "Запуск…"; }
+      const job = $("#model-job");
       const switching = state.active_model && state.active_model.running && state.active_model.path && state.active_model.path !== path;
+      if (job) job.textContent = switching ? "Переключение…" : "Запуск…";
+      const ctxValue = ($("#ctx-preset") && $("#ctx-preset").value === "auto") ? 0 : (Number($("#ctx").value) || 4096);
       const response = await fetch(switching ? "/api/cluster/switch" : "/api/cluster/start", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({model_path: path, ctx_size: Number($("#ctx").value) || 4096, allow_cpu: $("#allow-cpu").checked, parallel: 1, reserve_mb: 512, cache_type: ($("#kv-cache") && $("#kv-cache").value) || "f16", placement: ($("#placement") && $("#placement").value) || "auto", restart: event.target.dataset.restart === "1", draft_path: ($("#draft-path") && $("#draft-path").value) || "", lora_path: ($("#lora-pick") && $("#lora-pick").value) || "", lora_scale: Number(($("#lora-scale") && $("#lora-scale").value) || 1), jinja: Boolean($("#use-jinja") && $("#use-jinja").checked), tune: Boolean($("#tune-split") && $("#tune-split").checked), moe: Boolean($("#moe-offload") && $("#moe-offload").checked)})
+        body: JSON.stringify({model_path: path, ctx_size: ctxValue, allow_cpu: $("#allow-cpu").checked, parallel: 1, reserve_mb: 512, cache_type: ($("#kv-cache") && $("#kv-cache").value) || "f16", placement: ($("#placement") && $("#placement").value) || "auto", restart: event.target.dataset.restart === "1", draft_path: ($("#draft-path") && $("#draft-path").value) || "", lora_path: ($("#lora-pick") && $("#lora-pick").value) || "", lora_scale: Number(($("#lora-scale") && $("#lora-scale").value) || 1), jinja: Boolean($("#use-jinja") && $("#use-jinja").checked), tune: Boolean($("#tune-split") && $("#tune-split").checked), moe: Boolean($("#moe-offload") && $("#moe-offload").checked), disable_thinking: Boolean($("#no-think") && $("#no-think").checked)})
       });
       const watch = setInterval(async () => {
         try {
@@ -1515,14 +1541,25 @@
           const deploy = body.deploy || {};
           if (box) {
             const pct = deploy.percent == null ? 0 : deploy.percent;
-            box.innerHTML = "<div>" + esc(deploy.label || body.phase || "") + (deploy.detail ? " — " + esc(deploy.detail) : "") + "</div><div class='bar'><span style='width:" + pct + "%'></span></div>";
+            const nodes = (deploy.nodes || []).map((item) => (item.name || "") + " " + (item.status || "")).join(", ");
+            box.innerHTML = "<div>" + esc(deploy.label || body.phase || "") + (deploy.detail ? " — " + esc(deploy.detail) : "") + "</div><div class='bar'><span style='width:" + pct + "%'></span></div>" + (nodes ? "<div class='muted'>" + esc(nodes) + "</div>" : "");
+          }
+          const liveJob = $("#model-job");
+          if (liveJob && !window.__modelError) {
+            const nodes = (deploy.nodes || []).map((item) => (item.name || "") + " " + (item.status || "")).join(", ");
+            liveJob.textContent = (deploy.label || body.phase || "") + (deploy.detail ? " — " + deploy.detail : "") + (nodes ? " · " + nodes : "");
           }
         } catch (error) { /* опрос ещё идёт */ }
       }, 700);
       const data = await response.json();
       clearInterval(watch);
-      if (!response.ok) $("#file-msg").textContent = (data.detail || "Развернуть модель не удалось");
-      else {
+      if (!response.ok) {
+        window.__modelError = data.detail || "Развернуть модель не удалось";
+        $("#file-msg").textContent = window.__modelError;
+        const liveJob = $("#model-job");
+        if (liveJob) liveJob.textContent = window.__modelError;
+      } else {
+        window.__modelError = "";
         $("#file-msg").textContent = "";
         const banner = $("#request-error");
         if (banner) banner.textContent = "";
@@ -1920,7 +1957,7 @@
         const check = role && role.check;
         if (check && check.state === "absent") return title + ": не развёрнута";
         if (check && check.state === "checking") return title + ": проверяем…";
-        if (check && check.state === "ok") return title + ": да" + (where ? ", " + where : "") + (check.latency_ms != null ? ", " + Math.round(check.latency_ms) + " мс" : "");
+        if (check && check.state === "ok") return title + ": да" + (where ? ", " + where : "") + (check.latency_ms != null ? ", " + Math.round(check.latency_ms) + " мс" : "") + (check.detail && String(check.detail).indexOf("медлен") >= 0 ? " (" + check.detail + ")" : "");
         if (check && (check.state === "down" || check.state === "degraded")) {
           const when = check.last_ok ? ", последняя удача " + new Date(check.last_ok * 1000).toLocaleTimeString() : "";
           return title + ": " + (check.error || check.detail || "не отвечает") + ". попыток перезапуска " + (check.restarts || 0) + when;
@@ -1931,6 +1968,15 @@
         if (role && (role.state === "failed" || role.error)) return title + ": ошибка. " + (role.error || role.detail || "");
         return title + ": нет" + (role && role.detail ? ". " + role.detail : "");
       };
+      const job = $("#role-job");
+      if (job) {
+        const live = (typeof state !== "undefined" && state.role_job) || null;
+        const starting = [info.embedding, info.reranker].some((role) => role && (role.state === "starting" || role.replacing || (role.check && role.check.state === "checking" && role.state === "starting")));
+        if (live && live.status === "running") job.textContent = (live.detail || "запускается…");
+        else if (live && live.status === "error") job.textContent = live.detail || "";
+        else if (starting) job.textContent = "запускается…";
+        else job.textContent = "";
+      }
       $("#api-box").innerHTML = "<p>Хост: " + esc(hostUrl) + "</p><p>Из контейнера WSL: " + esc(wslUrl) + "</p>"
         + "<pre>" + esc(lines.join("\n")) + "</pre>"
         + "<button type='button' class='ghost' id='copy-env'>Копировать env</button>"
@@ -2054,6 +2100,31 @@
       const response = await fetch("/api/updates/check", {method: "POST"});
       state.cluster_update = await response.json();
       renderClusterUpdate();
+    };
+    const ctxPreset = $("#ctx-preset");
+    if (ctxPreset) ctxPreset.addEventListener("change", async () => {
+      if (ctxPreset.value !== "auto") return;
+      const file = (models[0] && models[0].path) || "";
+      if (!file) return;
+      const response = await fetch("/api/context", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({path: file, cache: ($("#kv-cache") && $("#kv-cache").value) || "f16"})});
+      const data = await response.json();
+      if (data.ctx) $("#ctx").value = data.ctx;
+      const hint = $("#ctx-hint");
+      if (hint) hint.textContent = data.explanation || data.detail || "";
+      saveProfile();
+    });
+    const copyDiag = $("#copy-diagnostics");
+    if (copyDiag) copyDiag.onclick = async () => {
+      const response = await fetch("/api/diagnostics/text");
+      const text = await response.text();
+      try { await navigator.clipboard.writeText(text); } catch (error) { /* скачивание всё равно есть */ }
+      const blob = new Blob([text], {type: "text/plain"});
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = "fastagg-diagnostics.txt";
+      link.click();
+      const box = $("#role-job");
+      if (box) box.textContent = "Диагностика скопирована и скачана";
     };
     const autoCtx = $("#auto-ctx");
     if (autoCtx) autoCtx.onclick = async () => {

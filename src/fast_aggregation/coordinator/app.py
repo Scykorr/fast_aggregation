@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from fast_aggregation.constants import DEFAULT_VRAM_RESERVE_MB
@@ -54,6 +54,7 @@ class StartBody(BaseModel):
     jinja: bool = False
     moe: bool | None = None
     tune: bool = False
+    disable_thinking: bool = False
 
 
 class PairBody(BaseModel):
@@ -816,6 +817,10 @@ def create_coordinator_app(
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/diagnostics/text")
+    def diagnostics_text() -> PlainTextResponse:
+        return PlainTextResponse(service.diagnostics_text())
+
     @app.get("/api/diagnostics")
     def diagnostics() -> Response:
         payload = service.diagnostics_zip()
@@ -1059,6 +1064,7 @@ def create_coordinator_app(
                 jinja=bool(body.jinja),
                 moe=body.moe,
                 tune=bool(body.tune),
+                disable_thinking=bool(body.disable_thinking),
             )
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1076,6 +1082,7 @@ def create_coordinator_app(
                 moe=body.moe,
                 allow_cpu=body.allow_cpu,
                 reserve_mb=body.reserve_mb,
+                disable_thinking=body.disable_thinking,
             )
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

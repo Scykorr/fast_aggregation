@@ -467,6 +467,15 @@ class NodeService:
         safe = Path(name).name
         return self.settings.data_dir / "models" / safe
 
+    def weight_present(self, name: str, size: int, fingerprint: str) -> dict:
+        from fast_aggregation.cluster.bench import file_fingerprint
+
+        path = self.model_file(name)
+        if not path.is_file() or path.stat().st_size != int(size or 0):
+            return {"present": False, "path": str(path)}
+        got = file_fingerprint(path)
+        return {"present": bool(fingerprint) and got == fingerprint, "path": str(path), "fingerprint": got}
+
     def model_status(self, name: str, size: int, sha256: str) -> dict:
         from fast_aggregation.cluster.replicas import file_sha256, should_copy
 

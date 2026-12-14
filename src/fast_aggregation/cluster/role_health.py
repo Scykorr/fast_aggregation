@@ -33,7 +33,8 @@ def note_result(row: dict | None, *, ok: bool, error: str, now: float, latency_m
                 "last_ok": now,
                 "latency_ms": latency_ms,
                 "fails": 0,
-                "restarts": restarts,
+                "restarts": [],
+                "restart_blocked": False,
             }
         )
         return current
