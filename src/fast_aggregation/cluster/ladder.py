@@ -7,6 +7,7 @@ from __future__ import annotations
 
 DEFAULT_MIN_CTX = 4096
 KV_ORDER = ("f16", "q8_0", "q4_0")
+AUTO_KV = ("f16", "q8_0")
 KV_FACTOR = {"f16": 1.0, "q8_0": 0.5, "q4_0": 0.25}
 
 
@@ -46,14 +47,15 @@ def walk_ladder(
     if fits(cache, ctx, cpu_layers):
         return {"cache_type": cache, "ctx_size": ctx, "cpu_layers": cpu_layers, "steps": [], "confirm": None, "fits": True}
 
-    index = KV_ORDER.index(cache)
-    while index + 1 < len(KV_ORDER):
-        index += 1
-        cache = KV_ORDER[index]
-        reason = f"Не хватает видеопамяти, KV переключён на {cache}"
-        steps.append({"kind": "kv", "cache_type": cache, "ctx_size": ctx, "reason": reason})
-        if fits(cache, ctx, cpu_layers):
-            return {"cache_type": cache, "ctx_size": ctx, "cpu_layers": cpu_layers, "steps": steps, "confirm": None, "fits": True}
+    if cache in AUTO_KV:
+        index = AUTO_KV.index(cache)
+        while index + 1 < len(AUTO_KV):
+            index += 1
+            cache = AUTO_KV[index]
+            reason = f"Не хватает видеопамяти, KV переключён на {cache}"
+            steps.append({"kind": "kv", "cache_type": cache, "ctx_size": ctx, "reason": reason})
+            if fits(cache, ctx, cpu_layers):
+                return {"cache_type": cache, "ctx_size": ctx, "cpu_layers": cpu_layers, "steps": steps, "confirm": None, "fits": True}
 
     while ctx > floor:
         nxt = max(floor, ctx // 2)
@@ -73,12 +75,22 @@ def walk_ladder(
         if fits(cache, ctx, True):
             return {"cache_type": cache, "ctx_size": ctx, "cpu_layers": True, "steps": steps, "confirm": None, "fits": True}
 
-    confirm = {
-        "kind": "confirm",
-        "reason": (
+    proposed = "q4_0" if cache != "q4_0" else cache
+    if cache != "q4_0":
+        reason = (
+            "Дальше только KV q4_0, контекст ниже минимума клиента, эксперты MoE на CPU или другая модель. "
+            "Нужно подтверждение."
+        )
+    else:
+        reason = (
             "Дальше только контекст ниже минимума клиента, эксперты MoE на CPU или другая модель. "
             "Нужно подтверждение."
-        ),
+        )
+    confirm = {
+        "kind": "confirm",
+        "cache_type": proposed,
+        "ctx_size": ctx,
+        "reason": reason,
     }
     return {
         "cache_type": cache,

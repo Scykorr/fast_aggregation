@@ -1465,6 +1465,9 @@ class CoordinatorService:
         self._watch_history = history[-20:]
         if attempt > 3 or "llama-server" not in dead or not self._launch:
             return
+        if self._work_busy():
+            self._defer_model_change()
+            return
         launch = dict(self._launch)
         self._spawn("llm-restart", lambda: self._restart_llm(launch, reason="llama-server остановился"))
 
@@ -2044,11 +2047,11 @@ class CoordinatorService:
                 public["check"] = public_check(None)
             return public
         if row.get("state") == "absent":
-            public["check"] = public_check(row)
+            public["check"] = self._shown_check(public, public_check(row))
             public["available"] = False
             public["error"] = None
             return public
-        shown = public_check(row)
+        shown = self._shown_check(public, public_check(row))
         launch_error = str(public.get("error") or "")
         probe_error = str(shown.get("error") or "")
         if launch_error and (not probe_error or "не размещена" in probe_error):
@@ -2236,7 +2239,7 @@ class CoordinatorService:
                 current = mark_restart(current, moment)
                 log.info("Роль %s отправлена на перезапуск, попыток за окно: %s", key, len(current.get("restarts") or []))
             checks[key] = current
-        self._role_checks = checks
+        self._role_checks = self._heal_role_checks(checks)
         return checks
 
     def _promote_role(self, key: str) -> None:
@@ -2253,18 +2256,20 @@ class CoordinatorService:
                 self._save_persisted()
 
     def _restart_allowed(self, key: str, current: dict, moment: float) -> bool:
+        if key == "llm" and self._work_busy():
+            self._defer_model_change()
+            return False
         if key != "llm":
             return True
-        engine = self.engine
-        dead = engine is None or not engine.running()
-        if not dead and self._work_busy():
-            return False
         started = float(current.get("fail_at") or moment)
         if moment - started < 30:
             return False
         return True
 
     def _restart_checked_role(self, key: str) -> None:
+        if key == "llm" and self._work_busy():
+            self._defer_model_change()
+            return
         if key == "llm":
             launch = dict(getattr(self, "_persisted_llm", None) or self._launch or {})
             if not launch.get("model_path") and not launch.get("hf_repo"):
@@ -2329,7 +2334,7 @@ class CoordinatorService:
     def _probe_rerank(self) -> tuple[bool, str, float | None]:
         return self._probe_aux("rerank", {"query": "ping", "documents": ["a", "b"]}, "rerank")
 
-    def _probe_aux(self, role: str, payload: dict, kind: str) -> tuple[bool, str, float | None]:
+    def _probe_aux(self, role: str, payload: dict, kind: str, *, timeout: float | None = None) -> tuple[bool, str, float | None]:
         from fast_aggregation.api.bridge import CompatError, _call_role
 
         started = time.perf_counter()
@@ -2337,7 +2342,8 @@ class CoordinatorService:
             spec = (getattr(self, "_roles", {}) or {}).get(role) or {}
             from fast_aggregation.cluster.roles import role_on_cpu
 
-            timeout = 90 if role_on_cpu(spec) else 20
+            if timeout is None:
+                timeout = 90 if role_on_cpu(spec) else 20
             data = _call_role(self, role, payload, kind, timeout=timeout, allow_starting=True)
         except CompatError as exc:
             return False, str(exc.detail), None
@@ -2734,6 +2740,12 @@ class CoordinatorService:
             active = self.active_model()
             same = bool(model_path and active and active.get("path") == model_path)
             was_running = self.phase == "running"
+            if self._work_busy() and (was_running or restart):
+                self._defer_model_change()
+                raise FastAggError(self._role_banner)
+            credit_mb = 0.0
+            if was_running and self.engine is not None and self.engine.running():
+                credit_mb = self._running_gpu_credit()
             if was_running and restart:
                 try:
                     self._project_fit(
@@ -2762,7 +2774,7 @@ class CoordinatorService:
             self._started_remote = []
             self._set_deploy("check", "Проверка сборки", 0)
             try:
-                fitted = self._fit_before_launch(model_path, cache_type, ctx_size, allow_cpu, reserve_mb)
+                fitted = self._fit_before_launch(model_path, cache_type, ctx_size, allow_cpu, reserve_mb, credit_mb=credit_mb)
                 if fitted.get("deferred"):
                     raise FastAggError(str(fitted["reason"]))
                 cache_type = str(fitted["cache_type"])
@@ -2930,6 +2942,7 @@ class CoordinatorService:
                     self._activate_replicas(str(model_path), need, int(ctx_size or 4096))
                     self.phase = "running"
                     self._commit_llm()
+                    self._reprobe_kept_roles()
                     self._set_deploy("ready", "Реплики готовы", 100)
                     return self.state()
                 self._set_deploy("rpc", "Запуск RPC на узлах", 0, nodes=[])
@@ -2999,6 +3012,7 @@ class CoordinatorService:
                             self._watch_banner = ""
                             self._llm_restore_error = None
                             self._commit_llm()
+                            self._reprobe_kept_roles()
                             self._set_deploy("ready", self._moe_note, 100)
                             self.schedule_bench()
                             return self.state()
@@ -3016,10 +3030,16 @@ class CoordinatorService:
                 self._llm_restore_error = None
                 self._archive_recovery()
                 self._commit_llm()
+                self._reprobe_kept_roles()
                 self._set_deploy("ready", "Готово", 100)
                 self.schedule_bench()
                 return self.state()
             except Exception as exc:
+                if self._work_busy() and was_running and self.engine is not None and self.engine.running():
+                    self.phase = "running"
+                    self.error = None
+                    self._defer_model_change()
+                    raise FastAggError(self._role_banner) from exc
                 if was_running and restart and self.phase == "starting" and self.engine is not None and self.engine.running():
                     self.phase = "running"
                     self.error = None
@@ -3082,6 +3102,9 @@ class CoordinatorService:
         from fast_aggregation.cluster.fit import estimate_need
         from fast_aggregation.cluster.v11 import append_audit, can_overlap
 
+        if self._work_busy():
+            self._defer_model_change()
+            raise FastAggError(self._role_banner)
         previous = (self.active_model() or {}).get("name") or "текущей"
         launch = dict(self._launch or {})
         moe_on = self._moe_flag(moe, model_path)
@@ -3214,7 +3237,10 @@ class CoordinatorService:
         if run is not None:
             run.cancel()
         self._stop_processes(keep_aux=keep_aux)
-        self._mark_roles_stopped()
+        if keep_aux:
+            self._keep_aux_roles()
+        else:
+            self._mark_roles_stopped()
         why = reason or ("перезапуск модели" if keep_launch else "остановка кластера")
         who = actor or "система"
         self._stop_reason = f"{who}: {why}"
@@ -5504,6 +5530,9 @@ class CoordinatorService:
         return True
 
     def _restart_llm(self, launch: dict, reason: str) -> None:
+        if self._work_busy():
+            self._defer_model_change()
+            return
         try:
             self.start_cluster(
                 model_path=launch.get("model_path"),
@@ -5527,6 +5556,12 @@ class CoordinatorService:
                 disable_thinking=bool(launch.get("disable_thinking")),
             )
         except FastAggError as exc:
+            if "отложен" in str(exc):
+                self._role_banner = str(exc)
+                if self.engine is not None and self.engine.running() and self.phase != "running":
+                    self.phase = "running"
+                    self.error = None
+                return
             self.phase = "error"
             self.error = f"{reason}. {exc}"
             self._watch_banner = self.error
@@ -5559,12 +5594,93 @@ class CoordinatorService:
             self._save_persisted()
 
     def _work_busy(self) -> bool:
+        if int(getattr(self, "_chat_active", 0) or 0) > 0:
+            return True
         try:
-            if int(self.generation_queue().active or 0) > 0:
+            if self.generation_queue().busy:
                 return True
         except Exception:
             pass
         return time.time() < float(getattr(self, "_run_until", 0) or 0)
+
+    def _defer_model_change(self) -> None:
+        text = "Идёт генерация, перезапуск модели отложен"
+        self._deferred_step = {"reason": text}
+        self._role_banner = text
+
+    def _keep_aux_roles(self) -> None:
+        """Перезапуск LLM не трогает роли на других узлах и локальные aux."""
+
+        roles = getattr(self, "_roles", {}) or {}
+        for spec in roles.values():
+            if spec.get("status") == "stopped" and (spec.get("host") or spec.get("bound_port") or spec.get("port")):
+                spec["status"] = "assigned"
+                spec["state"] = "assigned"
+        self._role_checks = self._heal_role_checks(getattr(self, "_role_checks", {}) or {})
+
+    def _heal_role_checks(self, checks: dict) -> dict:
+        healed = dict(checks or {})
+        for key, spec in (getattr(self, "_roles", {}) or {}).items():
+            row = healed.get(key)
+            if not isinstance(row, dict):
+                continue
+            if spec.get("status") != "stopped" and row.get("detail") == "остановлена":
+                row = dict(row)
+                row["detail"] = "проверяем…"
+                row["state"] = "checking"
+                row["error"] = ""
+                healed[key] = row
+        return healed
+
+    def _shown_check(self, public: dict, shown: dict) -> dict:
+        if public.get("status") != "stopped" and shown.get("detail") == "остановлена":
+            shown = dict(shown)
+            shown["detail"] = "проверяем…"
+            shown["state"] = "checking"
+            shown["error"] = ""
+        return shown
+
+    def _reprobe_kept_roles(self) -> None:
+        """После перезапуска модели сразу вернуть живые роли в up по их порту."""
+
+        checks = dict(getattr(self, "_role_checks", {}) or {})
+        payloads = {
+            "embedding": ({"input": ["ping"]}, "embeddings"),
+            "rerank": ({"query": "ping", "documents": ["a"]}, "rerank"),
+        }
+        for key, (payload, kind) in payloads.items():
+            spec = (getattr(self, "_roles", {}) or {}).get(key) or {}
+            host = str(spec.get("host") or "")
+            port = int(spec.get("bound_port") or spec.get("port") or 0)
+            if not host or port <= 0:
+                continue
+            if spec.get("status") == "stopped":
+                spec["status"] = "assigned"
+                spec["state"] = "assigned"
+            try:
+                ok, error, latency = self._probe_aux(key, payload, kind, timeout=3)
+            except Exception as exc:
+                ok, error, latency = False, str(exc), None
+            if ok:
+                self._promote_role(key)
+                checks[key] = {
+                    "state": "ok",
+                    "error": "",
+                    "detail": "роль отвечает",
+                    "last_ok": time.time(),
+                    "latency_ms": latency,
+                    "fails": 0,
+                    "restarts": [],
+                    "restart_blocked": False,
+                }
+            else:
+                row = dict(checks.get(key) or {})
+                if spec.get("status") != "stopped" and row.get("detail") == "остановлена":
+                    row["state"] = "checking"
+                    row["detail"] = "проверяем…"
+                    row["error"] = ""
+                    checks[key] = row
+        self._role_checks = self._heal_role_checks(checks)
 
     def set_requirements(self, min_ctx: int) -> dict:
         value = max(256, int(min_ctx or 4096))
@@ -5591,6 +5707,9 @@ class CoordinatorService:
         pending = getattr(self, "_pending_confirm", None)
         if not pending:
             raise FastAggError("Нет шага, который ждёт подтверждения")
+        if self._work_busy():
+            self._defer_model_change()
+            raise FastAggError(self._role_banner)
         self._allow_below_min = True
         self._pending_confirm = None
         self._role_banner = ""
@@ -5601,11 +5720,11 @@ class CoordinatorService:
         return self.start_cluster(
             model_path=launch.get("model_path") or pending.get("model_path"),
             hf_repo=launch.get("hf_repo"),
-            ctx_size=max(256, int(self._min_ctx or 4096) // 2),
+            ctx_size=int(pending.get("ctx_size") or launch.get("ctx_size") or self._client_min_ctx()),
             parallel=1,
             allow_cpu=True,
             reserve_mb=int(launch.get("reserve_mb") or 512),
-            cache_type=str(pending.get("cache_type") or "q4_0"),
+            cache_type=str(pending.get("cache_type") or launch.get("cache_type") or "f16"),
             placement=str(launch.get("placement") or "auto"),
             moe=bool(launch.get("moe")),
         )
@@ -5613,10 +5732,11 @@ class CoordinatorService:
     def _client_min_ctx(self) -> int:
         return max(256, int(getattr(self, "_min_ctx", 4096) or 4096))
 
-    def _fit_before_launch(self, model_path, cache_type, ctx_size, allow_cpu, reserve_mb) -> dict:
+    def _fit_before_launch(self, model_path, cache_type, ctx_size, allow_cpu, reserve_mb, credit_mb: float = 0) -> dict:
         from fast_aggregation.cluster.ladder import walk_ladder
 
         free, ram, weight, kv = self._fit_budget(model_path, ctx_size, reserve_mb)
+        free += max(0.0, float(credit_mb or 0))
         if free <= 0 and ram <= 0:
             from fast_aggregation.cluster.v11 import choose_parallel
 
@@ -5656,7 +5776,13 @@ class CoordinatorService:
         for step in form["steps"]:
             self._record_fit_step(step["reason"])
         if form.get("confirm") and not getattr(self, "_allow_below_min", False):
-            self._pending_confirm = {"cache_type": form["cache_type"], "model_path": model_path, "reason": form["confirm"]["reason"]}
+            proposed = form["confirm"]
+            self._pending_confirm = {
+                "cache_type": proposed.get("cache_type") or form["cache_type"],
+                "ctx_size": int(proposed.get("ctx_size") or form["ctx_size"]),
+                "model_path": model_path,
+                "reason": proposed["reason"],
+            }
             self._role_banner = form["confirm"]["reason"] + " Нажмите «Подтвердить деградацию»."
             from fast_aggregation.cluster.v11 import append_audit
 
@@ -6212,6 +6338,9 @@ class CoordinatorService:
         """Один перезапуск, если из плана пропал чужой узел. Роли и свой узел модель не гасят."""
 
         if getattr(self, "_degrade_once", False) or self.phase != "running":
+            return
+        if self._work_busy():
+            self._defer_model_change()
             return
         reasons = self._confirmed_shed()
         if not reasons:

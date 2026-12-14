@@ -127,6 +127,7 @@
   "Запустить": "Start",
   "Запустить ещё одну": "Start another",
   "Идёт замер. Пока он не кончится, чат его отменит.": "A measurement is running. Chat will cancel it when you send a message.",
+  "Идёт генерация, перезапуск модели отложен": "A generation is in progress, the model restart is deferred",
   "Имя": "Name",
   "Инструменты": "Tools",
   "Интеграции": "Integrations",
