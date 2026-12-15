@@ -145,27 +145,35 @@ def vpn_port_message(port: int) -> str:
     )
 
 
-def exclusive_bind_free(port: int, host: str = "0.0.0.0") -> bool:
+def exclusive_bind_free(port: int, host: str = "0.0.0.0", *, attempts: int = 4, pause: float = 0.15) -> bool:
     """Порт свободен, если его можно занять эксклюзивно.
 
     На Windows обычный bind с SO_REUSEADDR не видит чужой llama-server на том же порту.
+    TIME_WAIT после только что закрытого сокета пробуем несколько раз и только потом сдаёмся.
     """
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
-        if exclusive is not None:
-            try:
-                sock.setsockopt(socket.SOL_SOCKET, exclusive, 1)
-            except OSError:
-                pass
-        sock.bind((host or "0.0.0.0", int(port)))
-    except OSError:
-        return False
-    else:
-        return True
-    finally:
-        sock.close()
+    import time
+
+    for attempt in range(max(1, int(attempts))):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if exclusive is not None:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+                except OSError:
+                    pass
+            sock.bind((host or "0.0.0.0", int(port)))
+        except OSError:
+            if attempt + 1 < attempts:
+                time.sleep(pause)
+                continue
+            return False
+        else:
+            return True
+        finally:
+            sock.close()
+    return False
 
 
 def _bindable(port: int, host: str, probe) -> bool:

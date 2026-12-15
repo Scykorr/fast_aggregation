@@ -139,7 +139,8 @@ class NodeService:
                 try:
                     self.refresh_resources()
                     self.ensure_rpc_once()
-                    self.supervise_once()
+                    if not callable(getattr(self, "_supervisor_delegate", None)):
+                        self.supervise_once()
                 except Exception as exc:
                     self.rpc_error = str(exc)
                     self._touch_announce()
@@ -266,7 +267,11 @@ class NodeService:
         return rows
 
     def supervise_once(self) -> dict:
-        from fast_aggregation.runtime.supervisor import reconcile_processes, snapshot_processes
+        delegate = getattr(self, "_supervisor_delegate", None)
+        if callable(delegate):
+            return delegate()
+        from fast_aggregation.cluster.v11 import append_audit
+        from fast_aggregation.runtime.supervisor import reconcile_processes, snapshot_processes, supervisor_mode
 
         snapshot = getattr(self, "_process_snapshot", None)
         seen = snapshot() if callable(snapshot) else snapshot_processes()
@@ -276,7 +281,9 @@ class NodeService:
             seen,
             roots=[self.settings.data_dir / "runtimes"],
             serving_pids={int(row["pid"]) for row in expected if row.get("role") == "rpc"},
-            busy_pids=set(),
+            known_pids={int(row["pid"]) for row in expected},
+            parent_pid=os.getpid(),
+            mode=supervisor_mode(getattr(self, "_supervisor_mode", None)),
         )
         kill = getattr(self, "_process_kill", None)
         if kill is None:
@@ -290,6 +297,12 @@ class NodeService:
                 kill(int(stop["pid"]))
             except Exception:
                 continue
+            append_audit(
+                self.settings.data_dir,
+                "process",
+                f"pid {stop['pid']} порт {stop['port']}: {stop['reason']}",
+                "система",
+            )
         self._process_rows = result["rows"]
         if result["stops"]:
             self._process_banner = "Убраны лишние процессы: " + ", ".join(

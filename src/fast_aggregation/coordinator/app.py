@@ -679,6 +679,13 @@ def create_coordinator_app(
         append_audit(service.data_dir, "settings", "замер сети")
         return {"rows": rows}
 
+    @app.post("/api/supervisor")
+    def supervisor_mode(body: dict) -> dict:
+        try:
+            return service.set_supervisor_mode(str((body or {}).get("mode") or "duplicate"))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/roles/restart")
     def restart_role(body: dict) -> dict:
         try:

@@ -64,6 +64,8 @@ class CoordinatorService:
         self.release = release
         self.engine_port = engine_port
         self.node = node
+        if node is not None:
+            node._supervisor_delegate = self.supervise_once
         self.client = client or HttpNodeClient(token=token)
         self.background = background
         self._process_factory = process_factory or _default_process
@@ -3314,6 +3316,7 @@ class CoordinatorService:
         plan = self.plan.to_dict() if self.plan else None
         return {
             "phase": self.phase,
+            "supervisor": self.supervisor_mode(),
             "error": self.error,
             "stop_reason": getattr(self, "_stop_reason", "") or "",
             "role_banner": getattr(self, "_role_banner", "") or "",
@@ -4717,6 +4720,7 @@ class CoordinatorService:
             "profile": getattr(self, "_profile", None),
             "autostart": bool(getattr(self, "_autostart", True)),
             "requirements": {"min_ctx": int(getattr(self, "_min_ctx", 4096) or 4096)},
+            "supervisor": self.supervisor_mode(),
             "ports": {"engine": int(getattr(self, "_saved_engine_port", 0) or self.engine_port)},
             "embedding": _persisted_role(roles.get("embedding")),
             "rerank": _persisted_role(roles.get("rerank")),
@@ -4759,6 +4763,8 @@ class CoordinatorService:
         requirements = payload.get("requirements") if isinstance(payload.get("requirements"), dict) else {}
         if requirements.get("min_ctx"):
             self._min_ctx = int(requirements["min_ctx"])
+        if payload.get("supervisor"):
+            self._supervisor_mode = str(payload.get("supervisor"))
         ports = payload.get("ports") if isinstance(payload.get("ports"), dict) else {}
         if ports.get("engine"):
             self._saved_engine_port = int(ports["engine"])
@@ -6229,6 +6235,23 @@ class CoordinatorService:
             except Exception:
                 log.exception("Надзор процессов")
 
+    def supervisor_mode(self) -> str:
+        import os
+
+        from fast_aggregation.runtime.supervisor import supervisor_mode as resolve
+
+        env = os.environ.get("FASTAGG_SUPERVISOR", "").strip()
+        if env:
+            return resolve(env)
+        return resolve(getattr(self, "_supervisor_mode", None) or "duplicate")
+
+    def set_supervisor_mode(self, mode: str) -> dict:
+        from fast_aggregation.runtime.supervisor import supervisor_mode as resolve
+
+        self._supervisor_mode = resolve(mode)
+        self._save_persisted()
+        return {"supervisor": self._supervisor_mode}
+
     def _expected_processes(self) -> list[dict]:
         import os
 
@@ -6239,7 +6262,7 @@ class CoordinatorService:
             if port:
                 rows.append({"role": "agent", "pid": own, "port": int(port)})
         engine = self.engine
-        if engine is not None and engine.running() and engine.pid():
+        if engine is not None and engine.pid() and (engine.running() or self.phase in {"starting", "running"}):
             port = int(getattr(self, "_traffic_port", 0) or 0) or int(self.engine_port or 0)
             rows.append({"role": "llm", "pid": int(engine.pid()), "port": port})
         node = self.node
@@ -6261,7 +6284,7 @@ class CoordinatorService:
 
         from fast_aggregation.cluster.v11 import append_audit
         from fast_aggregation.runtime.processes import kill_process_tree
-        from fast_aggregation.runtime.supervisor import reconcile_processes, snapshot_processes
+        from fast_aggregation.runtime.supervisor import reconcile_processes, snapshot_processes, supervisor_mode
 
         snapshot = getattr(self, "_process_snapshot", None)
         seen = snapshot() if callable(snapshot) else snapshot_processes()
@@ -6271,10 +6294,22 @@ class CoordinatorService:
             roots.append(self.node.settings.data_dir / "runtimes")
         serving: set[int] = set()
         engine = self.engine
-        if engine is not None and engine.running() and engine.pid() and self.phase == "running":
+        if engine is not None and engine.pid() and engine.running():
             serving.add(int(engine.pid()))
         busy = set(serving) if self._work_busy() else set()
-        result = reconcile_processes(expected, seen, roots=roots, serving_pids=serving, busy_pids=busy)
+        stage = str((self.deploy or {}).get("stage") or "")
+        launching = self.phase in {"starting", "stopping"} or stage in {"check", "rpc", "unpack", "load", "switch"}
+        result = reconcile_processes(
+            expected,
+            seen,
+            roots=roots,
+            serving_pids=serving,
+            busy_pids=busy,
+            known_pids=self._live_pids(),
+            parent_pid=os.getpid(),
+            launching=launching,
+            mode=self.supervisor_mode(),
+        )
         kill = getattr(self, "_process_kill", None) or kill_process_tree
         for stop in result["stops"]:
             if int(stop["pid"]) == os.getpid():

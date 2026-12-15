@@ -196,6 +196,7 @@
     <div id="nodes" class="panel">
       <section>
         <h2>Узлы</h2>
+        <label>Надзор процессов <select id="supervisor-mode"><option value="duplicate">только явные дубли</option><option value="off">выключен</option><option value="enforce">снимать и старые осиротевшие</option></select></label>
         <div id="nodes-error" class="bad"></div>
         <div id="node-table">Загрузка…</div>
         <form id="manual">
@@ -778,6 +779,8 @@
         </tr>`;
       }).join("");
       $("#node-table").innerHTML = rows ? `<table><thead><tr><th>Узел</th><th>CPU / ОЗУ</th><th>GPU</th><th>Состояние</th><th>Сеть</th><th></th><th></th></tr></thead><tbody>${rows}</tbody></table>` : "<p class='muted'>Узлов нет.</p>";
+      const supervisor = $("#supervisor-mode");
+      if (supervisor && document.activeElement !== supervisor) supervisor.value = state.supervisor || "duplicate";
     }
 
     function renderReplicas() {
@@ -2106,6 +2109,11 @@
       if (box) box.textContent = data.detail || ("Ошибка " + response.status);
       refresh();
     }
+    const supervisorMode = $("#supervisor-mode");
+    if (supervisorMode) supervisorMode.onchange = async () => {
+      await fetch("/api/supervisor", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({mode: supervisorMode.value})});
+      refresh();
+    };
     const restartEmbed = $("#role-restart-embed");
     if (restartEmbed) restartEmbed.onclick = () => restartRole("embedding");
     const restartRerank = $("#role-restart-rerank");

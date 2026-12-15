@@ -375,7 +375,7 @@ def test_supervisor_cleans_duplicates_and_keeps_the_serving_llama(tmp_path: Path
     ]
     result = reconcile_processes(expected, seen, roots=[root], serving_pids={10}, busy_pids={10})
     stopped = {item["pid"] for item in result["stops"]}
-    assert stopped == {11, 12, 21, 30, 40}
+    assert stopped == {11, 21, 40}
     assert 10 not in stopped and 20 not in stopped and 99 not in stopped and 41 not in stopped
     roles = {item["pid"]: item["status"] for item in result["rows"]}
     assert roles[10] == "expected"
@@ -391,7 +391,7 @@ def test_supervisor_cleans_duplicates_and_keeps_the_serving_llama(tmp_path: Path
     service._process_snapshot = lambda: seen
     service.supervise_once()
     assert 10 not in killed and 99 not in killed
-    assert 11 in killed and 12 in killed
+    assert 11 in killed and 12 not in killed
     assert any(row.get("local") or row.get("processes") for row in service.listed_nodes()) or service._process_rows
     assert any(item["pid"] == 10 and item["status"] == "expected" for item in service._process_rows)
     page = Path("src/fast_aggregation/web/index.html").read_text(encoding="utf-8")

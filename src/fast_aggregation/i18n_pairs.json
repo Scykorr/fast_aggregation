@@ -533,6 +533,10 @@
   "MoE найден, выгрузка экспертов выключена.": "MoE was found, expert offload is off.",
   "Одна машина быстрее для одного диалога. Разрез нужен, когда модель не влезает в одну карту. Копии дают больше одновременных запросов; пока поднимается одна копия, если файл модели есть только на координаторе.": "One machine is faster for a single chat. A split is for a model that does not fit on one card. Copies serve more people at once; one copy comes up first if the file exists only on the coordinator.",
   "\\n\\nответ оборван: не хватило контекста": "The answer was cut off: the context ran out",
+  "Надзор процессов": "Process supervisor",
+  "только явные дубли": "clear duplicates only",
+  "выключен": "off",
+  "снимать и старые осиротевшие": "also stop old orphans",
   "лишний": "extra",
   "ожидаемый": "expected",
   "Убраны лишние процессы": "Extra processes were stopped"
