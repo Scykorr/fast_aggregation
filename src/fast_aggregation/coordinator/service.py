@@ -224,6 +224,13 @@ class CoordinatorService:
                 row["processes"] = list(getattr(self, "_process_rows", []) or [])
                 row["process_banner"] = getattr(self, "_process_banner", "") or ""
                 row["local"] = True
+            extra = (getattr(self, "_net_notes", {}) or {}).get(node_id) or {}
+            if extra:
+                row["link_mbps"] = extra.get("link_mbps")
+                row["health_ms"] = extra.get("health_ms")
+                ping = extra.get("ping") or {}
+                row["ping_ms"] = ping.get("ms")
+                row["ping_detail"] = ping.get("detail") or ""
         return rows
 
     def apply_payload(self, payload: dict, *, manual: bool) -> None:
@@ -2432,6 +2439,115 @@ class CoordinatorService:
         latency = (time.perf_counter() - started) * 1000
         return True, "", latency
 
+    def _refresh_cluster_probes(self) -> None:
+        """Редкие чтения: ping и процессы видеокарты. Замер скачивания сюда не входит."""
+
+        from fast_aggregation.cluster.netwatch import ping_host, route_to
+
+        notes = getattr(self, "_net_notes", None)
+        if not isinstance(notes, dict):
+            notes = {}
+            self._net_notes = notes
+        for node in self.registry.cluster_nodes():
+            if not node.host:
+                continue
+            current = dict(notes.get(node.node_id) or {})
+            route = route_to(node.host) if not self._is_self_node(node) else {"ip": "127.0.0.1", "adapter": "loopback", "link_mbps": None}
+            current.update(route)
+            if self._is_self_node(node):
+                current["ping"] = {"available": False, "detail": "это эта машина", "ms": None, "loss": None}
+            else:
+                current["ping"] = ping_host(node.host)
+                if current["ping"].get("available") and current["ping"].get("ms") is not None:
+                    self.registry.upsert_details(node.node_id, rtt_ms=float(current["ping"]["ms"]), seen=False)
+                elif current["ping"].get("detail") == "ping недоступен":
+                    self.registry.upsert_details(node.node_id, reset_rtt=True, seen=False)
+            current["gpu_apps"] = self._gpu_apps_for(node)
+            notes[node.node_id] = current
+
+    def _gpu_apps_for(self, node) -> list[dict]:
+        if self._is_self_node(node):
+            from fast_aggregation.cluster.netwatch import parse_nvidia_apps
+
+            try:
+                import subprocess
+
+                completed = subprocess.run(
+                    ["nvidia-smi", "--query-compute-apps=pid,process_name,used_gpu_memory", "--format=csv,noheader,nounits"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return []
+            return parse_nvidia_apps((completed.stdout or "") + "\n" + (completed.stderr or ""))
+        method = getattr(self.client, "gpu_apps", None)
+        if method is None or not node.http_port:
+            return []
+        try:
+            payload = method(node.host, int(node.http_port))
+        except Exception:
+            return []
+        return list((payload or {}).get("apps") or []) if isinstance(payload, dict) else []
+
+    def cluster_view(self) -> dict:
+        launch = self._launch or {}
+        model = self.active_model() or {}
+        notes = getattr(self, "_net_notes", {}) or {}
+        nodes = []
+        for node in self.listed_nodes():
+            extra = dict(notes.get(str(node.get("node_id") or "")) or {})
+            gpus = []
+            resources = node.get("resources") or {}
+            for gpu in resources.get("gpus") or []:
+                total = gpu.get("vram_total_mb")
+                free = gpu.get("vram_free_mb")
+                used = (total - free) if total is not None and free is not None else None
+                gpus.append({"name": gpu.get("name"), "used_mb": used, "free_mb": free, "total_mb": total})
+            nodes.append(
+                {
+                    "name": node.get("name"),
+                    "node_id": node.get("node_id"),
+                    "version": node.get("version"),
+                    "host": node.get("host"),
+                    "adapter": extra.get("adapter") or "",
+                    "route_ip": extra.get("ip") or "",
+                    "link_mbps": extra.get("link_mbps"),
+                    "ping": extra.get("ping") or {"available": False, "detail": "ping недоступен", "ms": None, "loss": None},
+                    "download_mbps": node.get("bandwidth_mbps"),
+                    "health_ms": extra.get("health_ms"),
+                    "gpus": gpus,
+                    "gpu_apps": extra.get("gpu_apps") or [],
+                }
+            )
+        roles = {}
+        for key in ("embedding", "rerank"):
+            spec = (getattr(self, "_roles", {}) or {}).get(key) or {}
+            roles[key] = {
+                "node": spec.get("node_label") or spec.get("node_id") or "",
+                "device": spec.get("device") or spec.get("placement") or "",
+                "state": spec.get("status") or spec.get("state") or "",
+                "port": spec.get("bound_port") or spec.get("port"),
+            }
+        devices = []
+        if self.plan is not None:
+            devices = [{"name": device.node_name, "share": device.share} for device in self.plan.devices]
+        return {
+            "version": full_version(),
+            "nodes": nodes,
+            "llm": {
+                "name": model.get("name") or "",
+                "nodes": devices,
+                "requested_ctx": model.get("requested_ctx"),
+                "ctx": model.get("ctx"),
+                "per_request": model.get("per_request"),
+                "parallel": model.get("parallel") or 1,
+                "note": model.get("ctx_note") or "",
+            },
+            "roles": roles,
+        }
+
     def measure_links(self) -> list[dict]:
         rows = []
         seen = dict(getattr(self, "_link_seen", {}) or {})
@@ -2814,11 +2930,15 @@ class CoordinatorService:
             self._started_remote = []
             self._set_deploy("check", "Проверка сборки", 0)
             try:
+                self._requested_ctx = int(ctx_size or 0)
                 fitted = self._fit_before_launch(model_path, cache_type, ctx_size, allow_cpu, reserve_mb, credit_mb=credit_mb)
                 if fitted.get("deferred"):
                     raise FastAggError(str(fitted["reason"]))
                 cache_type = str(fitted["cache_type"])
                 ctx_size = int(fitted["ctx_size"])
+                self._ctx_reason = str(fitted.get("ctx_reason") or "")
+                if self._requested_ctx and ctx_size < self._requested_ctx and not self._ctx_reason:
+                    self._ctx_reason = f"Контекст снижен с {self._requested_ctx} до {ctx_size}, потому что модель не влезла в память"
                 if fitted.get("cpu_layers"):
                     allow_cpu = True
                 parallel = int(fitted["parallel"])
@@ -2894,6 +3014,8 @@ class CoordinatorService:
                     "model_path": model_path,
                     "hf_repo": hf_repo,
                     "ctx_size": ctx_size,
+                    "requested_ctx": int(getattr(self, "_requested_ctx", 0) or ctx_size or 0),
+                    "ctx_reason": str(getattr(self, "_ctx_reason", "") or ""),
                     "parallel": parallel,
                     "allow_cpu": allow_cpu,
                     "reserve_mb": reserve_mb,
@@ -3116,6 +3238,10 @@ class CoordinatorService:
             "name": name,
             "path": path,
             "ctx": launch.get("ctx_size"),
+            "requested_ctx": launch.get("requested_ctx") or launch.get("ctx_size"),
+            "parallel": int(launch.get("parallel") or 1),
+            "per_request": max(1, int(launch.get("ctx_size") or 0) // max(1, int(launch.get("parallel") or 1))) if launch.get("ctx_size") else None,
+            "ctx_note": launch.get("ctx_reason") or "",
             "cache_type": launch.get("cache_type") or "f16",
             "placement": launch.get("placement") or "auto",
             "running": True,
@@ -3317,6 +3443,7 @@ class CoordinatorService:
         return {
             "phase": self.phase,
             "supervisor": self.supervisor_mode(),
+            "cluster": self.cluster_view(),
             "error": self.error,
             "stop_reason": getattr(self, "_stop_reason", "") or "",
             "role_banner": getattr(self, "_role_banner", "") or "",
@@ -3442,6 +3569,24 @@ class CoordinatorService:
         write_state(self.data_dir, state)
         return {"directories": state["models_dirs"], "download": str(target)}
 
+    def _max_local_context(self, item: dict, ctx: int, reserve_mb: int) -> int:
+        from fast_aggregation.cluster.netwatch import fitting_context
+
+        weight = float(item.get("weight_mib") or 0)
+        kv = float(item.get("kv_mib") or 0)
+        usable = 0.0
+        for node in self.registry.cluster_nodes():
+            resources = node.resources
+            if resources is None:
+                continue
+            for gpu in resources.gpus:
+                if gpu.vram_free_mb:
+                    usable += float(gpu.vram_free_mb)
+        usable = max(0.0, usable - float(reserve_mb or 0)) + float(self._running_gpu_credit() or 0)
+        if weight <= 0 or usable <= 0:
+            return int(ctx) if item.get("fits") else 0
+        return fitting_context(weight, kv, int(ctx or 0), usable)
+
     def _local_fit_rows(self, ctx: int, allow_cpu: bool, reserve_mb: int) -> list[dict]:
         rows = []
         for item in self.list_local_models(ctx, allow_cpu, reserve_mb):
@@ -3450,7 +3595,7 @@ class CoordinatorService:
                     "label": item.get("name") or "GGUF",
                     "fits": bool(item.get("fits")),
                     "need_mib": item.get("need_mib"),
-                    "max_context": ctx if item.get("fits") else 0,
+                    "max_context": self._max_local_context(item, ctx, reserve_mb),
                     "tokens_per_second": None,
                     "local": True,
                     "size_mib": item.get("size_mib"),
@@ -5867,11 +6012,16 @@ class CoordinatorService:
             }
         from fast_aggregation.cluster.v11 import choose_parallel
 
-        picked = choose_parallel(int(free), int(form["ctx_size"]), 0, self._client_min_ctx())
+        picked = choose_parallel(int(free), int(form["ctx_size"]), 0, max(int(form["ctx_size"]), self._client_min_ctx()))
+        note = ""
+        for step in form.get("steps") or []:
+            if step.get("kind") == "ctx":
+                note = str(step.get("reason") or "")
         return {
             "deferred": False,
             "cache_type": form["cache_type"],
             "ctx_size": int(picked["ctx"]),
+            "ctx_reason": note,
             "cpu_layers": form["cpu_layers"],
             "parallel": int(picked["parallel"]),
         }
@@ -6465,8 +6615,8 @@ class CoordinatorService:
             self._poll_ticks += 1
             self.reconcile_adapter()
             measurer = getattr(self.client, "measure", None)
-            busy = self.phase in {"starting", "stopping"} or self.generation_queue().busy
-            if measurer and self._poll_ticks % 5 == 0 and not busy:
+            busy = self.phase in {"starting", "stopping"} or self.generation_queue().busy or str((self.deploy or {}).get("stage") or "") in {"load", "rpc", "unpack"}
+            if measurer and self._poll_ticks % 20 == 0 and not busy:
                 try:
                     sample = measurer(node.host, node.http_port)
                     from fast_aggregation.cluster.launch_extras import median_mbps
@@ -6478,14 +6628,24 @@ class CoordinatorService:
                     series = list(bucket.get(node.node_id) or [])
                     series.append(float(sample["bandwidth_mbps"]))
                     bucket[node.node_id] = series[-7:]
+                    notes = getattr(self, "_net_notes", None)
+                    if not isinstance(notes, dict):
+                        notes = {}
+                        self._net_notes = notes
+                    current = dict(notes.get(node.node_id) or {})
+                    current["health_ms"] = sample.get("health_ms")
+                    current["download_mbps"] = median_mbps(bucket[node.node_id])
+                    notes[node.node_id] = current
                     self.registry.upsert_details(
                         node.node_id,
-                        rtt_ms=float(sample["rtt_ms"]),
                         bandwidth_mbps=median_mbps(bucket[node.node_id]),
                         seen=False,
                     )
                 except (FastAggError, OSError, TypeError, KeyError):
                     pass
+        if time.time() - float(getattr(self, "_status_probe_at", 0) or 0) >= 12 and self.phase not in {"starting", "stopping"}:
+            self._status_probe_at = time.time()
+            self._spawn("cluster-status", self._refresh_cluster_probes)
         self._note_stable_running()
         self._spawn("aux", self.reconcile_aux)
         if self._degrade_pending():

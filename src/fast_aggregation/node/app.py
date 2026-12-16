@@ -144,7 +144,8 @@ def create_node_app(
     def hello() -> dict:
         from fast_aggregation.node.pairing import hardware_summary
 
-        service.refresh_resources()
+        if getattr(service, "resources", None) is None:
+            service.refresh_resources()
         body = service.describe()
         body["paired"] = bool(auth.get("token"))
         body["role"] = "node"
@@ -219,13 +220,33 @@ def create_node_app(
         service.refresh_resources()
         return service.describe()
 
+    @app.get("/v1/gpu")
+    def gpu(request: Request) -> dict:
+        guard(request)
+        from fast_aggregation.cluster.netwatch import parse_nvidia_apps
+
+        try:
+            import subprocess
+
+            completed = subprocess.run(
+                ["nvidia-smi", "--query-compute-apps=pid,process_name,used_gpu_memory", "--format=csv,noheader,nounits"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            text = (completed.stdout or "") + "\n" + (completed.stderr or "")
+        except (OSError, subprocess.TimeoutExpired):
+            text = ""
+        return {"apps": parse_nvidia_apps(text)}
+
     @app.get("/v1/bench")
     def bench(request: Request, nbytes: int = 262144) -> Response:
         guard(request)
         raw = request.query_params.get("bytes")
         if raw is not None:
             nbytes = int(raw)
-        size = max(1, min(int(nbytes), 8 * 1024 * 1024))
+        size = max(1, min(int(nbytes), 32 * 1024 * 1024))
         return Response(content=b"\0" * size, media_type="application/octet-stream")
 
     @app.get("/v1/logs")

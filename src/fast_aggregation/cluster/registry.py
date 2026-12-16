@@ -185,6 +185,7 @@ class NodeRegistry:
         last_error: str | None = None,
         manual: bool | None = None,
         rtt_ms: float | None = None,
+        reset_rtt: bool = False,
         bandwidth_mbps: float | None = None,
         limits: NodeLimits | None = None,
         paired: bool | None = None,
@@ -239,6 +240,8 @@ class NodeRegistry:
                 current.manual = manual
             if rtt_ms is not None:
                 current.rtt_ms = rtt_ms
+            elif reset_rtt:
+                current.rtt_ms = None
             if bandwidth_mbps is not None:
                 current.bandwidth_mbps = bandwidth_mbps
             if limits is not None:

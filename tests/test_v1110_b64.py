@@ -31,7 +31,7 @@ def test_min_ctx_from_the_client_is_kept_or_asks_confirmation():
 
 def test_parallel_never_cuts_the_client_context():
     wide = choose_parallel(16000, 8192, min_ctx=4096)
-    assert wide["parallel"] == 2
+    assert wide["parallel"] == 1
     assert wide["ctx"] == 8192
     tight = choose_parallel(3500, 8192, min_ctx=8192)
     assert tight["parallel"] == 1

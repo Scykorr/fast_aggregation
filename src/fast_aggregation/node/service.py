@@ -80,7 +80,9 @@ class NodeService:
         except Exception:
             pass
 
-    def refresh_resources(self) -> MachineResources:
+    def refresh_resources(self, *, force: bool = False) -> MachineResources:
+        if not force and time.time() - float(getattr(self, "_resources_at", 0) or 0) < 12 and getattr(self, "resources", None) is not None:
+            return self.resources
         try:
             if self._prober is not None:
                 resources = self._prober()
@@ -95,6 +97,7 @@ class NodeService:
             return self.resources
         apply_vram_override(resources, self.settings.vram_override_mb)
         self.resources = resources
+        self._resources_at = time.time()
         self.probe_error = _probe_error(resources)
         self._touch_announce()
         return resources

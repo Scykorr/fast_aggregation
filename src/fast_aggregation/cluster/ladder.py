@@ -66,7 +66,8 @@ def walk_ladder(
         reason = f"Не хватает видеопамяти, контекст снижен до {ctx}"
         steps.append({"kind": "ctx", "cache_type": cache, "ctx_size": ctx, "reason": reason})
         if fits(cache, ctx, cpu_layers):
-            return {"cache_type": cache, "ctx_size": ctx, "cpu_layers": cpu_layers, "steps": steps, "confirm": None, "fits": True}
+            reason = steps[-1]["reason"] if steps else ""
+            return {"cache_type": cache, "ctx_size": ctx, "cpu_layers": cpu_layers, "steps": steps, "confirm": None, "fits": True, "reason": reason}
 
     if not cpu_layers:
         cpu_layers = True
@@ -103,10 +104,16 @@ def walk_ladder(
 
 
 def choose_parallel(free_mb: int, ctx: int, waiting: int = 0, min_ctx: int = DEFAULT_MIN_CTX) -> dict:
-    """Слотов столько, сколько не режет контекст клиента. Минимум один."""
+    """Один слот на запрошенный контекст.
 
-    floor = max(256, int(min_ctx or DEFAULT_MIN_CTX))
-    total = max(floor, int(ctx or floor))
+    У llama-server --ctx-size общий на все --parallel слоты. Второй слот при 8192
+    оставляет запросу 4096, поэтому слот добавляется только если каждому достаётся
+    не меньше запрошенного контекста.
+    """
+
+    requested = max(256, int(ctx or min_ctx or DEFAULT_MIN_CTX))
+    floor = max(requested, int(min_ctx or DEFAULT_MIN_CTX))
+    total = max(floor, requested)
     room = int(free_mb or 0)
     slots = 1
     if room >= 12000:

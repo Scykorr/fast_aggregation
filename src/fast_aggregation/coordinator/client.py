@@ -166,6 +166,9 @@ class HttpNodeClient:
     def start_replica(self, host: str, port: int, payload: dict) -> dict:
         return self._request_path("POST", host, port, "/v1/replica/start", timeout=120, json=payload)
 
+    def gpu_apps(self, host: str, port: int) -> dict:
+        return self._request_path("GET", host, port, "/v1/gpu", timeout=4)
+
     def measure(self, host: str, port: int) -> dict[str, float]:
         scheme = self._schemes.get((host, port), self.scheme or "http")
         verify = False if scheme == "http" else self.verify
@@ -174,16 +177,16 @@ class HttpNodeClient:
         rtt_ms = (time.perf_counter() - started) * 1000
         started = time.perf_counter()
         response = httpx.get(
-            f"{scheme}://{host}:{port}/v1/bench?bytes=524288",
+            f"{scheme}://{host}:{port}/v1/bench?bytes=33554432",
             headers=self._headers(),
-            timeout=10,
+            timeout=20,
             verify=verify,
             trust_env=False,
         )
         response.raise_for_status()
         elapsed = max(time.perf_counter() - started, 1e-6)
         return {
-            "rtt_ms": round(rtt_ms, 2),
+            "health_ms": round(rtt_ms, 2),
             "bandwidth_mbps": round(megabits_per_second(len(response.content), elapsed), 2),
         }
 
