@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from fast_aggregation.constants import DEFAULT_VRAM_RESERVE_MB
@@ -27,6 +27,8 @@ class ManualNodeBody(BaseModel):
 
 class RolePrepareBody(BaseModel):
     role: str = Field(min_length=1)
+    node_id: str = ""
+    device: str = ""
 
 
 class AdapterBody(BaseModel):
@@ -54,6 +56,7 @@ class StartBody(BaseModel):
     jinja: bool = False
     moe: bool | None = None
     tune: bool = False
+    disable_thinking: bool = False
 
 
 class PairBody(BaseModel):
@@ -324,7 +327,21 @@ def create_coordinator_app(
     @app.post("/api/roles/prepare")
     def role_prepare(body: RolePrepareBody) -> dict:
         try:
-            return service.prepare_role(body.role)
+            return service.prepare_role(body.role, body.node_id or None, body.device)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/fit/confirm")
+    def confirm_fit() -> dict:
+        try:
+            return service.confirm_fit()
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/roles/move")
+    def role_move(body: RolePrepareBody) -> dict:
+        try:
+            return service.move_role_to_coordinator(body.role)
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -662,6 +679,13 @@ def create_coordinator_app(
         append_audit(service.data_dir, "settings", "замер сети")
         return {"rows": rows}
 
+    @app.post("/api/supervisor")
+    def supervisor_mode(body: dict) -> dict:
+        try:
+            return service.set_supervisor_mode(str((body or {}).get("mode") or "duplicate"))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/roles/restart")
     def restart_role(body: dict) -> dict:
         try:
@@ -815,6 +839,10 @@ def create_coordinator_app(
             return service.wake_node(str(body.get("node_id") or ""))
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/diagnostics/text")
+    def diagnostics_text() -> PlainTextResponse:
+        return PlainTextResponse(service.diagnostics_text())
 
     @app.get("/api/diagnostics")
     def diagnostics() -> Response:
@@ -1059,6 +1087,7 @@ def create_coordinator_app(
                 jinja=bool(body.jinja),
                 moe=body.moe,
                 tune=bool(body.tune),
+                disable_thinking=bool(body.disable_thinking),
             )
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1068,13 +1097,22 @@ def create_coordinator_app(
         if not body.model_path:
             raise HTTPException(status_code=400, detail="Нужен путь к GGUF")
         try:
-            return service.switch_model(body.model_path)
+            return service.switch_model(
+                body.model_path,
+                ctx_size=body.ctx_size,
+                cache_type=body.cache_type,
+                placement=body.placement,
+                moe=body.moe,
+                allow_cpu=body.allow_cpu,
+                reserve_mb=body.reserve_mb,
+                disable_thinking=body.disable_thinking,
+            )
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/cluster/stop")
     def stop_cluster() -> dict:
-        return service.stop_cluster()
+        return service.stop_cluster(reason="Остановить всё", actor="пользователь")
 
     @app.post("/api/cluster/shutdown")
     def shutdown_cluster() -> dict:

@@ -126,6 +126,11 @@ def start_model_slot(service, name: str, path: str) -> dict:
     if mmproj:
         argv.extend(["--mmproj", mmproj])
     log_path = service.data_dir / "logs" / f"slot-{port}.log"
+    if hasattr(service, "supervise_once"):
+        try:
+            service.supervise_once()
+        except Exception:
+            pass
     process = service._process_factory(argv, binary.parent if binary.parent.exists() else None, log_path)
     try:
         process.start()

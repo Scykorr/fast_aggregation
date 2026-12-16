@@ -71,6 +71,19 @@ def node_transfer_rows(
                 }
             )
             continue
+        if goal <= 0:
+            rows.append(
+                {
+                    "name": name,
+                    "percent": 0,
+                    "done_mib": 0,
+                    "goal_mib": 0,
+                    "cache_hit": False,
+                    "eta_sec": None,
+                    "status": "на этой машине",
+                }
+            )
+            continue
         done = max(0.0, sent_bytes) * share
         percent = min(99, int(done / goal * 100)) if goal else 0
         remaining = max(0.0, goal - done)

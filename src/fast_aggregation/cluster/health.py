@@ -108,9 +108,16 @@ def compute_factor(backend: str, resources: MachineResources) -> float:
     return base
 
 
-def shed_reasons(plan: PlacementPlan, nodes: list[ClusterNode]) -> list[tuple[str, str]]:
-    """Узлы, которые надо вынуть из уже запущенного кластера."""
+def shed_reasons(
+    plan: PlacementPlan,
+    nodes: list[ClusterNode],
+    *,
+    local_id: str = "",
+    local_names: set[str] | None = None,
+) -> list[tuple[str, str]]:
+    """Узлы плана, которые надо вынуть. Свой узел координатора сюда не входит: он жив, пока жив процесс."""
 
+    names = {item.lower() for item in (local_names or set()) if item}
     by_id = {node.node_id: node for node in nodes}
     reasons: list[tuple[str, str]] = []
     seen: set[str] = set()
@@ -118,6 +125,10 @@ def shed_reasons(plan: PlacementPlan, nodes: list[ClusterNode]) -> list[tuple[st
         if device.node_id in seen:
             continue
         seen.add(device.node_id)
+        if local_id and device.node_id == local_id:
+            continue
+        if device.node_id.lower() in names or (device.node_name or "").lower() in names:
+            continue
         node = by_id.get(device.node_id)
         if node is None or not node.online:
             reasons.append((device.node_id, f"{device.node_name} недоступен"))

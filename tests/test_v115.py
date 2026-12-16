@@ -46,20 +46,21 @@ def test_restart_preflight_keeps_the_running_model(tmp_path: Path):
     assert service._moe_flag(None, str(model)) is True
 
 
-def test_post_update_does_not_retry_https(tmp_path: Path):
+def test_post_to_a_node_retries_the_other_scheme(tmp_path: Path):
     del tmp_path
-    client = HttpNodeClient()
+    client = HttpNodeClient(scheme="https")
     seen = []
 
     def call(scheme, host, port, method, path, timeout, json=None):
         del host, port, method, path, timeout, json
         seen.append(scheme)
-        raise FastAggError("Нет связи с узлом http://10.32.237.73:47000/v1/program/update: WRONG_VERSION_NUMBER")
+        if scheme == "http":
+            raise FastAggError("Нет связи с узлом http://10.32.237.25:18090/v1/aux/start: Server disconnected")
+        return {"ok": True}
 
     client._call = call
-    with pytest.raises(FastAggError, match="WRONG_VERSION_NUMBER"):
-        client._request_path("POST", "10.32.237.73", 47000, "/v1/program/update", 1, json={"url": "x"})
-    assert seen == ["http"]
+    assert client._request_path("POST", "10.32.237.25", 18090, "/v1/aux/start", 1, json={"role": "embedding"})["ok"] is True
+    assert seen[0] == "https" or "https" in seen
 
 
 def test_predict_is_capped_and_median_is_stable():

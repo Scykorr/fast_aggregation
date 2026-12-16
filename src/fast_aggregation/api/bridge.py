@@ -70,6 +70,45 @@ class ServiceBridge:
             raise CompatError(503, f"llama-server ответил {response.status_code}")
         return [str(response.json().get("content") or "")]
 
+    def complete_chat(self, messages: list, *, temperature, num_predict: int, stop) -> list[str]:
+        """Qwen3: /no_think в тексте и enable_thinking=false в шаблоне, иначе первый токен ждёт рассуждение."""
+
+        prepared = []
+        marked = False
+        for item in messages:
+            if not isinstance(item, dict):
+                continue
+            row = dict(item)
+            if not marked and row.get("role") == "user":
+                content = row.get("content") or ""
+                if isinstance(content, str) and not content.lstrip().startswith("/no_think"):
+                    row["content"] = "/no_think\n" + content
+                marked = True
+            prepared.append(row)
+        payload: dict = {
+            "messages": prepared,
+            "temperature": 0 if temperature is None else temperature,
+            "max_tokens": num_predict,
+            "stream": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        if stop:
+            payload["stop"] = stop if isinstance(stop, list) else [stop]
+        try:
+            response = httpx.post(
+                f"http://127.0.0.1:{self.service.engine_port}/v1/chat/completions",
+                json=payload,
+                timeout=300,
+            )
+        except httpx.HTTPError as exc:
+            raise CompatError(503, f"llama-server недоступен: {exc}") from exc
+        if response.status_code >= 400:
+            raise CompatError(503, f"llama-server ответил {response.status_code}")
+        data = response.json()
+        choices = data.get("choices") or []
+        message = (choices[0].get("message") or {}) if choices else {}
+        return [str(message.get("content") or "")]
+
     def embed(self, texts: list[str]) -> list[list[float]]:
         return _proxy_role(self.service, "embedding", {"input": texts}, "embeddings")
 
@@ -130,26 +169,48 @@ def _role_not_ready(service, role: str) -> str:
     return str(row.get("error") or row.get("detail") or "Роль не готова")
 
 
-def _call_role(service, role: str, payload: dict, kind: str, *, timeout: float = 8):
+def _role_node_name(spec: dict, host: str) -> str:
+    label = str(spec.get("node_label") or "")
+    if "·" in label:
+        return label.split("·", 1)[0].strip() or host
+    return label or host
+
+
+def _role_port_error(spec: dict, host: str, port: int, *, filtered: bool) -> CompatError:
+    name = _role_node_name(spec, host)
+    if filtered:
+        return CompatError(503, f"порт {port} закрыт брандмауэром на узле {name}")
+    return CompatError(503, f"Порт роли {port} на узле {name} не слушает процесс")
+
+
+def _call_role(service, role: str, payload: dict, kind: str, *, timeout: float = 8, allow_starting: bool = False):
     """Прямой запрос к llama-server роли, без проверки «уже живая»."""
 
     spec = (getattr(service, "_roles", {}) or {}).get(role)
-    if not spec or spec.get("status") != "up":
+    status = str((spec or {}).get("status") or "")
+    allowed = {"up"} | ({"assigned", "starting", "replacing"} if allow_starting else set())
+    if not spec or status not in allowed:
         raise CompatError(503, f"Роль {role} не размещена или узел недоступен")
     host = str(spec.get("host") or "127.0.0.1")
-    port = int(spec.get("port") or 0)
-    node = getattr(service, "node", None)
-    if node is not None and str(spec.get("node_id") or "") == node.settings.node_id:
-        host = "127.0.0.1"
+    port = int(spec.get("bound_port") or spec.get("port") or 0)
+    loopback = getattr(service, "loopback_for_role", None)
+    if loopback:
+        forced = loopback(spec)
+        if forced:
+            host = forced
     url = f"http://{host}:{port}/v1/{'embeddings' if kind == 'embeddings' else 'rerank'}"
     try:
         response = httpx.post(url, json=payload, timeout=timeout, trust_env=False)
+    except httpx.ConnectTimeout as exc:
+        raise _role_port_error(spec, host, port, filtered=True) from exc
     except httpx.HTTPError as exc:
-        label = spec.get("node_label") or host
         text = str(exc)
+        if "10061" in text or "connection refused" in text.lower():
+            raise _role_port_error(spec, host, port, filtered=False) from exc
         if "timed out" in text.lower() or "10060" in text or "Timeout" in text:
-            raise CompatError(503, f"Узел {label}:{port} не отвечает (таймаут)") from exc
-        raise CompatError(503, f"Узел {label}:{port} не отвечает: {text}") from exc
+            raise _role_port_error(spec, host, port, filtered=True) from exc
+        name = _role_node_name(spec, host)
+        raise CompatError(503, f"Порт роли {port} на узле {name} не отвечает: {text}") from exc
     if response.status_code >= 400:
         raise CompatError(503, f"Узел роли {role} ответил {response.status_code}: {response.text.strip()[:300]}")
     data = response.json()
@@ -165,7 +226,10 @@ def _proxy_role(service, role: str, payload: dict, kind: str):
     reason = _role_not_ready(service, role)
     if reason:
         raise CompatError(503, reason)
-    return _call_role(service, role, payload, kind, timeout=30)
+    from fast_aggregation.cluster.roles import role_on_cpu
+
+    timeout = 120 if role_on_cpu(spec) else 45
+    return _call_role(service, role, payload, kind, timeout=timeout)
 
 
 def candidates_for(service, *, device: str = "auto") -> list[AuxCandidate]:
