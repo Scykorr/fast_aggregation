@@ -221,6 +221,21 @@ def test_tune_parallel_keeps_requested_slot_context():
     assert wide["ctx"] // wide["parallel"] >= 4096
 
 
+def test_stop_does_not_kill_a_foreign_llama_server(tmp_path: Path, monkeypatch):
+    service = CoordinatorService(registry=NodeRegistry(ttl=60), data_dir=tmp_path, node=None, background=False)
+    foreign = tmp_path / "foreign" / "llama-server"
+    killed: list[int] = []
+    monkeypatch.setattr(
+        "fast_aggregation.runtime.supervisor.snapshot_processes",
+        lambda: [{"pid": 77, "exe": str(foreign), "argv": ["llama-server", "--port", "18080"], "ports": [18080]}],
+    )
+    monkeypatch.setattr(service, "_pid_is_our_llama", lambda pid: False)
+    monkeypatch.setattr("fast_aggregation.coordinator.service.kill_process_tree", lambda pid: killed.append(pid))
+    service.engine_port = 18080
+    service._reap_engine_leftovers(keep_aux=False)
+    assert killed == []
+
+
 def test_tune_branch_passes_the_requested_floor():
     source = inspect.getsource(module.CoordinatorService._start_cluster_once)
     assert "choose_parallel(" in source

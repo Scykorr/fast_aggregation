@@ -3545,14 +3545,29 @@ class CoordinatorService:
             disable_thinking=bool(launch.get("disable_thinking") if disable_thinking is None else disable_thinking),
         )
 
+    def _path_under(self, path: Path, root: Path) -> bool:
+        try:
+            path.resolve().relative_to(root.resolve())
+            return True
+        except (OSError, ValueError):
+            return False
+
     def _pid_is_our_llama(self, pid: int) -> bool:
         if not pid_alive(int(pid)):
             return False
         try:
             import psutil
 
-            name = Path(psutil.Process(int(pid)).name() or "").name.lower()
-            return name in {"llama-server", "llama-server.exe"}
+            live = psutil.Process(int(pid))
+            name = Path(live.name() or "").name.lower()
+            if name not in {"llama-server", "llama-server.exe"}:
+                return False
+            exe = Path(live.exe() or "")
+            roots = [self.data_dir / "runtimes"]
+            node_data = getattr(getattr(self.node, "settings", None), "data_dir", None) if self.node is not None else None
+            if node_data:
+                roots.append(Path(node_data) / "runtimes")
+            return any(self._path_under(exe, root) for root in roots)
         except Exception:
             return False
 
@@ -6715,6 +6730,10 @@ class CoordinatorService:
         engine_ports = {int(self.engine_port or 0), int(self.engine_port or 0) + 100, int(getattr(self, "_traffic_port", 0) or 0)}
         engine_ports.discard(0)
         last = getattr(self, "_last_engine_pid", None)
+        roots = [self.data_dir / "runtimes"]
+        node_data = getattr(getattr(node, "settings", None), "data_dir", None) if node is not None else None
+        if node_data:
+            roots.append(Path(node_data) / "runtimes")
         seen = []
         try:
             seen = snapshot_processes()
@@ -6725,8 +6744,11 @@ class CoordinatorService:
             pid = int(item.get("pid") or 0)
             if pid <= 0 or pid in protected:
                 continue
-            name = Path(str(item.get("exe") or "")).name.lower()
+            exe = Path(str(item.get("exe") or ""))
+            name = exe.name.lower()
             if name not in {"llama-server", "llama-server.exe"}:
+                continue
+            if not any(self._path_under(exe, root) for root in roots):
                 continue
             argv = [str(part) for part in (item.get("argv") or [])]
             blob = " ".join(argv).lower()
@@ -6740,8 +6762,9 @@ class CoordinatorService:
         if not seen:
             try:
                 for pid, exe in process_executables():
-                    if Path(exe).name.lower() in {"llama-server", "llama-server.exe"} and pid not in protected:
-                        if last and int(pid) == int(last):
+                    path = Path(exe)
+                    if path.name.lower() in {"llama-server", "llama-server.exe"} and pid not in protected:
+                        if last and int(pid) == int(last) and any(self._path_under(path, root) for root in roots):
                             targets.add(int(pid))
             except Exception:
                 pass
