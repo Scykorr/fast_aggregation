@@ -1579,7 +1579,7 @@
       if (box) { box.hidden = false; box.textContent = "Запуск…"; }
       const job = $("#model-job");
       const switching = state.active_model && state.active_model.running && state.active_model.path && state.active_model.path !== path;
-      if (job) job.textContent = switching ? "Переключение…" : "Запуск…";
+      if (job) job.textContent = switching ? "Перезапуск с остановкой текущей модели…" : "Запуск…";
       const ctxValue = ($("#ctx-preset") && $("#ctx-preset").value === "auto") ? 0 : (Number($("#ctx").value) || 4096);
       const response = await fetch(switching ? "/api/cluster/switch" : "/api/cluster/start", {
         method: "POST",

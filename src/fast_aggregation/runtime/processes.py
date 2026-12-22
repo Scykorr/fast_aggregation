@@ -84,33 +84,39 @@ class ManagedProcess:
             try:
                 proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                kill_process_tree(proc.pid)
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                proc.wait(timeout=3)
+                self._force_end(proc)
+        if proc.poll() is None:
+            self._force_end(proc)
         if self._thread is not None:
             self._thread.join(timeout=2)
-        self._proc = None
+        if proc.poll() is not None:
+            self._proc = None
 
     def kill(self) -> None:
         proc = self._proc
         if proc is None:
             return
         if proc.poll() is None:
-            kill_process_tree(proc.pid)
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                pass
+            self._force_end(proc)
         if self._thread is not None:
             self._thread.join(timeout=2)
-        self._proc = None
+        if proc.poll() is not None:
+            self._proc = None
+
+    def _force_end(self, proc: subprocess.Popen[str]) -> None:
+        kill_process_tree(proc.pid)
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            kill_process_tree(proc.pid)
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
 
     def tail(self, limit: int = 80) -> list[str]:
         with self._lock:
@@ -132,6 +138,25 @@ class ManagedProcess:
             handle.flush()
 
 
+def pid_alive(pid: int) -> bool:
+    """Жив ли процесс. На Windows одного кода выхода мало: проверяем сам pid."""
+
+    if int(pid or 0) <= 0:
+        return False
+    try:
+        import psutil
+
+        proc = psutil.Process(int(pid))
+        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+    except Exception:
+        pass
+    try:
+        os.kill(int(pid), 0)
+    except OSError:
+        return False
+    return True
+
+
 def kill_process_tree(pid: int) -> None:
     """Гасит процесс и его потомков. psutil может не увидеть уже завершившийся pid."""
 
@@ -140,16 +165,22 @@ def kill_process_tree(pid: int) -> None:
     try:
         proc = psutil.Process(pid)
     except psutil.Error:
-        return
-    for child in proc.children(recursive=True):
+        proc = None
+    if proc is not None:
+        for child in proc.children(recursive=True):
+            try:
+                child.kill()
+            except psutil.Error:
+                continue
         try:
-            child.kill()
+            proc.kill()
         except psutil.Error:
-            continue
-    try:
-        proc.kill()
-    except psutil.Error:
-        return
+            pass
+    if pid_alive(pid):
+        try:
+            os.kill(int(pid), 9)
+        except OSError:
+            pass
 
 
 KILL_ON_JOB_CLOSE = 0x2000
@@ -318,7 +349,10 @@ def reap_orphaned_servers(
             root,
         )
         stopper(int(pid))
-        stopped.append(int(pid))
+        if kill is None and pid_alive(int(pid)):
+            kill_process_tree(int(pid))
+        if kill is not None or not pid_alive(int(pid)):
+            stopped.append(int(pid))
     return stopped
 
 

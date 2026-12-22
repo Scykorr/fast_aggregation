@@ -196,6 +196,7 @@ def create_compat_app(
         merged = {
             "model": body.get("model"),
             "prompt": _messages_to_prompt(messages),
+            "messages": messages,
             "stream": bool(body.get("stream")),
             "options": {
                 "temperature": body.get("temperature"),
@@ -206,7 +207,6 @@ def create_compat_app(
             "think": body.get("think"),
         }
         if _api_thinking_disabled(bridge) and body.get("think") is not True:
-            merged["messages"] = messages
             merged["thinking_off"] = True
         return _generate(merged, gate, bridge, chat=True)
 
@@ -303,22 +303,29 @@ def _generate(body: dict, gate: GenerationQueue, bridge: Any, *, chat: bool):
             prompt = "/no_think\n" + prompt
         num_predict = _cap_predict(int(num_predict or 256), int(bridge.cluster_ctx() or effective or 4096), prompt)
         system = str(body.get("system") or "")
-        pieces = list(
-            bridge.complete_chat(
-                list(body.get("messages") or []),
-                temperature=temperature,
-                num_predict=int(num_predict or 256),
-                stop=stop,
+        messages = list(body.get("messages") or [])
+        use_chat = bool(chat and messages and hasattr(bridge, "complete_chat"))
+        disable_thinking = bool(body.get("thinking_off") or think is not True or _api_thinking_disabled(bridge))
+        if use_chat:
+            pieces = list(
+                bridge.complete_chat(
+                    messages,
+                    temperature=temperature,
+                    num_predict=int(num_predict or 256),
+                    stop=stop,
+                    disable_thinking=disable_thinking,
+                )
             )
-            if body.get("thinking_off") and body.get("messages") and hasattr(bridge, "complete_chat")
-            else bridge.complete(
-                prompt,
-                system=system,
-                temperature=temperature,
-                num_predict=int(num_predict or 256),
-                stop=stop,
+        else:
+            pieces = list(
+                bridge.complete(
+                    prompt,
+                    system=system,
+                    temperature=temperature,
+                    num_predict=int(num_predict or 256),
+                    stop=stop,
+                )
             )
-        )
         text = strip_think("".join(pieces), think if isinstance(think, bool) else None)
         if body.get("stream"):
             payload = ollama_ndjson([text] if text else pieces, model, effective_ctx=effective, clamped=clamped)

@@ -19,7 +19,18 @@ class ServiceBridge:
         return self.service.phase == "running"
 
     def cluster_ctx(self) -> int:
-        return int((self.service._launch or {}).get("ctx_size") or 4096)
+        slot = getattr(self.service, "slot_context", None)
+        if callable(slot):
+            try:
+                return max(1, int(slot()))
+            except (TypeError, ValueError):
+                pass
+        launch = self.service._launch or {}
+        total = int(launch.get("ctx_size") or 4096)
+        parallel = max(1, int(launch.get("parallel") or 1))
+        if parallel > 1:
+            return max(1, total // parallel)
+        return total
 
     def primary_name(self) -> str:
         path = (self.service._launch or {}).get("model_path") or ""
@@ -70,8 +81,8 @@ class ServiceBridge:
             raise CompatError(503, f"llama-server ответил {response.status_code}")
         return [str(response.json().get("content") or "")]
 
-    def complete_chat(self, messages: list, *, temperature, num_predict: int, stop) -> list[str]:
-        """Qwen3: /no_think в тексте и enable_thinking=false в шаблоне, иначе первый токен ждёт рассуждение."""
+    def complete_chat(self, messages: list, *, temperature, num_predict: int, stop, disable_thinking: bool = True) -> list[str]:
+        """Отдаёт messages в /v1/chat/completions, чтобы llama-server применил jinja-шаблон."""
 
         prepared = []
         marked = False
@@ -79,7 +90,7 @@ class ServiceBridge:
             if not isinstance(item, dict):
                 continue
             row = dict(item)
-            if not marked and row.get("role") == "user":
+            if disable_thinking and not marked and row.get("role") == "user":
                 content = row.get("content") or ""
                 if isinstance(content, str) and not content.lstrip().startswith("/no_think"):
                     row["content"] = "/no_think\n" + content
@@ -90,8 +101,9 @@ class ServiceBridge:
             "temperature": 0 if temperature is None else temperature,
             "max_tokens": num_predict,
             "stream": False,
-            "chat_template_kwargs": {"enable_thinking": False},
         }
+        if disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         if stop:
             payload["stop"] = stop if isinstance(stop, list) else [stop]
         try:
@@ -148,6 +160,8 @@ class ServiceBridge:
             "recovery": self.service.recovery_view() if hasattr(self.service, "recovery_view") else [],
             "replicas": view.get("replicas") or [],
             "link": getattr(self.service, "_link_mode", "lan"),
+            "effective_ctx": self.cluster_ctx(),
+            "context_length": self.cluster_ctx(),
         }
 
     def pull_hf(self, name: str) -> str:

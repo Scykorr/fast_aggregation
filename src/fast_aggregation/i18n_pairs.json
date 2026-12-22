@@ -14,6 +14,8 @@
   "Галочка выключена: модель думает, как сейчас, первый токен может идти 30–46 с. Галочка включена: в запросы API добавляется /no_think и enable_thinking=false, первый токен обычно 4–7 с.": "Off: the model thinks as it does now, and the first token can take 30–46 s. On: API requests get /no_think and enable_thinking=false, so the first token is usually 4–7 s.",
   "Диагностика скопирована и скачана": "Diagnostics copied and downloaded",
   "Переключение…": "Switching…",
+  "Перезапуск с остановкой текущей модели…": "Restarting after stopping the current model…",
+  "Перезапуск с остановкой текущей модели": "Restart after stopping the current model",
   "Скопировать диагностику": "Copy diagnostics",
   "авто": "auto",
   ". Порт модели:": ". Model port:",
@@ -553,5 +555,6 @@
   "снимать и старые осиротевшие": "also stop old orphans",
   "лишний": "extra",
   "ожидаемый": "expected",
-  "Убраны лишние процессы": "Extra processes were stopped"
+  "Убраны лишние процессы": "Extra processes were stopped",
+  "Перезапуск с остановкой текущей модели. RPC и видеопамять освобождаются перед новой загрузкой.": "Restart after stopping the current model. RPC and GPU memory are released before the new load."
 }

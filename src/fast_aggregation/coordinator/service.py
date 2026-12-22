@@ -31,7 +31,7 @@ from fast_aggregation.node.service import NodeService
 from fast_aggregation.resources.probe import normalize_arch
 from fast_aggregation.runtime.commands import llama_server_argv, preview_command
 from fast_aggregation.runtime.downloads import ensure_runtime, executable, missing_runtime_message, required_runtime_names
-from fast_aggregation.runtime.processes import ManagedProcess, reap_orphaned_servers
+from fast_aggregation.runtime.processes import ManagedProcess, kill_process_tree, pid_alive, reap_orphaned_servers
 from fast_aggregation.runtime.releases import engine_backend
 
 log = logging.getLogger("fast_aggregation")
@@ -2623,7 +2623,7 @@ class CoordinatorService:
 
     def integration_view(self) -> dict:
         roles = getattr(self, "_roles", {}) or {}
-        ctx = int((self._launch or {}).get("ctx_size") or 4096)
+        ctx = self.slot_context()
         model = ""
         if self._launch and self._launch.get("model_path"):
             model = Path(str(self._launch["model_path"])).name
@@ -3081,9 +3081,20 @@ class CoordinatorService:
                 if tune:
                     plan.warnings.extend(apply_tuned_weights(plan))
                     free = min((device.memory_mb for device in plan.devices), default=0)
-                    picked = choose_parallel(free, int(ctx_size or 4096), self.generation_queue().snapshot().get("waiting", 0))
-                    self._launch["parallel"] = picked["parallel"]
-                    self._launch["ctx_size"] = picked["ctx"]
+                    requested = int(getattr(self, "_requested_ctx", 0) or ctx_size or 4096)
+                    floor = max(requested, int(ctx_size or 0), self._client_min_ctx())
+                    picked = choose_parallel(
+                        free,
+                        int(ctx_size or 4096),
+                        self.generation_queue().snapshot().get("waiting", 0),
+                        floor,
+                    )
+                    slots = max(1, int(picked["parallel"] or 1))
+                    total = max(int(picked["ctx"] or ctx_size or 4096), floor)
+                    if slots > 1 and total // slots < floor:
+                        slots = 1
+                    self._launch["parallel"] = slots
+                    self._launch["ctx_size"] = total
                     self._launch["cache_reuse"] = choose_cache_reuse(free)
                     plan.warnings.append(picked["detail"])
                 if not self._launch.get("slot_save_path") and model_path:
@@ -3240,7 +3251,7 @@ class CoordinatorService:
             "ctx": launch.get("ctx_size"),
             "requested_ctx": launch.get("requested_ctx") or launch.get("ctx_size"),
             "parallel": int(launch.get("parallel") or 1),
-            "per_request": max(1, int(launch.get("ctx_size") or 0) // max(1, int(launch.get("parallel") or 1))) if launch.get("ctx_size") else None,
+            "per_request": self.slot_context() if launch.get("ctx_size") else None,
             "ctx_note": launch.get("ctx_reason") or "",
             "cache_type": launch.get("cache_type") or "f16",
             "placement": launch.get("placement") or "auto",
@@ -3285,14 +3296,20 @@ class CoordinatorService:
             need = estimate_need(model_path, ctx_size=ctx, parallel=1, cache=cache)
         except (OSError, ValueError):
             need = None
-        if self.phase == "running" and self.plan is not None and can_overlap(self.plan.devices, need.total_mb if need else None):
+        need_mb = need.total_mb if need else None
+        live_ok = (
+            self.phase == "running"
+            and self.plan is not None
+            and not self._switch_needs_cold(need_mb)
+            and can_overlap(self.plan.devices, need_mb)
+        )
+        if live_ok:
             try:
                 return self._swap_live(model_path, launch)
-            except FastAggError:
-                raise
             except Exception as exc:
                 append_audit(self.data_dir, "model", f"Бесшовное переключение не удалось: {exc}")
-                raise FastAggError(f"Новая модель не поднялась, старая остаётся: {exc}") from exc
+        previous_launch = dict(launch)
+        previous_path = str(previous_launch.get("model_path") or "")
         if self.phase == "running":
             try:
                 self._project_fit(
@@ -3300,31 +3317,57 @@ class CoordinatorService:
                     ctx_size=ctx,
                     parallel=int(launch.get("parallel") or 1),
                     allow_cpu=bool(launch.get("allow_cpu") if allow_cpu is None else allow_cpu),
-                    reserve_mb=int(launch.get("reserve_mb") if reserve_mb is None else reserve_mb),
+                    reserve_mb=int((launch.get("reserve_mb") if reserve_mb is None else reserve_mb) or 512),
                     placement=place,
                     moe_on=moe_on,
                     cache=cache,
                 )
             except FastAggError as exc:
                 raise FastAggError(f"Переключение не начато, работающая модель на месте. {exc}") from exc
-            self._swap_note = "Две копии не помещаются. Переключение с короткой паузой, слабые узлы в этом не участвуют."
-            self.stop_cluster(keep_launch=True, keep_aux=True)
+            self._swap_note = "Перезапуск с остановкой текущей модели. RPC и видеопамять освобождаются перед новой загрузкой."
+            target = Path(model_path).name
+            self._set_deploy(
+                "switch",
+                "Перезапуск с остановкой текущей модели",
+                0,
+                detail=f"Останавливаю {previous}, затем запускаю {target}",
+            )
+            self.stop_cluster(keep_launch=True, keep_aux=True, reason="переключение модели", actor="пользователь")
+            self._wait_engine_release()
         target = Path(model_path).name
         self._set_deploy("switch", f"Переключение с {previous} на {target}", 0)
-        return self.start_cluster(
-            model_path=model_path,
-            hf_repo=None,
-            ctx_size=ctx,
-            parallel=int(launch.get("parallel") or 1),
-            allow_cpu=bool(launch.get("allow_cpu") if allow_cpu is None else allow_cpu),
-            reserve_mb=int(launch.get("reserve_mb") if reserve_mb is None else reserve_mb),
-            cache_type=cache,
-            cache_reuse=int(launch.get("cache_reuse") or 256),
-            slot_save_path=launch.get("slot_save_path") or None,
-            placement=place,
-            moe=moe_on,
-            disable_thinking=bool(launch.get("disable_thinking") if disable_thinking is None else disable_thinking),
-        )
+        try:
+            return self._start_from_launch(
+                model_path,
+                launch,
+                ctx_size=ctx,
+                cache_type=cache,
+                placement=place,
+                moe=moe_on,
+                allow_cpu=allow_cpu,
+                reserve_mb=reserve_mb,
+                disable_thinking=disable_thinking,
+            )
+        except Exception as exc:
+            if previous_path:
+                try:
+                    self._start_from_launch(
+                        previous_path,
+                        previous_launch,
+                        ctx_size=previous_launch.get("ctx_size"),
+                        cache_type=str(previous_launch.get("cache_type") or "f16"),
+                        placement=str(previous_launch.get("placement") or "auto"),
+                        moe=previous_launch.get("moe"),
+                        allow_cpu=previous_launch.get("allow_cpu"),
+                        reserve_mb=previous_launch.get("reserve_mb"),
+                        disable_thinking=previous_launch.get("disable_thinking"),
+                    )
+                except Exception as restore_exc:
+                    raise FastAggError(
+                        f"Новая модель не поднялась, и предыдущую вернуть не удалось: {restore_exc}"
+                    ) from exc
+                raise FastAggError(f"Новая модель не поднялась. Снова запущена {previous}. {exc}") from exc
+            raise
 
     def _swap_live(self, model_path: str, launch: dict) -> dict:
         from fast_aggregation.cluster.v11 import append_audit
@@ -3395,6 +3438,135 @@ class CoordinatorService:
         append_audit(self.data_dir, "model", f"Трафик переключён на {Path(model_path).name}, прежний процесс остановлен")
         return self.state()
 
+    def slot_context(self) -> int:
+        """Контекст одного запроса: n_ctx из /props либо ctx_size // parallel."""
+
+        launch = self._launch or {}
+        total = int(launch.get("ctx_size") or 4096)
+        parallel = max(1, int(launch.get("parallel") or 1))
+        props = self._engine_props()
+        if props:
+            settings = props.get("default_generation_settings") if isinstance(props.get("default_generation_settings"), dict) else {}
+            n_ctx = props.get("n_ctx") or settings.get("n_ctx")
+            try:
+                if n_ctx:
+                    return max(1, int(n_ctx))
+            except (TypeError, ValueError):
+                pass
+            slots = props.get("total_slots") or parallel
+            try:
+                slots = max(1, int(slots))
+            except (TypeError, ValueError):
+                slots = parallel
+            unified = props.get("kv_unified")
+            if unified is False or (unified is None and slots > 1):
+                return max(1, total // slots)
+        if parallel > 1:
+            return max(1, total // parallel)
+        return max(1, total)
+
+    def _engine_props(self) -> dict:
+        if self.phase != "running":
+            return {}
+        cached = getattr(self, "_props_cache", None)
+        stamp = float(getattr(self, "_props_cache_at", 0) or 0)
+        if isinstance(cached, dict) and time.monotonic() - stamp < 2:
+            return cached
+        port = int(getattr(self, "_traffic_port", 0) or 0) or int(self.engine_port or 0)
+        if not port:
+            return {}
+        try:
+            response = httpx.get(f"http://127.0.0.1:{port}/props", timeout=0.6, trust_env=False)
+            data = response.json() if response.status_code == 200 else {}
+        except (httpx.HTTPError, ValueError):
+            data = {}
+        self._props_cache = data if isinstance(data, dict) else {}
+        self._props_cache_at = time.monotonic()
+        return self._props_cache
+
+    def _engine_uses_rpc(self) -> bool:
+        engine = self.engine
+        args = [str(part) for part in (getattr(engine, "args", None) or getattr(engine, "argv", None) or [])]
+        if "--rpc" in args:
+            return True
+        if args:
+            return False
+        plan = self.plan
+        if plan is None:
+            return False
+        from fast_aggregation.runtime.commands import plan_rpc_endpoints
+
+        endpoints = plan_rpc_endpoints(
+            plan,
+            local_node_id=self.node.settings.node_id if self.node else None,
+            local_rpc_host=self._local_rpc_host(),
+        )
+        return bool(endpoints)
+
+    def _switch_needs_cold(self, need_mb: float | None) -> bool:
+        if self._engine_uses_rpc():
+            return True
+        free = self._local_nvidia_free()
+        if free is not None and need_mb and float(free) < float(need_mb):
+            return True
+        return False
+
+    def _start_from_launch(
+        self,
+        model_path: str,
+        launch: dict,
+        *,
+        ctx_size,
+        cache_type: str,
+        placement: str,
+        moe,
+        allow_cpu,
+        reserve_mb,
+        disable_thinking,
+    ) -> dict:
+        return self.start_cluster(
+            model_path=model_path,
+            hf_repo=launch.get("hf_repo"),
+            ctx_size=ctx_size,
+            parallel=int(launch.get("parallel") or 1),
+            allow_cpu=bool(launch.get("allow_cpu") if allow_cpu is None else allow_cpu),
+            reserve_mb=int((launch.get("reserve_mb") if reserve_mb is None else reserve_mb) or 512),
+            cache_type=cache_type,
+            cache_reuse=int(launch.get("cache_reuse") or 256),
+            slot_save_path=launch.get("slot_save_path") or None,
+            placement=placement,
+            draft_path=launch.get("draft_path") or None,
+            lora_path=launch.get("lora_path") or None,
+            lora_scale=launch.get("lora_scale"),
+            mmproj_path=launch.get("mmproj_path") or None,
+            jinja=bool(launch.get("jinja")),
+            moe=moe,
+            tune=bool(launch.get("tune")),
+            disable_thinking=bool(launch.get("disable_thinking") if disable_thinking is None else disable_thinking),
+        )
+
+    def _pid_is_our_llama(self, pid: int) -> bool:
+        if not pid_alive(int(pid)):
+            return False
+        try:
+            import psutil
+
+            name = Path(psutil.Process(int(pid)).name() or "").name.lower()
+            return name in {"llama-server", "llama-server.exe"}
+        except Exception:
+            return False
+
+    def _wait_engine_release(self) -> None:
+        deadline = time.monotonic() + 8
+        pid = getattr(self, "_last_engine_pid", None)
+        if not pid or not self._pid_is_our_llama(int(pid)):
+            return
+        while time.monotonic() < deadline:
+            if not pid_alive(int(pid)):
+                return
+            kill_process_tree(int(pid))
+            time.sleep(0.2)
+
     def stop_cluster(self, *, keep_launch: bool = False, keep_aux: bool = False, reason: str = "", actor: str = "") -> dict:
         with self._lock:
             self._stop_unlocked(keep_launch=keep_launch, keep_aux=keep_aux, reason=reason, actor=actor)
@@ -3406,7 +3578,10 @@ class CoordinatorService:
         run = getattr(self, "_bench", None)
         if run is not None:
             run.cancel()
-        self._stop_processes(keep_aux=keep_aux)
+        self._stop_processes(force=True, keep_aux=keep_aux)
+        if not keep_aux:
+            self._stop_slots()
+        self._reap_engine_leftovers(keep_aux=keep_aux)
         if keep_aux:
             self._keep_aux_roles()
         else:
@@ -4669,7 +4844,16 @@ class CoordinatorService:
 
     def _stop_processes(self, *, force: bool = False, keep_local_rpc: bool = False, keep_aux: bool = False) -> None:
         if self.engine is not None:
-            _halt(self.engine, force=force)
+            pid = self.engine.pid() if hasattr(self.engine, "pid") else None
+            self._last_engine_pid = int(pid) if pid else getattr(self, "_last_engine_pid", None)
+            _halt(self.engine, force=True)
+            still = False
+            try:
+                still = bool(self.engine.running())
+            except Exception:
+                still = False
+            if pid and still and self._pid_is_our_llama(int(pid)):
+                kill_process_tree(int(pid))
             self.engine = None
         if self.node is not None:
             if not keep_local_rpc:
@@ -6429,6 +6613,17 @@ class CoordinatorService:
                 rows.append({"role": "slot", "pid": int(proc.pid()), "port": int(port)})
         return rows
 
+    def _stop_slots(self) -> None:
+        for port, process in list((getattr(self, "_slot_processes", {}) or {}).items()):
+            if process is None:
+                continue
+            try:
+                _halt(process, force=True)
+            except Exception:
+                log.exception("Не удалось остановить слот на порту %s", port)
+        self._slot_processes = {}
+        self._model_slots = []
+
     def supervise_once(self) -> dict:
         import os
 
@@ -6499,7 +6694,62 @@ class CoordinatorService:
                 process = item.get("process") if isinstance(item, dict) else None
                 if process is not None and process.pid():
                     found.add(int(process.pid()))
+        for process in (getattr(self, "_slot_processes", {}) or {}).values():
+            if process is not None and process.pid():
+                found.add(int(process.pid()))
         return found
+
+    def _reap_engine_leftovers(self, *, keep_aux: bool) -> None:
+        """Добивает llama-server основной модели, если ссылка на процесс уже потеряна."""
+
+        from fast_aggregation.runtime.processes import process_executables
+        from fast_aggregation.runtime.supervisor import snapshot_processes
+
+        protected = set()
+        node = self.node
+        if keep_aux and node is not None:
+            for item in (getattr(node, "_aux", {}) or {}).values():
+                process = item.get("process") if isinstance(item, dict) else None
+                if process is not None and process.pid():
+                    protected.add(int(process.pid()))
+        engine_ports = {int(self.engine_port or 0), int(self.engine_port or 0) + 100, int(getattr(self, "_traffic_port", 0) or 0)}
+        engine_ports.discard(0)
+        last = getattr(self, "_last_engine_pid", None)
+        seen = []
+        try:
+            seen = snapshot_processes()
+        except Exception:
+            seen = []
+        targets: set[int] = set()
+        for item in seen:
+            pid = int(item.get("pid") or 0)
+            if pid <= 0 or pid in protected:
+                continue
+            name = Path(str(item.get("exe") or "")).name.lower()
+            if name not in {"llama-server", "llama-server.exe"}:
+                continue
+            argv = [str(part) for part in (item.get("argv") or [])]
+            blob = " ".join(argv).lower()
+            if "--embedding" in argv or "--rerank" in blob or "--reranking" in blob:
+                continue
+            ports = {int(port) for port in (item.get("ports") or []) if int(port or 0)}
+            if "--rpc" in argv or ports & engine_ports or (last and pid == int(last)):
+                targets.add(pid)
+        if last and self._pid_is_our_llama(int(last)):
+            targets.add(int(last))
+        if not seen:
+            try:
+                for pid, exe in process_executables():
+                    if Path(exe).name.lower() in {"llama-server", "llama-server.exe"} and pid not in protected:
+                        if last and int(pid) == int(last):
+                            targets.add(int(pid))
+            except Exception:
+                pass
+        for pid in targets:
+            if pid in protected:
+                continue
+            if self._pid_is_our_llama(pid):
+                kill_process_tree(pid)
 
     def _run_repair(self, action: dict, *, legacy_root: Path) -> str:
         kind = action["kind"]
@@ -6764,10 +7014,36 @@ def pairing_qr_svg(uri: str) -> str:
 
 
 def _halt(process, *, force: bool) -> None:
-    if force and hasattr(process, "kill"):
-        process.kill()
-        return
-    process.stop()
+    pid = process.pid() if hasattr(process, "pid") else None
+    try:
+        if force and hasattr(process, "kill"):
+            process.kill()
+        else:
+            process.stop()
+    except Exception:
+        if pid:
+            try:
+                import psutil
+
+                failed_name = Path(psutil.Process(int(pid)).name() or "").name.lower()
+            except Exception:
+                failed_name = ""
+            if failed_name in {"llama-server", "llama-server.exe"}:
+                kill_process_tree(int(pid))
+    still = False
+    try:
+        still = bool(process.running())
+    except Exception:
+        still = False
+    if pid and still:
+        try:
+            import psutil
+
+            name = Path(psutil.Process(int(pid)).name() or "").name.lower()
+        except Exception:
+            name = ""
+        if name in {"llama-server", "llama-server.exe"} and pid_alive(int(pid)):
+            kill_process_tree(int(pid))
 
 
 def _persisted_role(spec: dict | None) -> dict | None:
