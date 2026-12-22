@@ -270,5 +270,5 @@ def candidates_for(service, *, device: str = "auto") -> list[AuxCandidate]:
                 free = vram
             else:
                 free = max(ram, vram)
-        found.append(AuxCandidate(node.node_id, int(free or 0), backend, weights.get(node.node_id, 0)))
+        found.append(AuxCandidate(node.node_id, int(free or 0), backend, weights.get(node.node_id, 0), node.bandwidth_mbps))
     return found

@@ -383,6 +383,14 @@ def create_node_app(
         guard(request)
         return service.stop_rpc()
 
+    @app.post("/v1/rpc/restart")
+    def restart_rpc(request: Request) -> dict:
+        guard(request)
+        try:
+            return service.restart_rpc()
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/v1/maintenance/update")
     def maintenance_update(request: Request) -> dict:
         guard(request)

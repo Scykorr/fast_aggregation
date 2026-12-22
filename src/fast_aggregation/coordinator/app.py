@@ -874,6 +874,24 @@ def create_coordinator_app(
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/nodes/rpc-restart")
+    def rpc_restart(body: dict) -> dict:
+        try:
+            return service.restart_node_rpc(str(body.get("node_id") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/slots/reset")
+    def slots_reset() -> dict:
+        return service.reset_hung_slot()
+
+    @app.post("/api/cache/clear")
+    def cache_clear() -> dict:
+        try:
+            return service.clear_cluster_cache()
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/rag")
     def rag_save(body: RagSettingsBody) -> dict:
         return service.save_rag_settings(body.path, body.distro, body.autostart)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 _SECRET = re.compile(
-    r"(?i)((?:authorization:\s*bearer\s+|bearer\s+|\"token\"\s*:\s*\"|\"api_token\"\s*:\s*\"|FASTAGG_TOKEN=))[^\s\"\\]+"
+    r"(?i)((?:authorization:\s*bearer\s+|bearer\s+|\"token\"\s*:\s*\"|\"api_token\"\s*:\s*\"|\"password\"\s*:\s*\"|\"hf_token\"\s*:\s*\"|FASTAGG_TOKEN=|password=|api[_-]?key=))[^\s\"\\]+"
 )
 
 

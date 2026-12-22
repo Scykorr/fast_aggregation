@@ -65,6 +65,9 @@ class HttpNodeClient:
     def stop_rpc(self, host: str, port: int) -> dict:
         return self._request_path("POST", host, port, "/v1/rpc/stop", timeout=60)
 
+    def restart_rpc(self, host: str, port: int) -> dict:
+        return self._request_path("POST", host, port, "/v1/rpc/restart", timeout=120)
+
     def start_aux(self, host: str, port: int, payload: dict) -> dict:
         return self._request_path("POST", host, port, "/v1/aux/start", timeout=60, json=payload, fallback_schemes=True)
 

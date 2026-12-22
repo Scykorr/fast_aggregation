@@ -5,6 +5,9 @@ name: Release small installer
 # не собирает: номер GITHUB_RUN_NUMBER здесь давал b1 и b2 вместо утверждённой
 # сборки Windows installer того же коммита.
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       prerelease:
@@ -33,7 +36,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          prerelease: ${{ github.event_name != 'workflow_dispatch' || inputs.prerelease }}
+          prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease }}
           target_commitish: ${{ github.sha }}
           generate_release_notes: true
           files: |

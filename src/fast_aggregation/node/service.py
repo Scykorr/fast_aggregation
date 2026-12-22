@@ -795,6 +795,12 @@ class NodeService:
         subprocess.Popen(silent_install_argv(previous))
         return {"status": "rolling_back"}
 
+    def restart_rpc(self) -> dict:
+        release = self.settings.release or DEFAULT_LLAMA_RELEASE
+        backend = self.rpc_backend
+        self.stop_rpc(force=True)
+        return self.start_rpc(release, backend)
+
     def stop_rpc(self, force: bool = False) -> dict:
         with self._lock:
             self._stop_locked(force=force)

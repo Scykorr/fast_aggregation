@@ -109,6 +109,9 @@ def plan_placement(
         detail = "; ".join(warnings) if warnings else "в реестре нет узлов"
         raise PlacementError(f"Нечего распределять: {detail}")
 
+    from fast_aggregation.cluster.b74 import prefer_fast_rpc
+
+    devices = prefer_fast_rpc(devices, warnings, need_mb)
     _cap_slow_links(devices, warnings, need_mb)
     total = sum(device.weight for device in devices) or 1
     for device in devices:

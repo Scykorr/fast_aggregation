@@ -80,7 +80,7 @@ jobs:
           if-no-files-found: error
 
       - name: Download CUDA archives
-        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.cuda)
+        if: github.event_name == 'workflow_dispatch' && inputs.cuda
         run: |
           New-Item -ItemType Directory -Force -Path packaging\cuda | Out-Null
           $base = "https://github.com/ggml-org/llama.cpp/releases/download/b12359"
@@ -94,13 +94,13 @@ jobs:
           }
 
       - name: Build CUDA installer
-        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.cuda)
+        if: github.event_name == 'workflow_dispatch' && inputs.cuda
         run: |
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           & $iscc "/DMyAppVersion=$env:FASTAGG_PRODUCT" "/DMyAppVersionFull=$env:FASTAGG_FULL" "/DMyAppVersionQuad=$env:FASTAGG_QUAD" "/DSetupBaseName=fastagg-setup-cuda-$env:FASTAGG_FILE" packaging\fastagg-cuda.iss
 
       - name: Upload CUDA installer
-        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.cuda)
+        if: github.event_name == 'workflow_dispatch' && inputs.cuda
         uses: actions/upload-artifact@v4
         with:
           name: fastagg-setup-cuda-${{ env.FASTAGG_FILE }}
