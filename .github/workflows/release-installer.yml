@@ -38,6 +38,6 @@ jobs:
         with:
           prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease }}
           target_commitish: ${{ github.sha }}
-          generate_release_notes: true
+          body_path: packaging/release-notes.md
           files: |
             dist/release/*
