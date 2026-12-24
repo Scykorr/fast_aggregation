@@ -59,7 +59,7 @@ class ServiceBridge:
             "details": {"family": "fastagg", "parameter_count": ""},
         }
 
-    def complete(self, prompt: str, *, system: str, temperature, num_predict: int, stop) -> list[str]:
+    def complete(self, prompt: str, *, system: str, temperature, num_predict: int, stop, sampling: dict | None = None) -> list[str]:
         text = f"{system}\n{prompt}".strip() if system else prompt
         payload: dict = {
             "prompt": text,
@@ -67,6 +67,9 @@ class ServiceBridge:
             "temperature": 0 if temperature is None else temperature,
             "stream": False,
         }
+        payload.update(sampling or {})
+        if self._prompt_cache_enabled():
+            payload["cache_prompt"] = True
         if stop:
             payload["stop"] = stop if isinstance(stop, list) else [stop]
         try:
@@ -81,7 +84,7 @@ class ServiceBridge:
             raise CompatError(503, f"llama-server ответил {response.status_code}")
         return [str(response.json().get("content") or "")]
 
-    def complete_chat(self, messages: list, *, temperature, num_predict: int, stop, disable_thinking: bool = True) -> list[str]:
+    def complete_chat(self, messages: list, *, temperature, num_predict: int, stop, disable_thinking: bool = True, sampling: dict | None = None, reasoning_budget: int | None = None) -> list[str]:
         """Отдаёт messages в /v1/chat/completions, чтобы llama-server применил jinja-шаблон."""
 
         prepared = []
@@ -102,8 +105,13 @@ class ServiceBridge:
             "max_tokens": num_predict,
             "stream": False,
         }
+        payload.update(sampling or {})
+        if self._prompt_cache_enabled():
+            payload["cache_prompt"] = True
         if disable_thinking:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
+        elif reasoning_budget:
+            payload["reasoning_budget"] = int(reasoning_budget)
         if stop:
             payload["stop"] = stop if isinstance(stop, list) else [stop]
         try:
@@ -125,10 +133,27 @@ class ServiceBridge:
         return _proxy_role(self.service, "embedding", {"input": texts}, "embeddings")
 
     def rerank(self, query: str, documents: list[str], top_n) -> dict:
-        payload = {"query": query, "documents": documents}
-        if top_n:
-            payload["top_n"] = int(top_n)
-        return _proxy_role(self.service, "rerank", payload, "rerank")
+        from fast_aggregation.cluster.reranksafe import rerank_safely
+        from fast_aggregation.cluster.roles import SUGGESTED_ROLES
+
+        spec = (getattr(self.service, "_roles", {}) or {}).get("rerank") or SUGGESTED_ROLES["rerank"]
+        batch = int(spec.get("max_batch") or 8)
+        limit = int(spec.get("max_input_tokens") or 512)
+
+        def call(text: str, docs: list[str]) -> dict:
+            payload = {"query": text, "documents": docs}
+            return _proxy_role(self.service, "rerank", payload, "rerank")
+
+        return rerank_safely(query, documents, top_n, call, batch_size=min(batch, 8), token_limit=limit)
+
+    def _prompt_cache_enabled(self) -> bool:
+        profile = getattr(self.service, "_profile", None) or {}
+        launch = getattr(self.service, "_launch", None) or {}
+        if "prompt_cache" in profile:
+            return bool(profile.get("prompt_cache"))
+        if "prompt_cache" in launch:
+            return bool(launch.get("prompt_cache"))
+        return True
 
     def embedding_identity(self) -> dict:
         spec = (getattr(self.service, "_roles", {}) or {}).get("embedding") or SUGGESTED_ROLES["embedding"]

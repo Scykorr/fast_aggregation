@@ -535,6 +535,12 @@ def lora_list(service) -> list[str]:
     return find_loras([str(folder) for folder in service.model_folders()])
 
 
+def lora_details(service) -> list[dict]:
+    from fast_aggregation.cluster.lora import list_loras
+
+    return list_loras(list(service.model_folders()))
+
+
 def transcribe(service, audio: bytes, lang: str) -> dict:
     gate = heavy_gate("whisper", _nodes_for_mix(service))
     if not gate["ok"]:

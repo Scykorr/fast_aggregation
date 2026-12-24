@@ -308,10 +308,11 @@ class CoordinatorService:
                 node.bandwidth_mbps = float(link)
             elif link and node.bandwidth_mbps:
                 node.bandwidth_mbps = min(float(node.bandwidth_mbps), float(link))
+        extra = int(float((getattr(self, "_profile", None) or {}).get("vram_reserve_gb") or 0) * 1024)
         return plan_placement(
             nodes,
             allow_cpu=allow_cpu,
-            reserve_mb=reserve_mb,
+            reserve_mb=int(reserve_mb or 0) + extra,
             need_mb=need_mb,
         )
 
@@ -3088,6 +3089,7 @@ class CoordinatorService:
                 parallel = int(fitted["parallel"])
                 self._claim_engine_port()
                 self._validate_model(model_path, hf_repo)
+                self._check_loras(model_path)
                 if self.node is not None:
                     self.node.refresh_resources()
                     self.publish_local()
@@ -3170,6 +3172,7 @@ class CoordinatorService:
                     "draft_path": draft_path or "",
                     "lora_path": lora_path or "",
                     "lora_scale": lora_scale,
+                    "loras": list((getattr(self, "_profile", None) or {}).get("loras") or []),
                     "mmproj_path": mmproj_path or "",
                     "jinja": bool(jinja),
                     "disable_thinking": bool(disable_thinking),
@@ -3281,11 +3284,12 @@ class CoordinatorService:
                     local_node_id=self.node.settings.node_id if self.node else None,
                     local_rpc_host=self._local_rpc_host(),
                     cache_type=str(self._launch.get("cache_type") or "f16"),
-                    cache_reuse=int(self._launch.get("cache_reuse") or 256),
+                    cache_reuse=0 if (self._profile or {}).get("prompt_cache") is False else int(self._launch.get("cache_reuse") or 256),
                     slot_save_path=self._launch.get("slot_save_path") or None,
                     draft_path=self._launch.get("draft_path") or None,
                     lora_path=self._launch.get("lora_path") or None,
                     lora_scale=self._launch.get("lora_scale"),
+                    loras=list((self._profile or {}).get("loras") or self._launch.get("loras") or []),
                     mmproj_path=self._launch.get("mmproj_path") or None,
                     enable_jinja=bool(self._launch.get("jinja")),
                     override_tensors=list(self._launch.get("override_tensors") or []),
@@ -3540,6 +3544,7 @@ class CoordinatorService:
             draft_path=launch.get("draft_path") or None,
             lora_path=launch.get("lora_path") or None,
             lora_scale=launch.get("lora_scale"),
+            loras=list(launch.get("loras") or []),
             mmproj_path=launch.get("mmproj_path") or None,
             enable_jinja=bool(launch.get("jinja")),
             override_tensors=list(launch.get("override_tensors") or []),
@@ -3948,6 +3953,8 @@ class CoordinatorService:
             "watchdog": self.watchdog_view(),
             "crashes": self.crash_view(),
             "hardware_bench": getattr(self, "_hardware_bench", None) or {"status": "idle"},
+            "bench_history": self.bench_history_view(),
+            "copy_job": getattr(self, "_copy_job", None) or {"status": "idle"},
             "prepare": getattr(self, "_prepare_job", None),
             "metrics_count": len(getattr(self, "_metrics", []) or []),
             "slots": list(getattr(self, "_model_slots", []) or []),
@@ -4129,6 +4136,12 @@ class CoordinatorService:
             "allow_cpu": bool(saved.get("allow_cpu")),
             "disable_thinking": bool(saved.get("disable_thinking")),
             "think_mode": str(saved.get("think_mode") or ("выкл" if saved.get("disable_thinking") else "выкл")),
+            "sampling_preset": saved.get("sampling_preset") or "client",
+            "sampling": saved.get("sampling") if isinstance(saved.get("sampling"), dict) else {},
+            "think_budget": int(saved.get("think_budget") or 0),
+            "prompt_cache": bool(saved.get("prompt_cache")) if "prompt_cache" in saved else True,
+            "vram_reserve_gb": float(saved.get("vram_reserve_gb") or 0),
+            "loras": saved.get("loras") if isinstance(saved.get("loras"), list) else [],
             "nodes": [str(item) for item in (saved.get("nodes") or []) if item],
             "autostart": bool(getattr(self, "_autostart", True)),
         }
@@ -4151,6 +4164,12 @@ class CoordinatorService:
             "allow_cpu",
             "disable_thinking",
             "think_mode",
+            "sampling_preset",
+            "sampling",
+            "think_budget",
+            "prompt_cache",
+            "vram_reserve_gb",
+            "loras",
         }
         for key in allowed:
             if key in fields:
@@ -4467,9 +4486,11 @@ class CoordinatorService:
             files.extend(
                 path
                 for path in folder.rglob("*.gguf")
-                if path.is_file() and not path.name.endswith(".partial") and not path.name.endswith(".part") and not path.name.endswith(".bad")
+                if path.is_file() and not path.name.endswith(".partial") and not path.name.endswith(".part") and not path.name.endswith(".bad") and not path.name.endswith(".lora")
             )
-        files = self._dedupe_model_files(files)
+        from fast_aggregation.cluster.lora import is_lora_file
+
+        files = [path for path in self._dedupe_model_files(files) if not is_lora_file(path)]
         files.sort()
         for parts in group_local_gguf(files):
             primary = parts[0]
@@ -5317,6 +5338,7 @@ class CoordinatorService:
             for gpu in resources.gpus:
                 free += float(gpu.vram_free_mb or gpu.vram_total_mb or 0)
         reserve = aux_reserve_mb(getattr(self, "_roles", {}) or {}, profile=profile)
+        reserve += int(float((getattr(self, "_profile", None) or {}).get("vram_reserve_gb") or 0) * 1024)
         budget = max(0.0, free - reserve)
         local = []
         for row in self.list_local_models(ctx, allow_cpu, 512, cache=cache):
@@ -5453,6 +5475,7 @@ class CoordinatorService:
                 )
             self._hardware_bench = {"status": "done", "detail": "Замер готов", "rows": rows}
             self._save_hardware_bench(rows)
+            self._append_bench_history(rows)
         except Exception as exc:
             self._hardware_bench = {"status": "error", "detail": str(exc), "rows": rows}
 
@@ -5476,6 +5499,94 @@ class CoordinatorService:
 
         path = self.data_dir / "hardware-bench.json"
         path.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _append_bench_history(self, rows: list[dict]) -> None:
+        from datetime import datetime, timezone
+
+        from fast_aggregation.cluster.benchistory import append_bench_history
+
+        launch = self._launch or {}
+        model = Path(str(launch.get("model_path") or "")).name
+        stamped = []
+        for row in rows:
+            item = dict(row)
+            item["model"] = model
+            item["cache_type"] = launch.get("cache_type") or "f16"
+            item["measured_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            stamped.append(item)
+        append_bench_history(self.data_dir, stamped)
+
+    def bench_history_view(self, sort: str = "measured_at") -> dict:
+        from fast_aggregation.cluster.benchistory import load_bench_history, sort_history
+
+        return {"rows": sort_history(load_bench_history(self.data_dir), sort)}
+
+    def clear_bench_history(self) -> dict:
+        from fast_aggregation.cluster.benchistory import clear_stale
+
+        return {"rows": clear_stale(self.data_dir)}
+
+    def copy_model_to_nodes(self, path: str, node_ids: list[str] | None = None) -> dict:
+        from fast_aggregation.cluster.replicas import file_sha256
+
+        file = Path(path)
+        if not file.is_file():
+            raise FastAggError("Файл модели не найден")
+        digest = file_sha256(file)
+        size = file.stat().st_size
+        targets = []
+        wanted = set(node_ids or [])
+        own = self.node.settings.node_id if self.node is not None else ""
+        for node in self.registry.cluster_nodes():
+            if own and node.node_id == own:
+                continue
+            if wanted and node.node_id not in wanted:
+                continue
+            targets.append(node)
+        self._copy_job = {"status": "running", "name": file.name, "nodes": [], "note": "Для запуска через RPC копировать веса на узлы не обязательно."}
+        results = []
+        for node in targets:
+            row = {"node_id": node.node_id, "name": node.name, "status": "copying", "bytes_done": 0, "bytes_total": size}
+            self._copy_job["nodes"].append(row)
+            try:
+                status = self.client.model_status(node.host, node.http_port, {"name": file.name, "size": size, "sha256": digest})
+                if status.get("present"):
+                    row["status"] = "уже есть"
+                else:
+                    def progress(done, total, current=row):
+                        current["bytes_done"] = done
+                        current["bytes_total"] = total
+
+                    self.client.upload_model(node.host, node.http_port, file, digest, on_progress=progress)
+                    row["status"] = "скопирован"
+                    row["bytes_done"] = size
+            except Exception as exc:
+                row["status"] = "ошибка"
+                row["error"] = str(exc)
+            results.append(row)
+        self._copy_job["status"] = "done"
+        return self._copy_job
+
+    def model_presence(self, path: str) -> dict:
+        from fast_aggregation.cluster.replicas import file_sha256
+
+        file = Path(path)
+        if not file.is_file():
+            return {"nodes": [], "note": "Файл не найден"}
+        digest = file_sha256(file)
+        size = file.stat().st_size
+        rows = []
+        own = self.node.settings.node_id if self.node is not None else ""
+        for node in self.registry.cluster_nodes():
+            if own and node.node_id == own:
+                rows.append({"node_id": node.node_id, "name": node.name, "present": True})
+                continue
+            try:
+                status = self.client.model_status(node.host, node.http_port, {"name": file.name, "size": size, "sha256": digest})
+                rows.append({"node_id": node.node_id, "name": node.name, "present": bool(status.get("present"))})
+            except Exception:
+                rows.append({"node_id": node.node_id, "name": node.name, "present": False, "detail": "узел не ответил"})
+        return {"nodes": rows, "note": "Для запуска через RPC копировать веса на узлы не обязательно."}
 
     def bench_view(self) -> dict:
         from fast_aggregation.cluster.bench import load_history, mark_stale
@@ -6486,6 +6597,23 @@ class CoordinatorService:
             queue = PullQueue(puller)
             self._pull_queue = queue
         return queue
+
+    def _check_loras(self, model_path: str | None) -> None:
+        from fast_aggregation.cluster.lora import compatibility_error
+
+        if not model_path:
+            return
+        chosen = list((getattr(self, "_profile", None) or {}).get("loras") or [])
+        single = (getattr(self, "_profile", None) or {}).get("lora_path") or ""
+        paths = [str(item.get("path") or "") for item in chosen if isinstance(item, dict)]
+        if single:
+            paths.append(str(single))
+        for item in paths:
+            if not item:
+                continue
+            error = compatibility_error(Path(model_path), Path(item))
+            if error:
+                raise FastAggError(error)
 
     def _validate_model(self, model_path: str | None, hf_repo: str | None) -> None:
         if bool(model_path) == bool(hf_repo):

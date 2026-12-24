@@ -593,5 +593,22 @@
   "управляемый think": "controllable think",
   "Сохранить лимит": "Save limit",
   "Сейчас идёт внешняя нагрузка. Замер начнётся, когда запросы закончатся.": "External load is running. Measurement starts when requests finish.",
-  "Сначала запустите скачанную модель.": "Start the downloaded model first."
+  "Сначала запустите скачанную модель.": "Start the downloaded model first.",
+  "0 ГБ": "0 GB",
+  "1 ГБ": "1 GB",
+  "2 ГБ": "2 GB",
+  "0 — без отдельного лимита. Если llama-server не умеет reasoning_budget, лимит не применяется.": "0 means no separate limit. If llama-server has no reasoning_budget, the limit is not applied.",
+  "LoRA не найдены": "No LoRA adapters found",
+  "Аналитика": "Analytics",
+  "Бюджет токенов think": "Think token budget",
+  "Запас VRAM под систему": "VRAM reserve for the system",
+  "Очистить устаревшие замеры": "Clear stale measurements",
+  "Переиспользовать префикс промпта": "Reuse the prompt prefix",
+  "По умолчанию / клиентский": "Default / client",
+  "Пресет сэмплинга": "Sampling preset",
+  "Свободный чат": "Free chat",
+  "Точный RAG": "Precise RAG",
+  "Отправить на узлы": "Send to nodes",
+  "Для RPC копировать веса не обязательно": "RPC launch does not require copying weights",
+  "Файл модели не найден": "Model file not found"
 }

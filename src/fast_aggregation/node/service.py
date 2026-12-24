@@ -594,7 +594,10 @@ class NodeService:
     def open_model_partial(self, name: str) -> Path:
         path = self.model_file(name)
         path.parent.mkdir(parents=True, exist_ok=True)
-        partial = path.with_suffix(path.suffix + ".partial")
+        partial = path.with_name(path.name + ".part")
+        legacy = path.with_name(path.name + ".partial")
+        if legacy.is_file() and not partial.is_file():
+            return legacy
         return partial
 
     def finish_model_upload(self, name: str, partial: Path, sha256: str) -> dict:

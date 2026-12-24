@@ -206,6 +206,12 @@ def create_compat_app(
             },
             "think": body.get("think"),
             "chat_template_kwargs": body.get("chat_template_kwargs"),
+            "temperature": body.get("temperature"),
+            "top_p": body.get("top_p"),
+            "min_p": body.get("min_p"),
+            "top_k": body.get("top_k"),
+            "repeat_penalty": body.get("repeat_penalty"),
+            "reasoning_budget": body.get("reasoning_budget"),
         }
         decision = _thinking_decision(bridge, body)
         if decision is False:
@@ -279,6 +285,15 @@ def _messages_to_prompt(messages: list) -> str:
     return "\n".join(lines)
 
 
+def _accepts(fn, name: str) -> bool:
+    import inspect
+
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _options(body: dict) -> dict:
     options = body.get("options") if isinstance(body.get("options"), dict) else {}
     return options
@@ -308,12 +323,23 @@ def _generate(body: dict, gate: GenerationQueue, bridge: Any, *, chat: bool):
             headers={"Retry-After": RETRY_AFTER_SEC},
         )
     try:
+        from fast_aggregation.cluster.sampling import apply_sampling, sampling_payload
+
+        service = getattr(bridge, "service", None)
+        profile = getattr(service, "_profile", None) or {}
+        defaults = profile.get("sampling") if isinstance(profile.get("sampling"), dict) else {}
+        if str(profile.get("sampling_preset") or "client") != "client" or defaults:
+            body = apply_sampling(body, defaults)
         options = _options(body)
         requested = options.get("num_ctx")
         effective, clamped = clamp_ctx(requested, bridge.cluster_ctx())
         think = body.get("think")
         think_auto = bool(body.get("think_auto"))
         temperature = options.get("temperature", body.get("temperature", 0.8))
+        sampling = sampling_payload(body)
+        budget = body.get("reasoning_budget")
+        if budget is None and profile.get("think_budget"):
+            budget = profile.get("think_budget")
         num_predict = options.get("num_predict", body.get("num_predict", 256))
         stop = options.get("stop", body.get("stop"))
         model = str(body.get("model") or bridge.primary_name())
@@ -336,9 +362,11 @@ def _generate(body: dict, gate: GenerationQueue, bridge: Any, *, chat: bool):
                     num_predict=int(num_predict or 256),
                     stop=stop,
                     disable_thinking=disable_thinking,
+                    **({"sampling": sampling, "reasoning_budget": None if disable_thinking or not budget else int(budget)} if _accepts(bridge.complete_chat, "sampling") else {}),
                 )
             )
         else:
+            extra = {"sampling": sampling} if _accepts(bridge.complete, "sampling") else {}
             pieces = list(
                 bridge.complete(
                     prompt,
@@ -346,6 +374,7 @@ def _generate(body: dict, gate: GenerationQueue, bridge: Any, *, chat: bool):
                     temperature=temperature,
                     num_predict=int(num_predict or 256),
                     stop=stop,
+                    **extra,
                 )
             )
         text = strip_think("".join(pieces), think if isinstance(think, bool) else None)

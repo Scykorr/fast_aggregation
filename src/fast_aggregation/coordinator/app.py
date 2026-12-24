@@ -587,7 +587,9 @@ def create_coordinator_app(
     def loras() -> dict:
         from fast_aggregation.coordinator.live import lora_list
 
-        return {"loras": lora_list(service)}
+        from fast_aggregation.coordinator.live import lora_details
+
+        return {"loras": lora_list(service), "items": lora_details(service)}
 
     @app.post("/api/whisper/download")
     def whisper_download() -> dict:
@@ -1415,6 +1417,26 @@ def create_coordinator_app(
 
         media = upstream.headers.get("content-type")
         return StreamingResponse(chunks(), status_code=upstream.status_code, media_type=media)
+
+    @app.get("/api/bench/history")
+    def bench_history(sort: str = "measured_at") -> dict:
+        return service.bench_history_view(sort)
+
+    @app.post("/api/bench/history/clear")
+    def bench_history_clear() -> dict:
+        return service.clear_bench_history()
+
+    @app.post("/api/models/copy")
+    def copy_model(body: dict) -> dict:
+        try:
+            nodes = body.get("node_ids") if isinstance(body.get("node_ids"), list) else None
+            return service.copy_model_to_nodes(str(body.get("path") or ""), nodes)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/models/presence")
+    def model_presence(path: str = "") -> dict:
+        return service.model_presence(path)
 
     @app.post("/api/models/advise")
     def advise_models(body: dict) -> dict:

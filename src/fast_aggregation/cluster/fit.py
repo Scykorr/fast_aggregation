@@ -489,6 +489,10 @@ def read_gguf_metadata_handle(handle) -> dict[str, int | str]:
 def _interesting(key: str) -> str | None:
     if key == "general.architecture":
         return "architecture"
+    if key == "general.type":
+        return "general_type"
+    if key == "adapter.type":
+        return "adapter_type"
     if key == "general.name":
         return "name"
     if key == "tokenizer.chat_template":

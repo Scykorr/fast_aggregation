@@ -274,7 +274,10 @@
           <p class="muted" id="think-hint">Режим применяется, только если клиент сам не передал think. Авто не вмешивается в шаблон модели.</p>
           <button type="button" id="advise-btn" class="ghost">Подобрать модели под это железо</button>
           <button type="button" id="hardware-bench" class="ghost">Замерить на этом железе</button>
+          <button type="button" id="bench-clear" class="ghost">Очистить устаревшие замеры</button>
           <div id="advise-box" class="muted"></div>
+          <div id="bench-history" class="muted"></div>
+          <div id="copy-box" class="muted"></div>
           <div id="crash-box" class="muted"></div>
           <label>Размещение
             <select id="placement">
@@ -289,6 +292,17 @@
           <label>Черновик<input id="draft-path" placeholder="маленький GGUF той же семьи" /></label>
           <label>LoRA<select id="lora-pick"></select></label>
           <label>Масштаб LoRA<input id="lora-scale" type="number" step="0.1" value="1" /></label>
+          <div id="lora-multi" class="muted"></div>
+          <label>Запас VRAM под систему
+            <select id="vram-reserve">
+              <option value="0">0 ГБ</option>
+              <option value="1">1 ГБ</option>
+              <option value="2">2 ГБ</option>
+            </select>
+          </label>
+          <label>Переиспользовать префикс промпта<input id="prompt-cache" type="checkbox" checked /></label>
+          <label>Бюджет токенов think<input id="think-budget" type="number" min="0" step="64" value="0" /></label>
+          <p class="muted">0 — без отдельного лимита. Если llama-server не умеет reasoning_budget, лимит не применяется.</p>
           <label>Шаблоны jinja<input id="use-jinja" type="checkbox" /></label>
           <label>Подогнать разрез<input id="tune-split" type="checkbox" checked /></label>
           <label>Эксперты MoE на CPU<input id="moe-offload" type="checkbox" /></label>
@@ -500,9 +514,20 @@
             <div id="drop" class="drop">Перетащите сюда PDF, TXT, MD или DOCX. <input id="attach" type="file" accept=".pdf,.txt,.md,.docx" multiple /></div>
             <div id="doc-list" class="muted"></div>
             <form id="preset-form">
+              <label>Пресет сэмплинга
+                <select id="sampling-preset">
+                  <option value="client">По умолчанию / клиентский</option>
+                  <option value="rag">Точный RAG</option>
+                  <option value="analytics">Аналитика</option>
+                  <option value="chat">Свободный чат</option>
+                </select>
+              </label>
               <label>Системная подсказка<textarea id="preset-system" rows="2"></textarea></label>
               <label>Температура<input id="preset-temperature" type="number" step="0.1" value="0.7" /></label>
               <label>top_p<input id="preset-top-p" type="number" step="0.05" value="0.9" /></label>
+              <label>min_p<input id="preset-min-p" type="number" step="0.01" value="0.05" /></label>
+              <label>top_k<input id="preset-top-k" type="number" value="40" /></label>
+              <label>repeat_penalty<input id="preset-repeat" type="number" step="0.05" value="1.05" /></label>
               <label>Макс. токенов<input id="preset-max" type="number" value="1024" /></label>
               <label>Контекст<input id="preset-ctx" type="number" value="4096" /></label>
               <button type="submit" class="ghost">Сохранить для этой модели</button>
@@ -777,6 +802,8 @@
         }
       }
       renderPair();
+      renderBenchHistory();
+      renderCopyJob();
       const layers = (engine.layers && engine.layers.length) ? engine.layers : ((state.plan && state.plan.devices) || []);
       $("#layers").innerHTML = layers.length ? "<ul>" + layers.map((device) =>
         `<li>${esc(device.node_name)} · ${esc(device.name)} · ${device.memory_mb} МиБ · ${(device.share * 100).toFixed(1)}%</li>`
@@ -930,7 +957,7 @@
           <td>${mb(item.size_mib)}</td>
           <td>${mb(item.need_mib)}</td>
           <td class="${item.running || item.fits ? "ok" : "bad"}">${esc(item.running ? "запущена" : (item.fit_text || (item.fits ? "влезет" : (item.error || "не влезет"))))}${item.running ? "" : (item.placement_note ? " " + esc(item.placement_note) : "")}</td>
-          <td>${item.folder ? `<div class="muted">${esc(item.folder)}</div>` : ""}${modelMark(item)}${item.aux ? "" : `<button class="ghost" data-start="${esc(item.path)}" data-restart="${item.path && state.phase === "running" && state.active_model && state.active_model.path === item.path ? "1" : ""}">${item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path === item.path ? "Перезапустить" : (item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path !== item.path ? "Переключиться на эту" : "Развернуть")}</button>`}</td>
+          <td>${item.folder ? `<div class="muted">${esc(item.folder)}</div>` : ""}${modelMark(item)}${item.aux ? "" : `<button class="ghost" data-start="${esc(item.path)}" data-restart="${item.path && state.phase === "running" && state.active_model && state.active_model.path === item.path ? "1" : ""}">${item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path === item.path ? "Перезапустить" : (item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path !== item.path ? "Переключиться на эту" : "Развернуть")}</button>`}${item.path ? `<button class="ghost" data-copy="${esc(item.path)}">Отправить на узлы</button><div class="muted">Для RPC копировать веса не обязательно</div>` : ""}</td>
         </tr>`).join("") + "</tbody></table>";
     }
 
@@ -1259,6 +1286,10 @@
       }
       if (profile.cache_type && $("#kv-cache")) $("#kv-cache").value = profile.cache_type;
       if (profile.think_mode && $("#think-mode")) $("#think-mode").value = profile.think_mode;
+      if (profile.sampling_preset && $("#sampling-preset")) $("#sampling-preset").value = profile.sampling_preset;
+      if (profile.vram_reserve_gb != null && $("#vram-reserve")) $("#vram-reserve").value = String(profile.vram_reserve_gb);
+      if ($("#prompt-cache") && typeof profile.prompt_cache === "boolean") $("#prompt-cache").checked = profile.prompt_cache;
+      if (profile.think_budget != null && $("#think-budget")) $("#think-budget").value = profile.think_budget;
       if (profile.placement && $("#placement")) $("#placement").value = profile.placement;
       if (typeof profile.moe === "boolean" && $("#moe-offload")) {
         $("#moe-offload").checked = profile.moe;
@@ -1285,7 +1316,19 @@
         tune: Boolean($("#tune-split") && $("#tune-split").checked),
         allow_cpu: Boolean($("#allow-cpu") && $("#allow-cpu").checked),
         disable_thinking: Boolean($("#no-think") && $("#no-think").checked) || (($("#think-mode") && $("#think-mode").value) === "выкл"),
-        think_mode: ($("#think-mode") && $("#think-mode").value) || "выкл"
+        think_mode: ($("#think-mode") && $("#think-mode").value) || "выкл",
+        sampling_preset: ($("#sampling-preset") && $("#sampling-preset").value) || "client",
+        sampling: {
+          temperature: Number(($("#preset-temperature") && $("#preset-temperature").value) || 0.7),
+          top_p: Number(($("#preset-top-p") && $("#preset-top-p").value) || 0.9),
+          min_p: Number(($("#preset-min-p") && $("#preset-min-p").value) || 0.05),
+          top_k: Number(($("#preset-top-k") && $("#preset-top-k").value) || 40),
+          repeat_penalty: Number(($("#preset-repeat") && $("#preset-repeat").value) || 1.05)
+        },
+        think_budget: Number(($("#think-budget") && $("#think-budget").value) || 0),
+        prompt_cache: !($("#prompt-cache") && !$("#prompt-cache").checked),
+        vram_reserve_gb: Number(($("#vram-reserve") && $("#vram-reserve").value) || 0),
+        loras: Array.from(document.querySelectorAll("[data-lora]:checked")).map((item) => ({path: item.getAttribute("data-lora"), scale: Number(item.getAttribute("data-scale") || 1)}))
       };
     }
     function saveProfile() {
@@ -2560,6 +2603,8 @@
     fetch("/api/loras").then((response) => response.json()).then((data) => {
       const pick = $("#lora-pick");
       if (pick) pick.innerHTML = "<option value=''>без LoRA</option>" + (data.loras || []).map((item) => `<option value="${esc(item)}">${esc(item.split(/[\\/]/).pop())}</option>`).join("");
+      const multi = $("#lora-multi");
+      if (multi) multi.innerHTML = (data.items || []).map((item) => `<label><input type="checkbox" data-lora="${esc(item.path)}" data-scale="1" /> ${esc(item.name)}${item.architecture ? " · " + esc(item.architecture) : ""}</label>`).join("") || "LoRA не найдены";
     }).catch(() => {});
     fetch("/api/metrics").then((response) => response.json()).then((data) => {
       const box = $("#metrics-box");
@@ -2612,6 +2657,42 @@
       const history = $("#update-history");
       if (history) history.textContent = data.detail || data.status || "";
       refresh();
+    };
+    function renderBenchHistory() {
+      const box = $("#bench-history");
+      if (!box) return;
+      const rows = ((state.bench_history || {}).rows) || [];
+      box.innerHTML = rows.length ? "<table><thead><tr><th>Модель</th><th>KV</th><th>prefill</th><th>gen</th><th>VRAM</th><th>n_ctx</th><th>Дата</th></tr></thead><tbody>" + rows.map((row) => `<tr><td>${esc(row.model || "")}</td><td>${esc(row.cache_type || "")}</td><td>${row.prefill_tps ?? "—"}</td><td>${row.generation_tps ?? "—"}</td><td>${row.peak_vram_mb ?? "—"}</td><td>${row.n_ctx_slot ?? "—"}</td><td>${esc(row.measured_at || "")}</td></tr>`).join("") + "</tbody></table>" : "Замеров ещё нет.";
+    }
+    function renderCopyJob() {
+      const box = $("#copy-box");
+      const job = state.copy_job || {};
+      if (!box) return;
+      if (!job.status || job.status === "idle") { box.textContent = ""; return; }
+      box.textContent = (job.note || "") + " " + (job.nodes || []).map((row) => row.name + ": " + row.status + (row.bytes_total ? " " + Math.round(100 * (row.bytes_done || 0) / row.bytes_total) + "%" : "")).join("; ");
+    }
+    const benchClear = $("#bench-clear");
+    if (benchClear) benchClear.onclick = async () => { await fetch("/api/bench/history/clear", {method: "POST"}); refresh(); };
+    document.addEventListener("click", async (event) => {
+      const button = event.target.closest("[data-copy]");
+      if (!button) return;
+      await fetch("/api/models/copy", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({path: button.getAttribute("data-copy")})});
+      refresh();
+    });
+    const samplingPreset = $("#sampling-preset");
+    if (samplingPreset) samplingPreset.onchange = () => {
+      const presets = {
+        rag: {temperature: 0.1, top_p: 0.8, min_p: 0.05, top_k: 20, repeat_penalty: 1.05},
+        analytics: {temperature: 0.3, top_p: 0.9, min_p: 0.05, top_k: 40, repeat_penalty: 1.1},
+        chat: {temperature: 0.8, top_p: 0.95, min_p: 0.02, top_k: 40, repeat_penalty: 1.05}
+      };
+      const chosen = presets[samplingPreset.value];
+      if (!chosen) return;
+      $("#preset-temperature").value = chosen.temperature;
+      $("#preset-top-p").value = chosen.top_p;
+      if ($("#preset-min-p")) $("#preset-min-p").value = chosen.min_p;
+      if ($("#preset-top-k")) $("#preset-top-k").value = chosen.top_k;
+      if ($("#preset-repeat")) $("#preset-repeat").value = chosen.repeat_penalty;
     };
     const adviseBtn = $("#advise-btn");
     if (adviseBtn) adviseBtn.onclick = async () => {
