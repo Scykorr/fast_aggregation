@@ -217,21 +217,10 @@ def cuda_for_node(os_name: str, arch: str, driver: str | None, gpu_name: str = "
     return {"build": "", "reason": "Для этой ОС отдельная CUDA-сборка llama.cpp не выбирается. Узел остаётся на CPU или Vulkan."}
 
 
-def choose_parallel(free_mb: int, ctx: int, waiting: int = 0) -> dict:
-    room = int(free_mb or 0)
-    if room < 6000:
-        slots, each = 1, min(int(ctx or 2048), 2048)
-        detail = "На слабой карте один слот и короткий контекст, чтобы запрос не завис."
-    elif room < 12000:
-        slots, each = 2, min(int(ctx or 4096), 4096)
-        detail = "Два слота: памяти хватает на пару диалогов."
-    else:
-        slots, each = 4, int(ctx or 8192)
-        detail = "Четыре слота по свободной памяти сильной карты."
-    if waiting > 2 and slots > 1:
-        slots -= 1
-        detail += " Очередь длинная, один слот убран."
-    return {"parallel": slots, "ctx": each, "detail": detail}
+def choose_parallel(free_mb: int, ctx: int, waiting: int = 0, min_ctx: int = 4096) -> dict:
+    from fast_aggregation.cluster.ladder import choose_parallel as _choose
+
+    return _choose(free_mb, ctx, waiting, min_ctx)
 
 
 def choose_cache_reuse(free_mb: int) -> int:

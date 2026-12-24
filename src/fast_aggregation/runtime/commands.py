@@ -92,6 +92,7 @@ def llama_server_argv(
     draft_max: int = 8,
     lora_path: str | None = None,
     lora_scale: float | None = None,
+    loras: list | None = None,
     mmproj_path: str | None = None,
     enable_jinja: bool = False,
     override_tensors: list[str] | None = None,
@@ -129,18 +130,30 @@ def llama_server_argv(
         ]
     )
     kind = (cache_type or "f16").strip().lower()
+    if kind not in {"f16", "q8_0", "q4_0"}:
+        kind = "f16"
+    argv.extend(["--cache-type-k", kind, "--cache-type-v", kind])
     if kind in {"q8_0", "q4_0"}:
-        argv.extend(["--cache-type-k", kind, "--cache-type-v", kind, "--flash-attn", "on"])
+        argv.extend(["--flash-attn", "on"])
     if cache_reuse and cache_reuse > 0:
         argv.extend(["--cache-reuse", str(int(cache_reuse))])
     if slot_save_path:
         argv.extend(["--slot-save-path", slot_save_path])
     if draft_path:
         argv.extend(["--model-draft", draft_path, "--draft-max", str(max(1, int(draft_max or 8)))])
-    if lora_path:
-        argv.extend(["--lora", lora_path])
-        if lora_scale is not None:
-            argv.extend(["--lora-scale", str(lora_scale)])
+    chosen = list(loras or [])
+    if lora_path and not chosen:
+        chosen = [{"path": lora_path, "scale": 1 if lora_scale is None else lora_scale}]
+    usable = [item for item in chosen if str((item or {}).get("path") or "")]
+    if len(usable) == 1:
+        path = str(usable[0].get("path"))
+        argv.extend(["--lora", path])
+        scale = usable[0].get("scale")
+        if scale is not None:
+            argv.extend(["--lora-scale", str(scale)])
+    else:
+        for item in usable:
+            argv.extend(["--lora-scaled", str(item.get("path")), str(item.get("scale") if item.get("scale") is not None else 1)])
     if mmproj_path:
         argv.extend(["--mmproj", mmproj_path])
     if enable_jinja:

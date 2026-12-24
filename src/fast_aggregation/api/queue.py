@@ -21,6 +21,7 @@ class GenerationQueue:
         self._holders: list[str] = []
         self._seq = 0
         self._turns: dict[str, int] = {}
+        self.started_at: float | None = None
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -61,12 +62,18 @@ class GenerationQueue:
                     self.waiting -= 1
                     self.active += 1
                     self._holders.append(name)
+                    if self.started_at is None:
+                        import time
+
+                        self.started_at = time.time()
                     return True
                 self._lock.wait()
 
     def release(self, client: str | None = None) -> None:
         with self._lock:
             self.active = max(0, self.active - 1)
+            if self.active == 0:
+                self.started_at = None
             finished = ""
             if client and client in self._holders:
                 self._holders.remove(client)

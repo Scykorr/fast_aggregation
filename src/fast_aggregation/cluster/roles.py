@@ -55,6 +55,7 @@ class AuxCandidate:
     free_mb: int
     backend: str
     split_weight: int = 0
+    bandwidth_mbps: float | None = None
 
 
 def place_auxiliary(candidates: list[AuxCandidate], need_mb: int) -> AuxCandidate | None:
@@ -66,6 +67,9 @@ def place_auxiliary(candidates: list[AuxCandidate], need_mb: int) -> AuxCandidat
     fitting = [item for item in candidates if item.free_mb >= need_mb]
     if not fitting:
         return None
+    from fast_aggregation.cluster.b74 import prefer_slow_aux
+
+    fitting = prefer_slow_aux(fitting)
     outside = [item for item in fitting if item.split_weight <= 0]
     pool = outside or fitting
     return max(pool, key=lambda item: (item.split_weight <= 0, item.free_mb, item.backend != "cpu"))

@@ -31,7 +31,7 @@ from fast_aggregation.node.service import NodeService
 from fast_aggregation.resources.probe import normalize_arch
 from fast_aggregation.runtime.commands import llama_server_argv, preview_command
 from fast_aggregation.runtime.downloads import ensure_runtime, executable, missing_runtime_message, required_runtime_names
-from fast_aggregation.runtime.processes import ManagedProcess, reap_orphaned_servers
+from fast_aggregation.runtime.processes import ManagedProcess, kill_process_tree, pid_alive, reap_orphaned_servers
 from fast_aggregation.runtime.releases import engine_backend
 
 log = logging.getLogger("fast_aggregation")
@@ -64,6 +64,8 @@ class CoordinatorService:
         self.release = release
         self.engine_port = engine_port
         self.node = node
+        if node is not None:
+            node._supervisor_delegate = self.supervise_once
         self.client = client or HttpNodeClient(token=token)
         self.background = background
         self._process_factory = process_factory or _default_process
@@ -165,6 +167,8 @@ class CoordinatorService:
         self._stop.clear()
         self._thread = threading.Thread(target=self._poll_loop, name="fa-poll", daemon=True)
         self._thread.start()
+        self._supervisor_thread = threading.Thread(target=self._supervisor_loop, name="fa-supervisor", daemon=True)
+        self._supervisor_thread.start()
         self._schedule_restore()
 
     def shutdown(self) -> None:
@@ -212,6 +216,21 @@ class CoordinatorService:
                 if not rpc.get("running"):
                     row["availability"] = "starting"
                     row["online"] = True
+            view = (getattr(self, "_process_views", {}) or {}).get(node_id) or {}
+            if view:
+                row["processes"] = list(view.get("rows") or [])
+                row["process_banner"] = view.get("banner") or ""
+            if own and node_id == own:
+                row["processes"] = list(getattr(self, "_process_rows", []) or [])
+                row["process_banner"] = getattr(self, "_process_banner", "") or ""
+                row["local"] = True
+            extra = (getattr(self, "_net_notes", {}) or {}).get(node_id) or {}
+            if extra:
+                row["link_mbps"] = extra.get("link_mbps")
+                row["health_ms"] = extra.get("health_ms")
+                ping = extra.get("ping") or {}
+                row["ping_ms"] = ping.get("ms")
+                row["ping_detail"] = ping.get("detail") or ""
         return rows
 
     def apply_payload(self, payload: dict, *, manual: bool) -> None:
@@ -242,6 +261,24 @@ class CoordinatorService:
             mac=str(payload.get("mac") or "") or None,
             rpc_cache=payload.get("rpc_cache") if isinstance(payload.get("rpc_cache"), dict) else None,
         )
+        notes = getattr(self, "_firewall_notes", None)
+        if not isinstance(notes, dict):
+            notes = {}
+            self._firewall_notes = notes
+        banner = str(payload.get("firewall_banner") or "")
+        if banner:
+            notes[node_id] = banner
+        else:
+            notes.pop(node_id, None)
+        if "processes" in payload or payload.get("process_banner"):
+            views = getattr(self, "_process_views", None)
+            if not isinstance(views, dict):
+                views = {}
+                self._process_views = views
+            views[node_id] = {
+                "rows": list(payload.get("processes") or []),
+                "banner": str(payload.get("process_banner") or ""),
+            }
 
     def add_manual(self, address: str) -> dict:
         host, port = parse_address(address)
@@ -262,10 +299,20 @@ class CoordinatorService:
             raise FastAggError("Узел не найден")
 
     def preview_plan(self, *, allow_cpu: bool, reserve_mb: int, need_mb: float | None = None) -> PlacementPlan:
+        nodes = self._nodes_after_aux()
+        notes = getattr(self, "_net_notes", {}) or {}
+        for node in nodes:
+            extra = notes.get(node.node_id) or {}
+            link = extra.get("link_mbps")
+            if link and not node.bandwidth_mbps:
+                node.bandwidth_mbps = float(link)
+            elif link and node.bandwidth_mbps:
+                node.bandwidth_mbps = min(float(node.bandwidth_mbps), float(link))
+        extra = int(float((getattr(self, "_profile", None) or {}).get("vram_reserve_gb") or 0) * 1024)
         return plan_placement(
-            self._nodes_after_aux(),
+            nodes,
             allow_cpu=allow_cpu,
-            reserve_mb=reserve_mb,
+            reserve_mb=int(reserve_mb or 0) + extra,
             need_mb=need_mb,
         )
 
@@ -412,22 +459,44 @@ class CoordinatorService:
 
         notes = [f"Для Docker: {self.rag_state()['docker_url']}"]
         if self.phase != "running":
-            chat = self._first_chat_model()
-            if chat is not None:
+            saved = dict(getattr(self, "_persisted_llm", None) or {})
+            if saved.get("model_path") or saved.get("hf_repo"):
                 try:
                     self.start_cluster(
-                        model_path=str(chat),
-                        hf_repo=None,
-                        ctx_size=4096,
-                        parallel=1,
-                        allow_cpu=False,
-                        reserve_mb=512,
+                        model_path=saved.get("model_path"),
+                        hf_repo=saved.get("hf_repo"),
+                        ctx_size=saved.get("ctx_size"),
+                        parallel=int(saved.get("parallel") or 1),
+                        allow_cpu=bool(saved.get("allow_cpu")),
+                        reserve_mb=int(saved.get("reserve_mb") or 512),
+                        cache_type=str(saved.get("cache_type") or "f16"),
+                        cache_reuse=int(saved.get("cache_reuse") or 256),
+                        slot_save_path=saved.get("slot_save_path") or None,
+                        placement=str(saved.get("placement") or "auto"),
+                        moe=bool(saved.get("moe")),
+                        tune=bool(saved.get("tune")),
+                        disable_thinking=bool(saved.get("disable_thinking")),
                     )
-                    notes.append(f"Запущен {chat.name}")
+                    notes.append(f"Запущена сохранённая модель {Path(str(saved.get('model_path') or saved.get('hf_repo'))).name}")
                 except FastAggError as exc:
                     notes.append(str(exc))
             else:
-                notes.append("Чат-модели в папках нет")
+                chat = self._first_chat_model()
+                if chat is not None:
+                    try:
+                        self.start_cluster(
+                            model_path=str(chat),
+                            hf_repo=None,
+                            ctx_size=4096,
+                            parallel=1,
+                            allow_cpu=False,
+                            reserve_mb=512,
+                        )
+                        notes.append(f"Запущен {chat.name}")
+                    except FastAggError as exc:
+                        notes.append(str(exc))
+                else:
+                    notes.append("Чат-модели в папках нет")
         for role in ("embedding", "rerank"):
             try:
                 spec = self.prepare_role(role)
@@ -439,18 +508,20 @@ class CoordinatorService:
         state["notes"] = notes
         return state
 
-    def prepare_role(self, role: str) -> dict:
+    def prepare_role(self, role: str, node_id: str | None = None, device: str = "") -> dict:
         from fast_aggregation.cluster.modelfolders import find_gguf
         from fast_aggregation.cluster.roles import SUGGESTED_ROLES
 
         if role not in SUGGESTED_ROLES:
             raise FastAggError("Роль должна быть embedding или rerank")
+        self._reset_role_check(role)
         spec = SUGGESTED_ROLES[role]
         found = find_gguf(self.model_folders(), str(spec["gguf"]))
         if found is None:
             job = self.start_role_download(role)
             return {"role": role, "status": "downloading", "detail": job.get("detail") or "Скачивание", "job": job}
-        return self.assign_role(role, None, str(found))
+        chosen = None if not node_id or node_id == "auto" else node_id
+        return self.assign_role(role, chosen, str(found), pin=bool(chosen), device=device)
 
     def start_role_download(self, role: str) -> dict:
         from fast_aggregation.cluster.roles import SUGGESTED_ROLES
@@ -539,7 +610,7 @@ class CoordinatorService:
         local = local_installer(folder)
         lan = ""
         if getattr(self, "public_host", "") and local is not None:
-            lan = f"http://{self.public_host}:{getattr(self, 'public_port', 47080)}/updates/setup.exe"
+            lan = f"{self._dashboard_scheme()}://{self.public_host}:{getattr(self, 'public_port', 47080)}/updates/setup.exe"
         plan = choose_update_source(local=local, lan_url="", github_url="", online=False)
         plan["job"] = getattr(self, "_update_job", None)
         plan["lan_url"] = lan
@@ -699,7 +770,7 @@ class CoordinatorService:
         for node in self.listed_nodes():
             res = node.get("resources") or {}
             gpus = res.get("gpus") or []
-            gpu = gpus[0] if gpus else {}
+            gpu = _discrete_gpu(gpus)
             label = str(node.get("label") or node.get("name") or node.get("host"))
             raw: list[str] = []
             for key in (str(node.get("name") or ""), label):
@@ -728,6 +799,83 @@ class CoordinatorService:
                 }
             )
         return rows
+
+    def diagnostics_text(self) -> str:
+        """Один текст для буфера: версии, роли, журналы и форма запуска. Без паролей и токенов."""
+
+        lines = [f"fastagg {full_version()}"]
+        view = self.integration_view()
+        for key, title in (("llm", "Модель"), ("embedding", "Эмбеддинги"), ("reranker", "Реранкер")):
+            row = view.get(key) or {}
+            check = row.get("check") or {}
+            lines.append(
+                f"{title}: state={row.get('state') or row.get('status') or ''} node={row.get('node_name') or row.get('node_label') or ''} error={row.get('error') or check.get('error') or ''}"
+            )
+            if check.get("detail"):
+                lines.append(f"  проверка: {check.get('detail')}")
+        lines.append("Узлы:")
+        for node in self.listed_nodes():
+            lines.append(
+                f"- {node.get('label') or node.get('name')} {node.get('host')} версия {node.get('version') or 'н/д'} online={node.get('online')}"
+            )
+        update = self.cluster_update_view()
+        if update.get("banner") or update.get("manual"):
+            lines.append("Версии различаются.")
+            if update.get("manual_text"):
+                lines.append(str(update["manual_text"]))
+        profile = self.profile_view()
+        for secret in ("token", "password", "hf_token"):
+            profile.pop(secret, None)
+        lines.append("Форма запуска: " + ", ".join(f"{key}={profile.get(key)}" for key in ("ctx_size", "cache_type", "placement", "moe", "disable_thinking", "model_path")))
+        cluster = self.cluster_view()
+        lines.append("Состояние кластера: " + str(cluster.get("llm") or {}))
+        slots = cluster.get("slots") or {}
+        lines.append(f"Слоты: занято {slots.get('busy', 0)} из {slots.get('total', 0)}, {slots.get('elapsed_sec', 0)} с, зависание={slots.get('hung')}")
+        try:
+            from fast_aggregation.api.bridge import ServiceBridge
+
+            lines.append("health: " + str(ServiceBridge(self).health()))
+        except Exception as exc:
+            lines.append(f"health: {exc}")
+        props = self._engine_props() if hasattr(self, "_engine_props") else {}
+        if props:
+            lines.append("props: " + str({key: props.get(key) for key in ("n_ctx", "total_slots", "kv_unified", "model_path") if key in props or True}))
+        snap = self.engine_snapshot()
+        lines.append("slots: " + str(snap.get("slots") or []))
+        launch = self._launch or {}
+        lines.append("Последний запуск: " + ", ".join(f"{key}={launch.get(key)}" for key in ("model_path", "ctx_size", "parallel", "cache_type", "placement")))
+        from fast_aggregation.cluster.crashlog import last_crash, load_crashes
+
+        crash = last_crash(self.data_dir)
+        if crash:
+            lines.append(
+                f"Последнее падение: {crash.get('at')} {crash.get('role')} код {crash.get('code')}"
+            )
+            if crash.get("tail"):
+                lines.append(str(crash.get("tail")))
+        history = load_crashes(self.data_dir)
+        if history:
+            lines.append(f"Сбоев в журнале: {len(history)}")
+        logs = self.data_dir / "logs"
+        for name in ("llama-server.log", "llama-server-next.log", "rpc-server.log"):
+            path = logs / name
+            if path.is_file():
+                tail = path.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+                lines.append(f"Хвост {name}:")
+                lines.extend(tail)
+        for role in ("embedding", "rerank", "llm"):
+            excerpt = self._aux_log_excerpt(role) if role != "llm" else ""
+            if role == "llm" and self.engine is not None:
+                excerpt = " | ".join(self.engine.tail(8))
+            if excerpt:
+                lines.append(f"Журнал {role}: {excerpt}")
+        roles = getattr(self, "_roles", {}) or {}
+        for role, spec in roles.items():
+            if spec.get("log_tail"):
+                lines.append(f"Последний журнал запуска {role}: {spec.get('log_tail')}")
+        from fast_aggregation.cluster.diagnostics import redact
+
+        return redact("\n".join(lines))
 
     def diagnostics_zip(self) -> bytes:
         import io
@@ -1023,6 +1171,48 @@ class CoordinatorService:
         if text:
             raise FastAggError(text)
 
+    def _note_cached_weights(self, plan, model_path: str) -> None:
+        """Дешёвый отпечаток файла или тёплый кэш RPC: повторно веса по 100 Мбит не везём."""
+
+        from fast_aggregation.cluster.bench import file_fingerprint
+
+        skip: dict[str, bool] = {}
+        path = Path(model_path) if model_path else None
+        if path is None or not path.is_file() or plan is None:
+            self._weight_skip = skip
+            return
+        size = path.stat().st_size
+        fingerprint = file_fingerprint(path)
+        local = self.node.settings.node_id if self.node is not None else ""
+        seen: set[str] = set()
+        for device in plan.devices:
+            if device.node_id in seen or (local and device.node_id == local):
+                seen.add(device.node_id)
+                continue
+            seen.add(device.node_id)
+            tracked = self.registry.get(device.node_id)
+            present = False
+            if tracked is not None:
+                method = getattr(self.client, "weight_present", None)
+                if method is not None and tracked.host and tracked.http_port:
+                    try:
+                        data = method(
+                            tracked.host,
+                            tracked.http_port,
+                            {"name": path.name, "size": size, "fingerprint": fingerprint},
+                        )
+                        present = bool(isinstance(data, dict) and data.get("present"))
+                    except FastAggError:
+                        present = False
+                cache = tracked.rpc_cache if isinstance(tracked.rpc_cache, dict) else {}
+                share = sum(item.share for item in plan.devices if item.node_id == device.node_id)
+                goal_mb = (size / (1024 * 1024)) * share
+                if goal_mb > 0 and float(cache.get("size_mb") or 0) >= goal_mb * 0.8:
+                    present = True
+            if present:
+                skip[device.node_id] = True
+        self._weight_skip = skip
+
     def _stamp_engine_env(self, process) -> None:
         if not hasattr(process, "env"):
             return
@@ -1098,7 +1288,21 @@ class CoordinatorService:
         per = kv_bytes_per_token(meta, cache)
         plan = self.preview_plan(allow_cpu=allow_cpu, reserve_mb=reserve_mb, need_mb=weight or None)
         usable = sum(device.memory_mb for device in plan.devices)
-        return largest_context(usable_mib=usable, weight_mib=weight, bytes_per_token=per, parallel=parallel)
+        picked = largest_context(usable_mib=usable, weight_mib=weight, bytes_per_token=per, parallel=parallel)
+        per_node = []
+        seen: set[str] = set()
+        for device in plan.devices:
+            if device.node_id in seen:
+                continue
+            seen.add(device.node_id)
+            share = sum(item.memory_mb for item in plan.devices if item.node_id == device.node_id)
+            row = largest_context(usable_mib=share, weight_mib=weight * max(device.share, 0), bytes_per_token=per, parallel=parallel)
+            per_node.append({"name": device.node_name, "ctx": row.get("ctx") or 0, "memory_mb": round(share)})
+        if per_node:
+            picked["per_node"] = per_node
+            bits = [f"{item['name']}: до {item['ctx']}" for item in per_node]
+            picked["explanation"] = (picked.get("explanation") or "") + " По узлам: " + ", ".join(bits) + "."
+        return picked
 
     def prepare_nodes(self, model_path: str, when: str = "") -> dict:
         from fast_aggregation.cluster.fit import estimate_need
@@ -1326,6 +1530,7 @@ class CoordinatorService:
             return
         if getattr(self, "_watch_stopped", False):
             return
+        self._record_dead_processes(dead)
         if "llama-server" in dead and self._remote_nodes_offline():
             stamp = time.strftime("%H:%M:%S")
             self._watch_banner = f"{stamp} Узел ещё не ответил. Повтор не считается в лимит."
@@ -1346,24 +1551,11 @@ class CoordinatorService:
         self._watch_history = history[-20:]
         if attempt > 3 or "llama-server" not in dead or not self._launch:
             return
+        if self._work_busy():
+            self._defer_model_change()
+            return
         launch = dict(self._launch)
-        try:
-            self.start_cluster(
-                model_path=launch.get("model_path"),
-                hf_repo=launch.get("hf_repo"),
-                ctx_size=launch.get("ctx_size"),
-                parallel=int(launch.get("parallel") or 1),
-                allow_cpu=bool(launch.get("allow_cpu")),
-                reserve_mb=int(launch.get("reserve_mb") or 512),
-                cache_type=str(launch.get("cache_type") or "f16"),
-                cache_reuse=int(launch.get("cache_reuse") or 256),
-                slot_save_path=launch.get("slot_save_path") or None,
-                placement=str(launch.get("placement") or "auto"),
-                restart=True,
-                draft_path=launch.get("draft_path") or None,
-            )
-        except FastAggError as exc:
-            self._watch_banner = str(exc)
+        self._spawn("llm-restart", lambda: self._restart_llm(launch, reason="llama-server остановился"))
 
     def _remote_nodes_offline(self) -> bool:
         own = self.node.settings.node_id if self.node is not None else ""
@@ -1454,6 +1646,7 @@ class CoordinatorService:
         latest_version = str(latest.get("version") or "")
         differ = any(versions_differ(row.get("version"), version) for row in rows if row.get("role") == "node")
         manual = [row["name"] for row in rows if row.get("action") == "manual"]
+        self._reconcile_rollout_with_live(rows, version)
         return {
             "coordinator_version": version,
             "latest": latest_version,
@@ -1463,9 +1656,102 @@ class CoordinatorService:
             "banner": differ,
             "manual": manual,
             "manual_text": MANUAL if manual else "",
-            "history": self._update_history()[-1:],
+            "history": self._visible_update_history(version),
             "job": self._public_rollout_job(),
         }
+
+    def _live_row_for_job_node(self, key: str, item: dict, rows: list[dict]) -> dict | None:
+        host = str((item or {}).get("host") or "")
+        needle = str(key or "")
+        for row in rows:
+            if row.get("role") != "node":
+                continue
+            name = str(row.get("name") or "")
+            row_host = str(row.get("host") or "")
+            if needle and needle in {name, row_host}:
+                return row
+            if host and host == row_host:
+                return row
+            if needle and (needle in name or name.startswith(needle)):
+                return row
+        return None
+
+    def _reconcile_rollout_with_live(self, rows: list[dict], coordinator_version: str) -> None:
+        """Живая версия узла важнее старого отчёта обновления."""
+
+        from fast_aggregation.version import version_parts
+
+        job = getattr(self, "_rollout_job", None)
+        if not isinstance(job, dict):
+            return
+        nodes = job.get("nodes")
+        if not isinstance(nodes, dict):
+            nodes = {}
+            job["nodes"] = nodes
+        running = job.get("status") == "running"
+        changed = False
+        stale_keys: list[str] = []
+        for key, item in list(nodes.items()):
+            if not isinstance(item, dict):
+                continue
+            row = self._live_row_for_job_node(str(key), item, rows)
+            if row is None:
+                continue
+            live = str(row.get("version") or "")
+            if live and item.get("version") != live:
+                item["version"] = live
+                changed = True
+            if running or not live:
+                nodes[key] = item
+                continue
+            recorded = str(item.get("version") or "")
+            target = str(job.get("target") or job.get("from") or recorded or "")
+            current = live == str(coordinator_version or "") or version_parts(live) >= version_parts(coordinator_version)
+            older_attempt = bool(target) and version_parts(live) > version_parts(target)
+            stuck = str(item.get("status") or "") in {"rolled_back", "error", "failed", "rollback"} or (
+                item.get("percent") == 0 and "откат" in str(item.get("detail") or "")
+            )
+            if current or older_attempt:
+                if stuck or item.get("detail") not in {"", "уже актуален", None}:
+                    item["status"] = "updated"
+                    item["detail"] = "уже актуален"
+                    item["percent"] = None
+                    changed = True
+                stale_keys.append(str(key))
+            nodes[key] = item
+        remote = [row for row in rows if row.get("role") == "node"]
+        all_current = bool(remote) and all(
+            str(row.get("version") or "") == str(coordinator_version or "")
+            or version_parts(str(row.get("version") or "")) >= version_parts(coordinator_version)
+            for row in remote
+        )
+        target = str(job.get("target") or job.get("from") or "")
+        old_job = bool(target) and version_parts(coordinator_version) > version_parts(target)
+        if not running and (all_current or old_job) and job.get("status") in {"error", "stopped", "cancelled", "rolled_back"}:
+            job["status"] = "done"
+            job["stage"] = "done"
+            job["detail"] = ""
+            job["percent"] = 100
+            changed = True
+        if changed:
+            self._rollout_job = job
+            self._write_rollout_job()
+
+    def _visible_update_history(self, coordinator_version: str) -> list:
+        from fast_aggregation.version import version_parts
+
+        items = self._update_history()[-1:]
+        if not items:
+            return []
+        last = items[0] if isinstance(items[0], dict) else {}
+        target = str(last.get("to") or last.get("from") or "")
+        if target and version_parts(coordinator_version) > version_parts(target):
+            return []
+        summary = str(last.get("summary") or "")
+        if "откат не выполнен" in summary or "WRONG_VERSION_NUMBER" in summary:
+            if target and version_parts(coordinator_version) > version_parts(target):
+                return []
+        return items
 
     def _update_history(self) -> list:
         import json
@@ -1580,7 +1866,7 @@ class CoordinatorService:
                     raise FastAggError("Установщик не найден в папке updates, в загрузках и рядом с программой. Повторная установка маленького setup сама кладёт файл в updates.")
                 self._set_rollout(stage="backup", detail="Резервная копия")
                 digest = file_sha256(installer)
-                url = f"http://{self.public_host}:{getattr(self, 'public_port', 47080)}/v1/updates/installer"
+                url = f"{self._dashboard_scheme()}://{self.public_host}:{getattr(self, 'public_port', 47080)}/v1/updates/installer"
                 token = self.token
 
                 def backup(name: str) -> None:
@@ -1624,6 +1910,11 @@ class CoordinatorService:
                         elif job["nodes"].get(str(row.get("name") or ""), {}).get("status") == "waiting":
                             self._node_rollout(row, "downloading", "скачивает установщик с координатора")
                     if holder.get("error") is not None:
+                        text = str(holder["error"])
+                        if "404" in text or "Not Found" in text:
+                            from fast_aggregation.cluster.rollout import MANUAL_HINT
+
+                            raise FastAggError(f"{row.get('name')}: слишком старая версия, удалённое обновление не принято. {MANUAL_HINT}")
                         raise holder["error"]
                     result = holder.get("result") or {}
                     if result.get("status") == "accepted" and progress is not None:
@@ -1699,6 +1990,10 @@ class CoordinatorService:
                         return False
                     return bool(report.get("ok"))
 
+                try:
+                    self.stop_cluster()
+                except Exception:
+                    log.exception("Остановка перед обновлением не удалась, узлы всё равно обновляются")
                 results = run_rollout(
                     rows=view["rows"],
                     target=target,
@@ -1931,26 +2226,108 @@ class CoordinatorService:
             if public.get("available"):
                 public["check"] = public_check(None)
             return public
-        public["check"] = public_check(row)
+        if row.get("state") == "absent":
+            public["check"] = self._shown_check(public, public_check(row))
+            public["available"] = False
+            public["error"] = None
+            return public
+        shown = self._shown_check(public, public_check(row))
+        launch_error = str(public.get("error") or "")
+        probe_error = str(shown.get("error") or "")
+        if launch_error and (not probe_error or "не размещена" in probe_error):
+            shown["error"] = launch_error
+            shown["detail"] = launch_error
+        public["check"] = shown
         if row.get("state") == "ok":
             public["available"] = True
         elif row.get("state") in {"down", "degraded"}:
             public["available"] = False
             public["state"] = "failed"
-            public["error"] = row.get("error") or row.get("detail")
+            public["error"] = shown.get("error") or launch_error or shown.get("detail")
         return public
+
+    def _role_busy(self, key: str) -> bool:
+        """Только пока сама модель стартует или останавливается. Назначенную роль уже можно опрашивать."""
+
+        return bool(key == "llm" and self.phase in {"starting", "stopping"})
+
+    def _role_in_grace(self, key: str) -> bool:
+        """Пока роль только что запущена или качается, закрытый порт не считается падением."""
+
+        spec = (getattr(self, "_roles", {}) or {}).get(key) or {}
+        status = str(spec.get("status") or "")
+        job = getattr(self, "_role_job", None) or {}
+        if job.get("role") == key and job.get("status") == "running":
+            return True
+        if not (spec.get("replacing") or status in {"starting", "replacing", "assigned", "downloading"}):
+            return False
+        started = float(spec.get("launch_at") or 0)
+        if started <= 0:
+            return False
+        grace = 600.0 if status == "downloading" or (job.get("role") == key and job.get("status") == "running") else 120.0
+        return (time.time() - started) < grace
+
+    def _reset_role_check(self, key: str) -> None:
+        from fast_aggregation.cluster.role_health import fresh_check
+
+        checks = dict(getattr(self, "_role_checks", {}) or {})
+        row = dict(checks.get(key) or fresh_check())
+        row["fails"] = 0
+        row["restarts"] = []
+        row["restart_blocked"] = False
+        row["state"] = "checking"
+        row["detail"] = "запускается…"
+        row["error"] = ""
+        checks[key] = row
+        self._role_checks = checks
+
+    def _aux_log_excerpt(self, role: str) -> str:
+        spec = (getattr(self, "_roles", {}) or {}).get(role) or {}
+        node_id = str(spec.get("node_id") or "")
+        node = self.registry.get(node_id) if node_id else None
+        return self._read_role_log(node, role)
+
+    def _read_role_log(self, node, role: str) -> str:
+        local = self.node.settings.node_id if self.node is not None else ""
+        lines: list[str] = []
+        if self.node is not None and (node is None or (local and getattr(node, "node_id", "") == local)):
+            path = self.data_dir / "logs" / f"aux-{role}.log"
+            if path.is_file():
+                try:
+                    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    lines = []
+        elif node is not None:
+            method = getattr(self.client, "read_logs", None)
+            if method is not None and getattr(node, "host", "") and getattr(node, "http_port", 0):
+                try:
+                    payload = method(node.host, node.http_port, role, False)
+                    lines = list(payload.get("lines") or []) if isinstance(payload, dict) else []
+                except FastAggError:
+                    lines = []
+        tail = [line.strip() for line in lines if line.strip()][-6:]
+        return " | ".join(tail)
+
+    def _role_configured(self, key: str) -> bool:
+        spec = (getattr(self, "_roles", {}) or {}).get(key) or {}
+        if spec.get("model_path"):
+            return True
+        status = str(spec.get("status") or "")
+        return status in {"assigned", "starting", "up", "failed", "replacing"}
 
     def _maybe_probe_roles(self) -> None:
         now = time.time()
         if now - float(getattr(self, "_role_probe_at", 0) or 0) < 20:
             return
+        if self._job_alive("role-probe"):
+            return
         self._role_probe_at = now
-        self.probe_roles_once(now=now)
+        self._spawn("role-probe", lambda: self.probe_roles_once(now=now, defer=True))
         if now - float(getattr(self, "_link_probe_at", 0) or 0) >= 300:
             self._link_probe_at = now
             self.measure_links()
 
-    def probe_roles_once(self, *, now: float | None = None, results: dict | None = None) -> dict:
+    def probe_roles_once(self, *, now: float | None = None, results: dict | None = None, defer: bool = False) -> dict:
         """Один проход живых проверок. results подменяет сеть в тестах: role -> (ok, error, latency_ms)."""
 
         from fast_aggregation.cluster.role_health import fresh_check, mark_restart, note_result, restart_due
@@ -1963,22 +2340,116 @@ class CoordinatorService:
             ("rerank", self._probe_rerank),
             ("llm", self._probe_llm),
         ):
+            spec = (getattr(self, "_roles", {}) or {}).get(key) or {}
+            if spec.get("status") == "stopped":
+                checks[key] = {
+                    "state": "absent",
+                    "error": "",
+                    "detail": "остановлена",
+                    "last_ok": None,
+                    "latency_ms": None,
+                    "fails": 0,
+                    "restarts": [],
+                    "restart_blocked": False,
+                }
+                continue
+            if self._role_busy(key):
+                previous = dict(checks.get(key) or fresh_check())
+                previous["state"] = "checking"
+                previous["detail"] = "запускается…"
+                previous["error"] = ""
+                checks[key] = previous
+                continue
+            if key != "llm" and not self._role_configured(key):
+                checks[key] = {
+                    "state": "absent",
+                    "error": "",
+                    "detail": "не развёрнута",
+                    "last_ok": None,
+                    "latency_ms": None,
+                    "fails": 0,
+                    "restarts": [],
+                    "restart_blocked": False,
+                }
+                continue
             previous = checks.get(key) or fresh_check()
             if key in supplied:
                 ok, error, latency = supplied[key]
             else:
                 ok, error, latency = probe()
+            if key in {"embedding", "rerank"} and not ok and _connect_timeout(error) and int((previous or {}).get("fails") or 0) >= 2:
+                self._spawn(f"move-{key}", lambda key=key: self._move_failed_role(key))
+            if key in {"embedding", "rerank"} and not ok and self._role_in_grace(key):
+                current = dict(previous)
+                current["state"] = "checking"
+                current["detail"] = "запускается…"
+                current["error"] = ""
+                checks[key] = current
+                continue
+            if key in {"embedding", "rerank"} and not ok and _slow_aux_response(error):
+                current = dict(previous)
+                if previous.get("state") == "ok" or not previous.get("state"):
+                    current["state"] = "ok" if previous.get("last_ok") else "degraded"
+                current["detail"] = "Ответ роли медленный из-за загрузки CPU, это не падение."
+                current["error"] = ""
+                current["latency_ms"] = latency
+                checks[key] = current
+                continue
             current = note_result(previous, ok=ok, error=error, now=moment, latency_ms=latency)
-            if restart_due(current, moment):
+            if not ok:
+                tail = self._aux_log_excerpt(key)
+                if tail and tail not in str(current.get("error") or ""):
+                    current["error"] = (str(current.get("error") or error) + " Журнал: " + tail).strip()
+                    current["detail"] = current["error"]
+            if ok and key in {"embedding", "rerank"}:
+                self._promote_role(key)
+            if ok and key == "llm":
+                current.pop("fail_at", None)
+                note = str(getattr(self, "_llm_rpc_note", "") or "")
+                if note:
+                    current["detail"] = note
+            elif key == "llm" and not ok and not current.get("fail_at"):
+                current["fail_at"] = moment
+            if restart_due(current, moment) and self._restart_allowed(key, current, moment):
                 log.info("Перезапуск роли %s после %s неудачных проверок: %s", key, current.get("fails"), current.get("error"))
-                self._restart_checked_role(key)
+                if defer:
+                    self._spawn(f"restart-{key}", lambda key=key: self._restart_checked_role(key))
+                else:
+                    self._restart_checked_role(key)
                 current = mark_restart(current, moment)
                 log.info("Роль %s отправлена на перезапуск, попыток за окно: %s", key, len(current.get("restarts") or []))
             checks[key] = current
-        self._role_checks = checks
+        self._role_checks = self._heal_role_checks(checks)
         return checks
 
+    def _promote_role(self, key: str) -> None:
+        spec = (getattr(self, "_roles", {}) or {}).get(key)
+        if not spec:
+            return
+        changed = spec.get("status") != "up" or spec.get("state") != "available"
+        if spec.get("status") in {"assigned", "starting", "replacing", "up"}:
+            spec["status"] = "up"
+            spec["state"] = "available"
+            spec["error"] = None
+            spec["detail"] = "роль отвечает"
+            if changed:
+                self._save_persisted()
+
+    def _restart_allowed(self, key: str, current: dict, moment: float) -> bool:
+        if key == "llm" and self._work_busy():
+            self._defer_model_change()
+            return False
+        if key != "llm":
+            return True
+        started = float(current.get("fail_at") or moment)
+        if moment - started < 30:
+            return False
+        return True
+
     def _restart_checked_role(self, key: str) -> None:
+        if key == "llm" and self._work_busy():
+            self._defer_model_change()
+            return
         if key == "llm":
             launch = dict(getattr(self, "_persisted_llm", None) or self._launch or {})
             if not launch.get("model_path") and not launch.get("hf_repo"):
@@ -2030,11 +2501,22 @@ class CoordinatorService:
         row["fails"] = 0
         row["state"] = "checking"
         row["detail"] = "проверяем…"
+        row["error"] = ""
         checks[key] = row
         self._role_checks = checks
         log.info("Ручной перезапуск роли %s", key)
         self._restart_checked_role(key)
-        return {"role": key, "detail": "перезапуск роли запущен"}
+        spec = (getattr(self, "_roles", {}) or {}).get(key) or {}
+        row = dict(self._role_checks.get(key) or {})
+        if spec.get("status") == "up":
+            row.update({"state": "ok", "error": "", "detail": "роль отвечает", "fails": 0})
+        elif spec.get("error"):
+            from fast_aggregation.cluster.role_health import mark_restart
+
+            row = mark_restart(row, time.time())
+            row.update({"state": "degraded", "error": spec.get("error"), "detail": spec.get("error")})
+        self._role_checks[key] = row
+        return {"role": key, "detail": row.get("detail") or "перезапуск роли запущен"}
 
     def _probe_embedding(self) -> tuple[bool, str, float | None]:
         return self._probe_aux("embedding", {"input": ["ping"]}, "embeddings")
@@ -2042,12 +2524,17 @@ class CoordinatorService:
     def _probe_rerank(self) -> tuple[bool, str, float | None]:
         return self._probe_aux("rerank", {"query": "ping", "documents": ["a", "b"]}, "rerank")
 
-    def _probe_aux(self, role: str, payload: dict, kind: str) -> tuple[bool, str, float | None]:
+    def _probe_aux(self, role: str, payload: dict, kind: str, *, timeout: float | None = None) -> tuple[bool, str, float | None]:
         from fast_aggregation.api.bridge import CompatError, _call_role
 
         started = time.perf_counter()
         try:
-            data = _call_role(self, role, payload, kind, timeout=8)
+            spec = (getattr(self, "_roles", {}) or {}).get(role) or {}
+            from fast_aggregation.cluster.roles import role_on_cpu
+
+            if timeout is None:
+                timeout = 90 if role_on_cpu(spec) else 20
+            data = _call_role(self, role, payload, kind, timeout=timeout, allow_starting=True)
         except CompatError as exc:
             return False, str(exc.detail), None
         latency = (time.perf_counter() - started) * 1000
@@ -2058,30 +2545,153 @@ class CoordinatorService:
             return False, "Реранкер не вернул оценки", latency
         return True, "", latency
 
+    def _rpc_probe_timeout(self, node_id: str = "") -> float:
+        """Диагностический таймаут RPC. На медленном Wi-Fi 2 секунд мало, но это не повод гасить модель."""
+
+        tracked = self.registry.get(node_id) if node_id else None
+        rtt = float(getattr(tracked, "rtt_ms", 0) or 0) if tracked is not None else 0.0
+        mbps = float(getattr(tracked, "bandwidth_mbps", 0) or 0) if tracked is not None else 0.0
+        timeout = max(2.0, rtt / 1000.0 * 15.0)
+        if mbps and mbps < 100:
+            timeout = max(timeout, 8.0)
+        return min(20.0, timeout)
+
     def _probe_llm(self) -> tuple[bool, str, float | None]:
-        if self.phase != "running" or self.engine is None:
-            return False, "Модель не запущена", None
+        engine = self.engine
+        if self.phase != "running" or engine is None or not engine.running():
+            return False, "llama-server не запущен", None
         import httpx
 
         started = time.perf_counter()
-        problems = []
         try:
-            response = httpx.get(f"http://127.0.0.1:{self.engine_port}/health", timeout=3, trust_env=False)
+            response = httpx.get(f"http://127.0.0.1:{self.engine_port}/health", timeout=5, trust_env=False)
             if response.status_code >= 400:
-                problems.append(f"llama-server координатора ответил {response.status_code}")
+                return False, f"llama-server координатора ответил {response.status_code}", None
         except httpx.HTTPError as exc:
-            problems.append(f"llama-server координатора не ответил: {exc}")
+            return False, f"llama-server координатора не ответил: {exc}", None
+        notes = []
         if self.plan is not None:
             local = self.node.settings.node_id if self.node is not None else ""
             for device in self.plan.devices:
                 if local and device.node_id == local:
                     continue
-                if not _tcp_open(device.host, int(device.rpc_port or 0), timeout=2):
-                    problems.append(f"RPC {device.node_name}:{device.rpc_port} не отвечает (таймаут)")
+                timeout = self._rpc_probe_timeout(device.node_id)
+                if not _tcp_open(device.host, int(device.rpc_port or 0), timeout=timeout):
+                    notes.append(f"RPC {device.node_name}:{device.rpc_port} медленный, модель не перезапускаю")
+        self._llm_rpc_note = "; ".join(notes)
         latency = (time.perf_counter() - started) * 1000
-        if problems:
-            return False, "; ".join(problems), latency
         return True, "", latency
+
+    def _refresh_cluster_probes(self) -> None:
+        """Редкие чтения: ping и процессы видеокарты. Замер скачивания сюда не входит."""
+
+        from fast_aggregation.cluster.netwatch import ping_host, route_to
+
+        notes = getattr(self, "_net_notes", None)
+        if not isinstance(notes, dict):
+            notes = {}
+            self._net_notes = notes
+        for node in self.registry.cluster_nodes():
+            if not node.host:
+                continue
+            current = dict(notes.get(node.node_id) or {})
+            route = route_to(node.host) if not self._is_self_node(node) else {"ip": "127.0.0.1", "adapter": "loopback", "link_mbps": None}
+            current.update(route)
+            if self._is_self_node(node):
+                current["ping"] = {"available": False, "detail": "это эта машина", "ms": None, "loss": None}
+            else:
+                current["ping"] = ping_host(node.host)
+                if current["ping"].get("available") and current["ping"].get("ms") is not None:
+                    self.registry.upsert_details(node.node_id, rtt_ms=float(current["ping"]["ms"]), seen=False)
+                elif current["ping"].get("detail") == "ping недоступен":
+                    self.registry.upsert_details(node.node_id, reset_rtt=True, seen=False)
+            current["gpu_apps"] = self._gpu_apps_for(node)
+            notes[node.node_id] = current
+
+    def _gpu_apps_for(self, node) -> list[dict]:
+        if self._is_self_node(node):
+            from fast_aggregation.cluster.netwatch import parse_nvidia_apps
+
+            try:
+                import subprocess
+
+                completed = subprocess.run(
+                    ["nvidia-smi", "--query-compute-apps=pid,process_name,used_gpu_memory", "--format=csv,noheader,nounits"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return []
+            return parse_nvidia_apps((completed.stdout or "") + "\n" + (completed.stderr or ""))
+        method = getattr(self.client, "gpu_apps", None)
+        if method is None or not node.http_port:
+            return []
+        try:
+            payload = method(node.host, int(node.http_port))
+        except Exception:
+            return []
+        return list((payload or {}).get("apps") or []) if isinstance(payload, dict) else []
+
+    def cluster_view(self) -> dict:
+        launch = self._launch or {}
+        model = self.active_model() or {}
+        notes = getattr(self, "_net_notes", {}) or {}
+        nodes = []
+        for node in self.listed_nodes():
+            extra = dict(notes.get(str(node.get("node_id") or "")) or {})
+            gpus = []
+            resources = node.get("resources") or {}
+            for gpu in resources.get("gpus") or []:
+                total = gpu.get("vram_total_mb")
+                free = gpu.get("vram_free_mb")
+                used = (total - free) if total is not None and free is not None else None
+                gpus.append({"name": gpu.get("name"), "used_mb": used, "free_mb": free, "total_mb": total})
+            nodes.append(
+                {
+                    "name": node.get("name"),
+                    "node_id": node.get("node_id"),
+                    "version": node.get("version"),
+                    "host": node.get("host"),
+                    "adapter": extra.get("adapter") or "",
+                    "route_ip": extra.get("ip") or "",
+                    "link_mbps": extra.get("link_mbps"),
+                    "ping": extra.get("ping") or {"available": False, "detail": "ping недоступен", "ms": None, "loss": None},
+                    "download_mbps": node.get("bandwidth_mbps"),
+                    "health_ms": extra.get("health_ms"),
+                    "gpus": gpus,
+                    "gpu_apps": extra.get("gpu_apps") or [],
+                }
+            )
+        roles = {}
+        for key in ("embedding", "rerank"):
+            spec = (getattr(self, "_roles", {}) or {}).get(key) or {}
+            roles[key] = {
+                "node": spec.get("node_label") or spec.get("node_id") or "",
+                "device": spec.get("device") or spec.get("placement") or "",
+                "state": spec.get("status") or spec.get("state") or "",
+                "port": spec.get("bound_port") or spec.get("port"),
+            }
+        devices = []
+        if self.plan is not None:
+            devices = [{"name": device.node_name, "share": device.share} for device in self.plan.devices]
+        return {
+            "version": full_version(),
+            "nodes": nodes,
+            "llm": {
+                "name": model.get("name") or "",
+                "nodes": devices,
+                "requested_ctx": model.get("requested_ctx"),
+                "ctx": model.get("ctx"),
+                "per_request": model.get("per_request"),
+                "parallel": model.get("parallel") or 1,
+                "note": model.get("ctx_note") or "",
+            },
+            "roles": roles,
+            "slots": self._slot_summary(),
+            "version_warnings": list(getattr(self, "_version_warnings", []) or []),
+        }
 
     def measure_links(self) -> list[dict]:
         rows = []
@@ -2158,7 +2768,7 @@ class CoordinatorService:
 
     def integration_view(self) -> dict:
         roles = getattr(self, "_roles", {}) or {}
-        ctx = int((self._launch or {}).get("ctx_size") or 4096)
+        ctx = self.slot_context()
         model = ""
         if self._launch and self._launch.get("model_path"):
             model = Path(str(self._launch["model_path"])).name
@@ -2379,7 +2989,21 @@ class CoordinatorService:
             return None
         return preview_command(argv)
 
-    def start_cluster(
+    def start_cluster(self, **kwargs):
+        try:
+            return self._start_cluster_once(**kwargs)
+        except _RetryFit as step:
+            self._record_fit_step(step.reason)
+            return self.start_cluster(
+                **{
+                    **kwargs,
+                    "cache_type": step.cache,
+                    "ctx_size": step.ctx,
+                    "allow_cpu": step.cpu or kwargs.get("allow_cpu", False),
+                }
+            )
+
+    def _start_cluster_once(
         self,
         *,
         model_path: str | None,
@@ -2400,6 +3024,7 @@ class CoordinatorService:
         jinja: bool = False,
         moe: bool | None = None,
         tune: bool = False,
+        disable_thinking: bool = False,
     ) -> dict:
         moe_on = self._moe_flag(moe, model_path)
         with self._lock:
@@ -2416,6 +3041,12 @@ class CoordinatorService:
             active = self.active_model()
             same = bool(model_path and active and active.get("path") == model_path)
             was_running = self.phase == "running"
+            if self._work_busy() and (was_running or restart):
+                self._defer_model_change()
+                raise FastAggError(self._role_banner)
+            credit_mb = 0.0
+            if was_running and self.engine is not None and self.engine.running():
+                credit_mb = self._running_gpu_credit()
             if was_running and restart:
                 try:
                     self._project_fit(
@@ -2444,11 +3075,37 @@ class CoordinatorService:
             self._started_remote = []
             self._set_deploy("check", "Проверка сборки", 0)
             try:
+                self._requested_ctx = int(ctx_size or 0)
+                fitted = self._fit_before_launch(model_path, cache_type, ctx_size, allow_cpu, reserve_mb, credit_mb=credit_mb)
+                if fitted.get("deferred"):
+                    raise FastAggError(str(fitted["reason"]))
+                cache_type = str(fitted["cache_type"])
+                ctx_size = int(fitted["ctx_size"])
+                self._ctx_reason = str(fitted.get("ctx_reason") or "")
+                if self._requested_ctx and ctx_size < self._requested_ctx and not self._ctx_reason:
+                    self._ctx_reason = f"Контекст снижен с {self._requested_ctx} до {ctx_size}, потому что модель не влезла в память"
+                if fitted.get("cpu_layers"):
+                    allow_cpu = True
+                parallel = int(fitted["parallel"])
+                self._claim_engine_port()
                 self._validate_model(model_path, hf_repo)
+                self._check_loras(model_path)
                 if self.node is not None:
                     self.node.refresh_resources()
                     self.publish_local()
                 self._refresh_known_nodes()
+                if model_path and ctx_size == 0:
+                    try:
+                        hinted = self.suggest_context(
+                            model_path,
+                            cache=cache_type or "f16",
+                            parallel=parallel,
+                            allow_cpu=allow_cpu,
+                            reserve_mb=reserve_mb,
+                        )
+                        ctx_size = int(hinted.get("ctx") or 0) or 2048
+                    except FastAggError:
+                        ctx_size = 2048
                 need = estimate_need(model_path, ctx_size=ctx_size, parallel=parallel, cache=cache_type or "f16")
                 if same and restart and need is not None and self.node is not None:
                     from fast_aggregation.recovery import credit_gpu_free
@@ -2503,6 +3160,8 @@ class CoordinatorService:
                     "model_path": model_path,
                     "hf_repo": hf_repo,
                     "ctx_size": ctx_size,
+                    "requested_ctx": int(getattr(self, "_requested_ctx", 0) or ctx_size or 0),
+                    "ctx_reason": str(getattr(self, "_ctx_reason", "") or ""),
                     "parallel": parallel,
                     "allow_cpu": allow_cpu,
                     "reserve_mb": reserve_mb,
@@ -2513,8 +3172,10 @@ class CoordinatorService:
                     "draft_path": draft_path or "",
                     "lora_path": lora_path or "",
                     "lora_scale": lora_scale,
+                    "loras": list((getattr(self, "_profile", None) or {}).get("loras") or []),
                     "mmproj_path": mmproj_path or "",
                     "jinja": bool(jinja),
+                    "disable_thinking": bool(disable_thinking),
                 }
                 if not self._launch.get("mmproj_path") and model_path:
                     from fast_aggregation.cluster.v10 import find_mmproj
@@ -2567,9 +3228,20 @@ class CoordinatorService:
                 if tune:
                     plan.warnings.extend(apply_tuned_weights(plan))
                     free = min((device.memory_mb for device in plan.devices), default=0)
-                    picked = choose_parallel(free, int(ctx_size or 4096), self.generation_queue().snapshot().get("waiting", 0))
-                    self._launch["parallel"] = picked["parallel"]
-                    self._launch["ctx_size"] = picked["ctx"]
+                    requested = int(getattr(self, "_requested_ctx", 0) or ctx_size or 4096)
+                    floor = max(requested, int(ctx_size or 0), self._client_min_ctx())
+                    picked = choose_parallel(
+                        free,
+                        int(ctx_size or 4096),
+                        self.generation_queue().snapshot().get("waiting", 0),
+                        floor,
+                    )
+                    slots = max(1, int(picked["parallel"] or 1))
+                    total = max(int(picked["ctx"] or ctx_size or 4096), floor)
+                    if slots > 1 and total // slots < floor:
+                        slots = 1
+                    self._launch["parallel"] = slots
+                    self._launch["ctx_size"] = total
                     self._launch["cache_reuse"] = choose_cache_reuse(free)
                     plan.warnings.append(picked["detail"])
                 if not self._launch.get("slot_save_path") and model_path:
@@ -2586,16 +3258,15 @@ class CoordinatorService:
                 self._launch["nodes"] = seen_nodes
                 self._launch["override_tensors"] = rules
                 self.plan = plan
-                self._persisted_llm = dict(self._launch)
-                self._profile = dict(self._launch)
-                self._autostart = True
-                self._save_persisted()
                 if mode == "replica":
                     self._activate_replicas(str(model_path), need, int(ctx_size or 4096))
                     self.phase = "running"
+                    self._commit_llm()
+                    self._reprobe_kept_roles()
                     self._set_deploy("ready", "Реплики готовы", 100)
                     return self.state()
                 self._set_deploy("rpc", "Запуск RPC на узлах", 0, nodes=[])
+                self._note_version_mismatch(plan)
                 self._check_split_cache(plan, need)
                 self._start_workers(plan)
                 self._set_deploy("unpack", "Распаковка сборки", 0)
@@ -2613,22 +3284,28 @@ class CoordinatorService:
                     local_node_id=self.node.settings.node_id if self.node else None,
                     local_rpc_host=self._local_rpc_host(),
                     cache_type=str(self._launch.get("cache_type") or "f16"),
-                    cache_reuse=int(self._launch.get("cache_reuse") or 256),
+                    cache_reuse=0 if (self._profile or {}).get("prompt_cache") is False else int(self._launch.get("cache_reuse") or 256),
                     slot_save_path=self._launch.get("slot_save_path") or None,
                     draft_path=self._launch.get("draft_path") or None,
                     lora_path=self._launch.get("lora_path") or None,
                     lora_scale=self._launch.get("lora_scale"),
+                    loras=list((self._profile or {}).get("loras") or self._launch.get("loras") or []),
                     mmproj_path=self._launch.get("mmproj_path") or None,
                     enable_jinja=bool(self._launch.get("jinja")),
                     override_tensors=list(self._launch.get("override_tensors") or []),
                     ),
                 )
                 log_path = self.data_dir / "logs" / "llama-server.log"
+                try:
+                    self.supervise_once()
+                except Exception:
+                    log.exception("Надзор перед запуском модели")
                 process = self._process_factory(argv, binary.parent, log_path)
                 self._stamp_engine_env(process)
                 self.engine = process
                 process.start()
                 self._note_server_pid(process)
+                self._note_cached_weights(plan, model_path or "")
                 self._set_deploy("load", "Передача весов на узлы", 0)
                 if not self._wait_until_healthy():
                     tail = "\n".join(process.tail(40))
@@ -2660,6 +3337,8 @@ class CoordinatorService:
                             self.error = None
                             self._watch_banner = ""
                             self._llm_restore_error = None
+                            self._commit_llm()
+                            self._reprobe_kept_roles()
                             self._set_deploy("ready", self._moe_note, 100)
                             self.schedule_bench()
                             return self.state()
@@ -2667,6 +3346,7 @@ class CoordinatorService:
                     code = process.exit_code()
                     reason = getattr(self, "_load_reason", "") or "нет ответа /health"
                     code_text = f" Код выхода: {code}." if code not in (None, 0) else ""
+                    self._remember_crash("llama-server", code, tail)
                     raise RuntimeError_(
                         f"llama-server не ответил на /health. Причина: {reason}.{code_text} {tail}".rstrip()
                     )
@@ -2676,16 +3356,30 @@ class CoordinatorService:
                 self._watch_banner = ""
                 self._llm_restore_error = None
                 self._archive_recovery()
+                self._record_launch("ok")
+                self._commit_llm()
+                self._reprobe_kept_roles()
                 self._set_deploy("ready", "Готово", 100)
                 self.schedule_bench()
                 return self.state()
             except Exception as exc:
+                if self._work_busy() and was_running and self.engine is not None and self.engine.running():
+                    self.phase = "running"
+                    self.error = None
+                    self._defer_model_change()
+                    raise FastAggError(self._role_banner) from exc
                 if was_running and restart and self.phase == "starting" and self.engine is not None and self.engine.running():
                     self.phase = "running"
                     self.error = None
                     raise FastAggError(f"Перезапуск не начат, работающая модель на месте. {exc}") from exc
+                if self._can_retry_fit(exc, cache_type, ctx_size, allow_cpu):
+                    self._stop_processes(force=True, keep_local_rpc=True)
+                    self.phase = "idle"
+                    self.error = None
+                    raise self._fit_retry
                 self.error = str(exc)
                 self.phase = "error"
+                self._record_launch("oom_or_fail")
                 stage = str(self.deploy.get("label") or "запуск")
                 self._set_deploy("error", stage, self.deploy.get("percent"), detail=str(exc))
                 log.info("Запуск не удался, останавливаю процессы этого развёртывания")
@@ -2707,6 +3401,10 @@ class CoordinatorService:
             "name": name,
             "path": path,
             "ctx": launch.get("ctx_size"),
+            "requested_ctx": launch.get("requested_ctx") or launch.get("ctx_size"),
+            "parallel": int(launch.get("parallel") or 1),
+            "per_request": self.slot_context() if launch.get("ctx_size") else None,
+            "ctx_note": launch.get("ctx_reason") or "",
             "cache_type": launch.get("cache_type") or "f16",
             "placement": launch.get("placement") or "auto",
             "running": True,
@@ -2722,55 +3420,107 @@ class CoordinatorService:
             return None
         return {"name": Path(path).name if path else repo, "path": path}
 
-    def switch_model(self, model_path: str) -> dict:
+    def switch_model(
+        self,
+        model_path: str,
+        *,
+        ctx_size: int | None = None,
+        cache_type: str | None = None,
+        placement: str | None = None,
+        moe: bool | None = None,
+        allow_cpu: bool | None = None,
+        reserve_mb: int | None = None,
+        disable_thinking: bool | None = None,
+    ) -> dict:
         from fast_aggregation.cluster.fit import estimate_need
         from fast_aggregation.cluster.v11 import append_audit, can_overlap
 
+        if self._work_busy():
+            self._defer_model_change()
+            raise FastAggError(self._role_banner)
         previous = (self.active_model() or {}).get("name") or "текущей"
         launch = dict(self._launch or {})
+        moe_on = self._moe_flag(moe, model_path)
+        ctx = launch.get("ctx_size") if ctx_size is None else ctx_size
+        cache = cache_type or str(launch.get("cache_type") or "f16")
+        place = placement or str(launch.get("placement") or "auto")
         try:
-            need = estimate_need(model_path, ctx_size=launch.get("ctx_size"), parallel=1)
-        except OSError:
+            need = estimate_need(model_path, ctx_size=ctx, parallel=1, cache=cache)
+        except (OSError, ValueError):
             need = None
-        if self.phase == "running" and self.plan is not None and can_overlap(self.plan.devices, need.total_mb if need else None):
+        need_mb = need.total_mb if need else None
+        live_ok = (
+            self.phase == "running"
+            and self.plan is not None
+            and not self._switch_needs_cold(need_mb)
+            and can_overlap(self.plan.devices, need_mb)
+        )
+        if live_ok:
             try:
                 return self._swap_live(model_path, launch)
-            except FastAggError:
-                raise
             except Exception as exc:
                 append_audit(self.data_dir, "model", f"Бесшовное переключение не удалось: {exc}")
-                raise FastAggError(f"Новая модель не поднялась, старая остаётся: {exc}") from exc
-        moe_on = self._moe_flag(None, str(launch.get("model_path") or model_path))
+        previous_launch = dict(launch)
+        previous_path = str(previous_launch.get("model_path") or "")
         if self.phase == "running":
             try:
                 self._project_fit(
                     model_path,
-                    ctx_size=launch.get("ctx_size"),
+                    ctx_size=ctx,
                     parallel=int(launch.get("parallel") or 1),
-                    allow_cpu=bool(launch.get("allow_cpu")),
-                    reserve_mb=int(launch.get("reserve_mb") or 512),
-                    placement=str(launch.get("placement") or "auto"),
+                    allow_cpu=bool(launch.get("allow_cpu") if allow_cpu is None else allow_cpu),
+                    reserve_mb=int((launch.get("reserve_mb") if reserve_mb is None else reserve_mb) or 512),
+                    placement=place,
                     moe_on=moe_on,
+                    cache=cache,
                 )
             except FastAggError as exc:
                 raise FastAggError(f"Переключение не начато, работающая модель на месте. {exc}") from exc
-            self._swap_note = "Две копии не помещаются. Переключение с короткой паузой, слабые узлы в этом не участвуют."
-            self.stop_cluster(keep_launch=True)
+            self._swap_note = "Перезапуск с остановкой текущей модели. RPC и видеопамять освобождаются перед новой загрузкой."
+            target = Path(model_path).name
+            self._set_deploy(
+                "switch",
+                "Перезапуск с остановкой текущей модели",
+                0,
+                detail=f"Останавливаю {previous}, затем запускаю {target}",
+            )
+            self.stop_cluster(keep_launch=True, keep_aux=True, reason="переключение модели", actor="пользователь")
+            self._wait_engine_release()
+            self._wait_vram_release()
         target = Path(model_path).name
         self._set_deploy("switch", f"Переключение с {previous} на {target}", 0)
-        return self.start_cluster(
-            model_path=model_path,
-            hf_repo=None,
-            ctx_size=launch.get("ctx_size"),
-            parallel=int(launch.get("parallel") or 1),
-            allow_cpu=bool(launch.get("allow_cpu")),
-            reserve_mb=int(launch.get("reserve_mb") or 512),
-            cache_type=str(launch.get("cache_type") or "f16"),
-            cache_reuse=int(launch.get("cache_reuse") or 256),
-            slot_save_path=launch.get("slot_save_path") or None,
-            placement=str(launch.get("placement") or "auto"),
-            moe=bool(launch.get("moe")),
-        )
+        try:
+            return self._start_from_launch(
+                model_path,
+                launch,
+                ctx_size=ctx,
+                cache_type=cache,
+                placement=place,
+                moe=moe_on,
+                allow_cpu=allow_cpu,
+                reserve_mb=reserve_mb,
+                disable_thinking=disable_thinking,
+            )
+        except Exception as exc:
+            if previous_path:
+                try:
+                    self._start_from_launch(
+                        previous_path,
+                        previous_launch,
+                        ctx_size=previous_launch.get("ctx_size"),
+                        cache_type=str(previous_launch.get("cache_type") or "f16"),
+                        placement=str(previous_launch.get("placement") or "auto"),
+                        moe=previous_launch.get("moe"),
+                        allow_cpu=previous_launch.get("allow_cpu"),
+                        reserve_mb=previous_launch.get("reserve_mb"),
+                        disable_thinking=previous_launch.get("disable_thinking"),
+                    )
+                except Exception as restore_exc:
+                    raise FastAggError(
+                        f"Новая модель не поднялась, и предыдущую вернуть не удалось: {restore_exc}"
+                    ) from exc
+                raise FastAggError(f"Новая модель не поднялась. Снова запущена {previous}. {exc}") from exc
+            raise
 
     def _swap_live(self, model_path: str, launch: dict) -> dict:
         from fast_aggregation.cluster.v11 import append_audit
@@ -2794,6 +3544,7 @@ class CoordinatorService:
             draft_path=launch.get("draft_path") or None,
             lora_path=launch.get("lora_path") or None,
             lora_scale=launch.get("lora_scale"),
+            loras=list(launch.get("loras") or []),
             mmproj_path=launch.get("mmproj_path") or None,
             enable_jinja=bool(launch.get("jinja")),
             override_tensors=list(launch.get("override_tensors") or []),
@@ -2841,22 +3592,315 @@ class CoordinatorService:
         append_audit(self.data_dir, "model", f"Трафик переключён на {Path(model_path).name}, прежний процесс остановлен")
         return self.state()
 
-    def stop_cluster(self, *, keep_launch: bool = False) -> dict:
+    def slot_context(self) -> int:
+        """Контекст одного запроса: n_ctx из /props либо ctx_size // parallel."""
+
+        launch = self._launch or {}
+        total = int(launch.get("ctx_size") or 4096)
+        parallel = max(1, int(launch.get("parallel") or 1))
+        props = self._engine_props()
+        if props:
+            settings = props.get("default_generation_settings") if isinstance(props.get("default_generation_settings"), dict) else {}
+            n_ctx = props.get("n_ctx") or settings.get("n_ctx")
+            try:
+                if n_ctx:
+                    return max(1, int(n_ctx))
+            except (TypeError, ValueError):
+                pass
+            slots = props.get("total_slots") or parallel
+            try:
+                slots = max(1, int(slots))
+            except (TypeError, ValueError):
+                slots = parallel
+            unified = props.get("kv_unified")
+            if unified is False or (unified is None and slots > 1):
+                return max(1, total // slots)
+        if parallel > 1:
+            return max(1, total // parallel)
+        return max(1, total)
+
+    def _engine_props(self) -> dict:
+        if self.phase != "running":
+            return {}
+        cached = getattr(self, "_props_cache", None)
+        stamp = float(getattr(self, "_props_cache_at", 0) or 0)
+        if isinstance(cached, dict) and time.monotonic() - stamp < 2:
+            return cached
+        port = int(getattr(self, "_traffic_port", 0) or 0) or int(self.engine_port or 0)
+        if not port:
+            return {}
+        try:
+            response = httpx.get(f"http://127.0.0.1:{port}/props", timeout=0.6, trust_env=False)
+            data = response.json() if response.status_code == 200 else {}
+        except (httpx.HTTPError, ValueError):
+            data = {}
+        self._props_cache = data if isinstance(data, dict) else {}
+        self._props_cache_at = time.monotonic()
+        return self._props_cache
+
+    def _engine_uses_rpc(self) -> bool:
+        engine = self.engine
+        args = [str(part) for part in (getattr(engine, "args", None) or getattr(engine, "argv", None) or [])]
+        if "--rpc" in args:
+            return True
+        if args:
+            return False
+        plan = self.plan
+        if plan is None:
+            return False
+        from fast_aggregation.runtime.commands import plan_rpc_endpoints
+
+        endpoints = plan_rpc_endpoints(
+            plan,
+            local_node_id=self.node.settings.node_id if self.node else None,
+            local_rpc_host=self._local_rpc_host(),
+        )
+        return bool(endpoints)
+
+    def _switch_needs_cold(self, need_mb: float | None) -> bool:
+        if self._engine_uses_rpc():
+            return True
+        free = self._local_nvidia_free()
+        if free is not None and need_mb and float(free) < float(need_mb):
+            return True
+        return False
+
+    def _start_from_launch(
+        self,
+        model_path: str,
+        launch: dict,
+        *,
+        ctx_size,
+        cache_type: str,
+        placement: str,
+        moe,
+        allow_cpu,
+        reserve_mb,
+        disable_thinking,
+    ) -> dict:
+        return self.start_cluster(
+            model_path=model_path,
+            hf_repo=launch.get("hf_repo"),
+            ctx_size=ctx_size,
+            parallel=int(launch.get("parallel") or 1),
+            allow_cpu=bool(launch.get("allow_cpu") if allow_cpu is None else allow_cpu),
+            reserve_mb=int((launch.get("reserve_mb") if reserve_mb is None else reserve_mb) or 512),
+            cache_type=cache_type,
+            cache_reuse=int(launch.get("cache_reuse") or 256),
+            slot_save_path=launch.get("slot_save_path") or None,
+            placement=placement,
+            draft_path=launch.get("draft_path") or None,
+            lora_path=launch.get("lora_path") or None,
+            lora_scale=launch.get("lora_scale"),
+            mmproj_path=launch.get("mmproj_path") or None,
+            jinja=bool(launch.get("jinja")),
+            moe=moe,
+            tune=bool(launch.get("tune")),
+            disable_thinking=bool(launch.get("disable_thinking") if disable_thinking is None else disable_thinking),
+        )
+
+    def _slot_summary(self) -> dict:
+        from fast_aggregation.cluster.b74 import summarize_slots
+
+        snap = self.engine_snapshot() if self.phase == "running" else {"slots": []}
+        queue = self.generation_queue()
+        return summarize_slots(snap.get("slots") or [], started_at=getattr(queue, "started_at", None))
+
+    def _record_launch(self, result: str) -> None:
+        from fast_aggregation.cluster.b74 import record_launch
+
+        launch = self._launch or {}
+        path = str(launch.get("model_path") or "")
+        nodes = ",".join(sorted(device.node_id for device in (self.plan.devices if self.plan is not None else [])))
+        try:
+            size = Path(path).stat().st_size if path else 0
+        except OSError:
+            size = 0
+        record_launch(
+            self.data_dir,
+            {
+                "model": Path(path).name if path else str(launch.get("hf_repo") or ""),
+                "size": size,
+                "nodes": nodes,
+                "cache": str(launch.get("cache_type") or "f16"),
+                "ctx_size": int(launch.get("ctx_size") or 0),
+                "result": result,
+            },
+        )
+
+    def _note_version_mismatch(self, plan) -> None:
+        from fast_aggregation.cluster.b74 import version_warnings
+        from fast_aggregation.version import full_version
+
+        wanted = {device.node_id for device in plan.devices}
+        rows = [node for node in self.listed_nodes() if str(node.get("node_id") or "") in wanted]
+        notes = version_warnings(full_version(), rows)
+        self._version_warnings = notes
+        if notes:
+            plan.warnings.append("Версии узлов расходятся: " + "; ".join(notes))
+
+    def _wait_vram_release(self) -> None:
+        before = self._local_nvidia_free()
+        if before is None and self.node is None:
+            return
+        deadline = time.monotonic() + 12
+        last = before
+        while time.monotonic() < deadline:
+            if self.node is not None:
+                try:
+                    self.node.refresh_resources()
+                    self.publish_local()
+                except Exception:
+                    pass
+            now = self._local_nvidia_free()
+            if now is None:
+                return
+            if last is not None and now >= last + 256:
+                return
+            if before is not None and now >= before:
+                time.sleep(0.4)
+                again = self._local_nvidia_free()
+                if again is not None and again >= now:
+                    return
+            last = now
+            time.sleep(0.4)
+
+    def restart_node_rpc(self, node_id: str) -> dict:
+        if self._work_busy():
+            raise FastAggError("Сейчас идёт генерация. Перезапуск rpc-server отложен, чтобы не оборвать ответ.")
+        tracked = self.registry.get(node_id)
+        own = self.node.settings.node_id if self.node is not None else ""
+        if self.node is not None and node_id in {own, "local", ""}:
+            return self.node.restart_rpc()
+        if tracked is None:
+            raise FastAggError("Узел не найден")
+        restart = getattr(self.client, "restart_rpc", None)
+        if restart is not None:
+            return restart(tracked.host, tracked.http_port)
+        self.client.stop_rpc(tracked.host, tracked.http_port)
+        return self.client.start_rpc(tracked.host, tracked.http_port, {"release": self.release, "backend": tracked.preferred_backend})
+
+    def reset_hung_slot(self) -> dict:
+        port = int(getattr(self, "_traffic_port", 0) or 0) or int(self.engine_port or 0)
+        cleared = []
+        try:
+            response = httpx.get(f"http://127.0.0.1:{port}/slots", timeout=2, trust_env=False)
+            slots = response.json() if response.status_code == 200 else []
+        except (httpx.HTTPError, ValueError):
+            slots = []
+        for item in slots if isinstance(slots, list) else []:
+            if not isinstance(item, dict):
+                continue
+            slot_id = item.get("id")
+            if slot_id is None:
+                continue
+            try:
+                httpx.post(f"http://127.0.0.1:{port}/slots/{int(slot_id)}?action=erase", timeout=3, trust_env=False)
+                cleared.append(int(slot_id))
+            except (httpx.HTTPError, TypeError, ValueError):
+                continue
+        queue = self.generation_queue()
+        if queue.active:
+            queue.release()
+        return {"cleared": cleared, "model_running": self.phase == "running"}
+
+    def clear_cluster_cache(self) -> dict:
+        if self._work_busy() or self.phase == "running":
+            raise FastAggError("Сначала остановите модель. Очистка кэша во время генерации не выполняется.")
+        from fast_aggregation.cluster.b74 import folder_size_mb
+
+        freed = 0
+        kv = self.data_dir / "kv"
+        if kv.is_dir():
+            freed += folder_size_mb(kv)
+            shutil_rm = __import__("shutil")
+            shutil_rm.rmtree(kv, ignore_errors=True)
+        if self.node is not None:
+            try:
+                result = self.node.clear_rpc_cache()
+                freed += int((result or {}).get("cleared_bytes") or 0) // (1024 * 1024)
+            except Exception:
+                pass
+        for node in self.registry.cluster_nodes():
+            method = getattr(self.client, "clear_rpc_cache", None)
+            if method is None or not node.http_port:
+                continue
+            if self.node is not None and node.node_id == self.node.settings.node_id:
+                continue
+            try:
+                result = method(node.host, int(node.http_port))
+                freed += int((result or {}).get("cleared_bytes") or 0) // (1024 * 1024)
+            except Exception:
+                continue
+        return {"freed_mb": freed, "detail": f"Освобождено {freed} МиБ"}
+
+    def _path_under(self, path: Path, root: Path) -> bool:
+        try:
+            path.resolve().relative_to(root.resolve())
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def _pid_is_our_llama(self, pid: int) -> bool:
+        if not pid_alive(int(pid)):
+            return False
+        try:
+            import psutil
+
+            live = psutil.Process(int(pid))
+            name = Path(live.name() or "").name.lower()
+            if name not in {"llama-server", "llama-server.exe"}:
+                return False
+            exe = Path(live.exe() or "")
+            roots = [self.data_dir / "runtimes"]
+            node_data = getattr(getattr(self.node, "settings", None), "data_dir", None) if self.node is not None else None
+            if node_data:
+                roots.append(Path(node_data) / "runtimes")
+            return any(self._path_under(exe, root) for root in roots)
+        except Exception:
+            return False
+
+    def _wait_engine_release(self) -> None:
+        deadline = time.monotonic() + 8
+        pid = getattr(self, "_last_engine_pid", None)
+        if not pid or not self._pid_is_our_llama(int(pid)):
+            return
+        while time.monotonic() < deadline:
+            if not pid_alive(int(pid)):
+                return
+            kill_process_tree(int(pid))
+            time.sleep(0.2)
+
+    def stop_cluster(self, *, keep_launch: bool = False, keep_aux: bool = False, reason: str = "", actor: str = "") -> dict:
         with self._lock:
-            self._stop_unlocked(keep_launch=keep_launch)
+            self._stop_unlocked(keep_launch=keep_launch, keep_aux=keep_aux, reason=reason, actor=actor)
             return self.state()
 
-    def _stop_unlocked(self, *, keep_launch: bool = False, keep_aux: bool = False) -> None:
+    def _stop_unlocked(self, *, keep_launch: bool = False, keep_aux: bool = False, reason: str = "", actor: str = "") -> None:
         self._user_stop = True
         self.phase = "stopping"
         run = getattr(self, "_bench", None)
         if run is not None:
             run.cancel()
-        self._stop_processes(keep_aux=keep_aux)
+        self._stop_processes(force=True, keep_aux=keep_aux)
+        if not keep_aux:
+            self._stop_slots()
+        self._reap_engine_leftovers(keep_aux=keep_aux)
+        self._wait_vram_release()
+        if keep_aux:
+            self._keep_aux_roles()
+        else:
+            self._mark_roles_stopped()
+        why = reason or ("перезапуск модели" if keep_launch else "остановка кластера")
+        who = actor or "система"
+        self._stop_reason = f"{who}: {why}"
+        from fast_aggregation.cluster.v11 import append_audit
+
+        append_audit(self.data_dir, "stop", why, who)
         self.phase = "idle"
         self.plan = None
         self._running_gpu_mb = 0.0
-        self.error = None
+        self.error = self._stop_reason
         if not keep_launch:
             self._launch = None
             self._autostart = False
@@ -2878,7 +3922,11 @@ class CoordinatorService:
         plan = self.plan.to_dict() if self.plan else None
         return {
             "phase": self.phase,
+            "supervisor": self.supervisor_mode(),
+            "cluster": self.cluster_view(),
             "error": self.error,
+            "stop_reason": getattr(self, "_stop_reason", "") or "",
+            "role_banner": getattr(self, "_role_banner", "") or "",
             "deploy": self._public_deploy(),
             "active_model": self.active_model(),
             "failed_model": self.failed_model(),
@@ -2886,6 +3934,7 @@ class CoordinatorService:
             "participate": self.node is not None,
             "release": self.release,
             "engine_port": self.engine_port,
+            "requirements": {"min_ctx": self._client_min_ctx()},
             "local_node_id": self.node.settings.node_id if self.node else None,
             "plan": plan,
             "nodes": self.listed_nodes(),
@@ -2894,7 +3943,7 @@ class CoordinatorService:
             "bench": self.bench_view(),
             "version": product_version(),
             "fastagg_version": full_version(),
-            "ports": self.integration_view()["ports"],
+            "ports": {**self.integration_view()["ports"], **self.ports_view()},
             "adapter": getattr(self, "adapter_name", ""),
             "adapter_ip": getattr(self, "public_host", ""),
             "role_job": getattr(self, "_role_job", None),
@@ -2902,6 +3951,10 @@ class CoordinatorService:
             "cluster_update": self.cluster_update_view(),
             "cluster_panel": self.cluster_panel(),
             "watchdog": self.watchdog_view(),
+            "crashes": self.crash_view(),
+            "hardware_bench": getattr(self, "_hardware_bench", None) or {"status": "idle"},
+            "bench_history": self.bench_history_view(),
+            "copy_job": getattr(self, "_copy_job", None) or {"status": "idle"},
             "prepare": getattr(self, "_prepare_job", None),
             "metrics_count": len(getattr(self, "_metrics", []) or []),
             "slots": list(getattr(self, "_model_slots", []) or []),
@@ -3000,6 +4053,38 @@ class CoordinatorService:
         write_state(self.data_dir, state)
         return {"directories": state["models_dirs"], "download": str(target)}
 
+    def _max_local_context(self, item: dict, ctx: int, reserve_mb: int) -> int:
+        from fast_aggregation.cluster.netwatch import fitting_context
+
+        weight = float(item.get("weight_mib") or 0)
+        kv = float(item.get("kv_mib") or 0)
+        usable = 0.0
+        for node in self.registry.cluster_nodes():
+            resources = node.resources
+            if resources is None:
+                continue
+            for gpu in resources.gpus:
+                if gpu.vram_free_mb:
+                    usable += float(gpu.vram_free_mb)
+        usable = max(0.0, usable - float(reserve_mb or 0)) + float(self._running_gpu_credit() or 0)
+        if weight <= 0 or usable <= 0:
+            estimated = int(ctx) if item.get("fits") else 0
+        else:
+            estimated = fitting_context(weight, kv, int(ctx or 0), usable)
+        from fast_aggregation.cluster.b74 import calibrate_context, load_history
+
+        nodes = ",".join(sorted(node.node_id for node in self.registry.cluster_nodes()))
+        adjusted, note = calibrate_context(
+            estimated,
+            load_history(self.data_dir),
+            model=str(item.get("name") or item.get("path") or ""),
+            cache=str(item.get("cache_type") or "f16"),
+            nodes=nodes,
+        )
+        if note:
+            item["ctx_note"] = note
+        return adjusted
+
     def _local_fit_rows(self, ctx: int, allow_cpu: bool, reserve_mb: int) -> list[dict]:
         rows = []
         for item in self.list_local_models(ctx, allow_cpu, reserve_mb):
@@ -3008,10 +4093,13 @@ class CoordinatorService:
                     "label": item.get("name") or "GGUF",
                     "fits": bool(item.get("fits")),
                     "need_mib": item.get("need_mib"),
-                    "max_context": ctx if item.get("fits") else 0,
-                    "tokens_per_second": None,
+                    "max_context": self._max_local_context(item, ctx, reserve_mb),
+                    "tokens_per_second": item.get("speed_tps"),
                     "local": True,
                     "size_mib": item.get("size_mib"),
+                    "verdict": item.get("verdict") or "",
+                    "think": item.get("think") or "",
+                    "architecture": item.get("architecture") or "",
                 }
             )
         return rows
@@ -3046,6 +4134,14 @@ class CoordinatorService:
             "jinja": bool(saved.get("jinja")),
             "tune": bool(saved.get("tune")) if "tune" in saved else True,
             "allow_cpu": bool(saved.get("allow_cpu")),
+            "disable_thinking": bool(saved.get("disable_thinking")),
+            "think_mode": str(saved.get("think_mode") or ("выкл" if saved.get("disable_thinking") else "выкл")),
+            "sampling_preset": saved.get("sampling_preset") or "client",
+            "sampling": saved.get("sampling") if isinstance(saved.get("sampling"), dict) else {},
+            "think_budget": int(saved.get("think_budget") or 0),
+            "prompt_cache": bool(saved.get("prompt_cache")) if "prompt_cache" in saved else True,
+            "vram_reserve_gb": float(saved.get("vram_reserve_gb") or 0),
+            "loras": saved.get("loras") if isinstance(saved.get("loras"), list) else [],
             "nodes": [str(item) for item in (saved.get("nodes") or []) if item],
             "autostart": bool(getattr(self, "_autostart", True)),
         }
@@ -3066,6 +4162,14 @@ class CoordinatorService:
             "jinja",
             "tune",
             "allow_cpu",
+            "disable_thinking",
+            "think_mode",
+            "sampling_preset",
+            "sampling",
+            "think_budget",
+            "prompt_cache",
+            "vram_reserve_gb",
+            "loras",
         }
         for key in allowed:
             if key in fields:
@@ -3074,6 +4178,8 @@ class CoordinatorService:
             current["ctx_size"] = int(current["ctx_size"])
         if "moe" in current:
             current["moe"] = bool(current["moe"])
+        if "disable_thinking" in current:
+            current["disable_thinking"] = bool(current["disable_thinking"])
         self._profile = current
         self._save_persisted()
         return self.profile_view()
@@ -3091,10 +4197,12 @@ class CoordinatorService:
         reserve_mb: int,
         placement: str,
         moe_on: bool,
+        cache: str | None = None,
     ) -> None:
         """Проверка до остановки. Падающий перезапуск не гасит уже запущенную модель."""
 
-        raw = estimate_need(model_path, ctx_size=ctx_size, parallel=parallel, cache=str((self._launch or {}).get("cache_type") or "f16"))
+        cache_name = cache or str((self._launch or {}).get("cache_type") or "f16")
+        raw = estimate_need(model_path, ctx_size=ctx_size, parallel=parallel, cache=cache_name)
         plan = self.preview_plan(
             allow_cpu=allow_cpu,
             reserve_mb=reserve_mb,
@@ -3104,13 +4212,7 @@ class CoordinatorService:
         need, expert = self._shape_plan(model_path, raw, plan, mode, moe_on)
         if expert.get("error"):
             raise PlacementError(str(expert["error"]))
-        credit = 0.0
-        if self.phase == "running" and raw is not None:
-            from fast_aggregation.recovery import releasable_weight_mb
-
-            active = self.active_model() or {}
-            if active.get("path") == model_path:
-                credit = releasable_weight_mb(True, raw.weight_mb)
+        credit = self._running_gpu_credit() if self.phase == "running" else 0.0
         assert_fits(plan, need, credit_mb=credit)
 
     def _filter_launch_argv(self, binary: Path, argv: list[str]) -> list[str]:
@@ -3131,6 +4233,23 @@ class CoordinatorService:
         filtered = filter_argv_by_help(argv, help_text)
         if filtered != argv:
             log.info("Убраны флаги, которых нет в llama-server --help")
+        cache = ""
+        if "--cache-type-k" in filtered:
+            cache = filtered[filtered.index("--cache-type-k") + 1]
+        if cache in {"q8_0", "q4_0"} and "--flash-attn" not in filtered:
+            self._kv_note = "Эта сборка llama-server не умеет flash-attn, KV оставлен f16."
+            cleaned = []
+            skip = 0
+            for index, token in enumerate(filtered):
+                if skip:
+                    skip -= 1
+                    continue
+                if token in {"--cache-type-k", "--cache-type-v"}:
+                    skip = 1
+                    continue
+                cleaned.append(token)
+            cleaned.extend(["--cache-type-k", "f16", "--cache-type-v", "f16"])
+            return cleaned
         return filtered
 
     def _coordinator_ram_mb(self) -> int:
@@ -3367,8 +4486,11 @@ class CoordinatorService:
             files.extend(
                 path
                 for path in folder.rglob("*.gguf")
-                if path.is_file() and not path.name.endswith(".partial") and not path.name.endswith(".bad")
+                if path.is_file() and not path.name.endswith(".partial") and not path.name.endswith(".part") and not path.name.endswith(".bad") and not path.name.endswith(".lora")
             )
+        from fast_aggregation.cluster.lora import is_lora_file
+
+        files = [path for path in self._dedupe_model_files(files) if not is_lora_file(path)]
         files.sort()
         for parts in group_local_gguf(files):
             primary = parts[0]
@@ -3466,7 +4588,62 @@ class CoordinatorService:
             "placement_note": placement_note,
             "error": error,
             "plan": placement,
+            "folder": str(file.parent),
+            "aux": _aux_gguf_name(file.name),
+            **self._model_analysis(file, need, fits, cache or "f16", ctx),
         }
+
+    def _model_analysis(self, file: Path, need, fits: bool, cache: str, ctx: int) -> dict:
+        from fast_aggregation.cluster.advisor import estimate_speed, verdict
+        from fast_aggregation.cluster.ggufmeta import read_profile
+
+        profile = read_profile(file)
+        free = 0.0
+        if self.plan is not None:
+            free = float(sum(device.memory_mb for device in self.plan.devices))
+        need_mb = float(need.total_mb) if need is not None else 0.0
+        tight = bool(fits and free and (free - need_mb) < max(512.0, free * 0.08))
+        measured = None
+        bench = self.bench_view() if hasattr(self, "bench_view") else {}
+        latest = bench.get("latest") if isinstance(bench, dict) else None
+        if isinstance(latest, dict) and latest.get("generation_tps"):
+            measured = float(latest.get("generation_tps") or 0)
+        return {
+            "architecture": profile.get("architecture"),
+            "kind": profile.get("kind"),
+            "expert_count": profile.get("expert_count"),
+            "expert_used_count": profile.get("expert_used_count"),
+            "head_count_kv": profile.get("head_count_kv"),
+            "native_ctx": profile.get("context_length"),
+            "think": profile.get("think"),
+            "verdict": verdict(fits_gpu=bool(fits), tight=tight, cpu=not fits, profile="chat", ctx=ctx),
+            "speed_tps": estimate_speed(float(need.weight_mb) if need is not None else 0, measured),
+            "cache_type": cache,
+        }
+
+    def _dedupe_model_files(self, files: list[Path]) -> list[Path]:
+        """Один файл — одна строка. Одинаковое имя из двух папок оставляет models_dir."""
+
+        preferred = None
+        if self.models_dir is not None:
+            try:
+                preferred = self.models_dir.resolve()
+            except OSError:
+                preferred = self.models_dir
+        by_path: dict[str, Path] = {}
+        for path in files:
+            try:
+                key = str(path.resolve())
+            except OSError:
+                key = str(path)
+            by_path.setdefault(key, path)
+        by_name: dict[str, Path] = {}
+        for path in by_path.values():
+            name = path.name.lower()
+            current = by_name.get(name)
+            if current is None or _model_preference(path, preferred) < _model_preference(current, preferred):
+                by_name[name] = path
+        return list(by_name.values())
 
     def _memory_breakdown(self, reserve_mb: int, *, ram: bool = False) -> str:
         from fast_aggregation.cluster.fit import fit_breakdown
@@ -3981,19 +5158,26 @@ class CoordinatorService:
                 cache_mb = 0.0
                 if tracked is not None and isinstance(tracked.rpc_cache, dict):
                     cache_mb = float(tracked.rpc_cache.get("size_mb") or 0)
+                file_hit = device.node_id in (getattr(self, "_weight_skip", {}) or {})
                 parts.append(
                     {
                         "name": device.node_name,
                         "share": share,
                         "cache_bytes": cache_mb * 1024 * 1024,
-                        "cache_hit": device.node_id != local and cache_hit_from_log(log_text),
+                        "cache_hit": file_hit or (device.node_id != local and cache_hit_from_log(log_text)),
+                        "file_hit": file_hit,
                         "local": device.node_id == local,
                     }
                 )
             elapsed = max(float(tick.get("elapsed") or 0), 0.001)
             rows = node_transfer_rows(weight, sent_total, parts, elapsed_sec=elapsed)
             for part, row in zip(parts, rows):
-                status = "локально " + row["status"] if part.get("local") else row["status"]
+                if part.get("file_hit"):
+                    status = "уже есть на узле, пропускаю"
+                elif part.get("local"):
+                    status = "локально " + row["status"]
+                else:
+                    status = row["status"]
                 nodes.append({"name": row["name"], "status": status, "percent": row["percent"], "cache_hit": row["cache_hit"]})
         self._set_deploy("load", "Передача весов на узлы", percent, detail=detail, nodes=nodes)
 
@@ -4048,7 +5232,16 @@ class CoordinatorService:
 
     def _stop_processes(self, *, force: bool = False, keep_local_rpc: bool = False, keep_aux: bool = False) -> None:
         if self.engine is not None:
-            _halt(self.engine, force=force)
+            pid = self.engine.pid() if hasattr(self.engine, "pid") else None
+            self._last_engine_pid = int(pid) if pid else getattr(self, "_last_engine_pid", None)
+            _halt(self.engine, force=True)
+            still = False
+            try:
+                still = bool(self.engine.running())
+            except Exception:
+                still = False
+            if pid and still and self._pid_is_our_llama(int(pid)):
+                kill_process_tree(int(pid))
             self.engine = None
         if self.node is not None:
             if not keep_local_rpc:
@@ -4099,6 +5292,301 @@ class CoordinatorService:
             return cluster_signature([], [])
         nodes = [(device.node_id, device.backend) for device in self.plan.devices]
         return cluster_signature(nodes, list(self.plan.tensor_split))
+
+    def crash_view(self) -> dict:
+        from fast_aggregation.cluster.crashlog import last_crash, load_crashes
+
+        rows = load_crashes(self.data_dir)
+        return {"last": last_crash(self.data_dir), "history": rows[-8:]}
+
+    def _remember_crash(self, role: str, code: int | None, tail: str) -> None:
+        from fast_aggregation.cluster.crashlog import record_crash
+
+        try:
+            record_crash(self.data_dir, role=role, code=code, tail=tail)
+        except OSError:
+            log.exception("Журнал падения не записан")
+
+    def _record_dead_processes(self, dead: list[str]) -> None:
+        for role in dead:
+            process = None
+            if role == "llama-server":
+                process = self.engine
+            elif role == "rpc-server" and self.node is not None:
+                process = self.node._process
+            elif self.node is not None:
+                item = (getattr(self.node, "_aux", {}) or {}).get(role) or {}
+                process = item.get("process") if isinstance(item, dict) else None
+            code = process.exit_code() if process is not None and hasattr(process, "exit_code") else None
+            tail = "\n".join(process.tail(30)) if process is not None and hasattr(process, "tail") else ""
+            self._remember_crash(role, code, tail)
+
+    def advise_models(self, *, profile: str = "chat", ctx: int = 16384, cache: str = "f16", think: str = "любые", allow_cpu: bool = False) -> dict:
+        from fast_aggregation.cluster.advisor import aux_reserve_mb, offline_rows, pick_gguf_files, score_candidate, search_hub
+        from fast_aggregation.cluster.fit import read_gguf_metadata_bytes
+        from fast_aggregation.models_pull import tree_api_url
+        from fast_aggregation.recovery import internet_open
+
+        profile = "rag" if profile == "rag" else "chat"
+        ctx = int(ctx or 16384)
+        cache = cache if cache in {"f16", "q8_0", "q4_0"} else "f16"
+        free = 0.0
+        for node in self.registry.cluster_nodes():
+            resources = node.resources
+            if resources is None:
+                continue
+            for gpu in resources.gpus:
+                free += float(gpu.vram_free_mb or gpu.vram_total_mb or 0)
+        reserve = aux_reserve_mb(getattr(self, "_roles", {}) or {}, profile=profile)
+        reserve += int(float((getattr(self, "_profile", None) or {}).get("vram_reserve_gb") or 0) * 1024)
+        budget = max(0.0, free - reserve)
+        local = []
+        for row in self.list_local_models(ctx, allow_cpu, 512, cache=cache):
+            local.append(row)
+        measured = None
+        latest = (self.bench_view() or {}).get("latest") or {}
+        if isinstance(latest, dict):
+            measured = latest.get("generation_tps")
+        note = ""
+        rows = []
+        if internet_open(timeout=1.5):
+            try:
+                import httpx
+
+                with httpx.Client(timeout=8, trust_env=False, follow_redirects=True) as client:
+                    found = search_hub(client)
+                    for item in found[:16]:
+                        repo = str(item.get("id") or item.get("modelId") or "")
+                        if not repo:
+                            continue
+                        tree = client.get(tree_api_url(repo, "main"), timeout=8)
+                        if tree.status_code != 200:
+                            continue
+                        files = pick_gguf_files(tree.json() if isinstance(tree.json(), list) else [])
+                        chosen = None
+                        for remote in files:
+                            size_mb = float(remote.get("size") or 0) / (1024 * 1024)
+                            if size_mb <= 0:
+                                continue
+                            if chosen is None or abs(size_mb - budget * 0.7) < abs(chosen[0] - budget * 0.7):
+                                chosen = (size_mb, remote)
+                        if chosen is None:
+                            continue
+                        size_mb, remote = chosen
+                        url = f"https://huggingface.co/{repo}/resolve/main/{remote['path']}"
+                        meta = {}
+                        try:
+                            header = client.get(url, headers={"Range": "bytes=0-2097151"}, timeout=12)
+                            if header.status_code in {200, 206} and header.content:
+                                meta = read_gguf_metadata_bytes(header.content)
+                        except Exception:
+                            meta = {}
+                        rows.append(
+                            score_candidate(
+                                name=Path(remote["path"]).name,
+                                weight_mb=size_mb,
+                                meta=meta,
+                                free_mb=budget,
+                                ctx=ctx,
+                                cache=cache,
+                                profile=profile,
+                                think_filter=think,
+                                measured_tps=measured,
+                                downloads=int(item.get("downloads") or 0),
+                                url=url,
+                                repo=repo,
+                                allow_cpu=allow_cpu,
+                            )
+                        )
+            except Exception as exc:
+                note = f"Hugging Face недоступен: {exc}. Показаны локальные файлы и размерные классы."
+                rows = []
+        else:
+            note = "Нет сети. Показаны локальные файлы и ориентиры по размерным классам."
+        if not rows:
+            rows = offline_rows(local, free_mb=budget, ctx=ctx, cache=cache, profile=profile, think_filter=think)
+            if not note:
+                note = "Подходящих карточек Hugging Face нет. Показаны локальные файлы и размерные классы."
+        rows = [row for row in rows if row.get("think_ok")]
+        rows.sort(key=lambda row: __import__("fast_aggregation.cluster.advisor", fromlist=["rank_key"]).rank_key(row))
+        return {
+            "profile": profile,
+            "ctx": ctx,
+            "cache": cache,
+            "budget_mb": round(budget, 1),
+            "aux_reserve_mb": reserve,
+            "note": note,
+            "rows": rows[:20],
+        }
+
+    def start_hardware_bench(self) -> dict:
+        if getattr(self, "_chat_active", 0) or self.generation_queue().busy:
+            raise FastAggError("Сейчас идёт внешняя нагрузка. Замер начнётся, когда запросы закончатся.")
+        if self.phase != "running":
+            raise FastAggError("Сначала запустите скачанную модель.")
+        self._hardware_bench = {"status": "running", "detail": "Замер 4k", "rows": []}
+        self._spawn("hardware-bench", self._run_hardware_bench)
+        return self._hardware_bench
+
+    def _run_hardware_bench(self) -> None:
+        import httpx
+
+        slot = int(self.slot_context() or (self._launch or {}).get("ctx_size") or 4096)
+        rows = []
+        try:
+            for target in (4096, 16384):
+                actual = min(target, slot)
+                limited = actual < target
+                self._hardware_bench = {
+                    "status": "running",
+                    "detail": f"Замер {actual}",
+                    "rows": rows,
+                }
+                prompt = ("слово " * max(32, actual // 8)).strip()
+                response = httpx.post(
+                    f"http://127.0.0.1:{self.engine_port}/completion",
+                    json={"prompt": prompt, "n_predict": 32, "temperature": 0, "stream": False},
+                    timeout=120,
+                    trust_env=False,
+                )
+                payload = response.json() if response.status_code == 200 else {}
+                timings = payload.get("timings") if isinstance(payload, dict) else {}
+                props = {}
+                try:
+                    props_resp = httpx.get(f"http://127.0.0.1:{self.engine_port}/props", timeout=3, trust_env=False)
+                    props = props_resp.json() if props_resp.status_code == 200 else {}
+                except Exception:
+                    props = {}
+                slot_ctx = int(
+                    ((props.get("default_generation_settings") or {}).get("n_ctx") if isinstance(props, dict) else 0)
+                    or slot
+                )
+                rows.append(
+                    {
+                        "requested_ctx": target,
+                        "measured_ctx": actual,
+                        "limited": limited,
+                        "prefill_tps": float((timings or {}).get("prompt_per_second") or 0),
+                        "generation_tps": float((timings or {}).get("predicted_per_second") or 0),
+                        "n_ctx_slot": slot_ctx,
+                        "peak_vram_mb": self._peak_vram_mb(),
+                        "note": "окно меньше 16k, замер на доступном максимуме" if limited and target == 16384 else "",
+                    }
+                )
+            self._hardware_bench = {"status": "done", "detail": "Замер готов", "rows": rows}
+            self._save_hardware_bench(rows)
+            self._append_bench_history(rows)
+        except Exception as exc:
+            self._hardware_bench = {"status": "error", "detail": str(exc), "rows": rows}
+
+    def _peak_vram_mb(self) -> float | None:
+        used = 0.0
+        seen = False
+        for node in self.registry.cluster_nodes():
+            resources = node.resources
+            if resources is None:
+                continue
+            for gpu in resources.gpus:
+                total = float(gpu.vram_total_mb or 0)
+                free = float(gpu.vram_free_mb or 0)
+                if total:
+                    used += max(0.0, total - free)
+                    seen = True
+        return round(used, 1) if seen else None
+
+    def _save_hardware_bench(self, rows: list[dict]) -> None:
+        import json
+
+        path = self.data_dir / "hardware-bench.json"
+        path.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _append_bench_history(self, rows: list[dict]) -> None:
+        from datetime import datetime, timezone
+
+        from fast_aggregation.cluster.benchistory import append_bench_history
+
+        launch = self._launch or {}
+        model = Path(str(launch.get("model_path") or "")).name
+        stamped = []
+        for row in rows:
+            item = dict(row)
+            item["model"] = model
+            item["cache_type"] = launch.get("cache_type") or "f16"
+            item["measured_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            stamped.append(item)
+        append_bench_history(self.data_dir, stamped)
+
+    def bench_history_view(self, sort: str = "measured_at") -> dict:
+        from fast_aggregation.cluster.benchistory import load_bench_history, sort_history
+
+        return {"rows": sort_history(load_bench_history(self.data_dir), sort)}
+
+    def clear_bench_history(self) -> dict:
+        from fast_aggregation.cluster.benchistory import clear_stale
+
+        return {"rows": clear_stale(self.data_dir)}
+
+    def copy_model_to_nodes(self, path: str, node_ids: list[str] | None = None) -> dict:
+        from fast_aggregation.cluster.replicas import file_sha256
+
+        file = Path(path)
+        if not file.is_file():
+            raise FastAggError("Файл модели не найден")
+        digest = file_sha256(file)
+        size = file.stat().st_size
+        targets = []
+        wanted = set(node_ids or [])
+        own = self.node.settings.node_id if self.node is not None else ""
+        for node in self.registry.cluster_nodes():
+            if own and node.node_id == own:
+                continue
+            if wanted and node.node_id not in wanted:
+                continue
+            targets.append(node)
+        self._copy_job = {"status": "running", "name": file.name, "nodes": [], "note": "Для запуска через RPC копировать веса на узлы не обязательно."}
+        results = []
+        for node in targets:
+            row = {"node_id": node.node_id, "name": node.name, "status": "copying", "bytes_done": 0, "bytes_total": size}
+            self._copy_job["nodes"].append(row)
+            try:
+                status = self.client.model_status(node.host, node.http_port, {"name": file.name, "size": size, "sha256": digest})
+                if status.get("present"):
+                    row["status"] = "уже есть"
+                else:
+                    def progress(done, total, current=row):
+                        current["bytes_done"] = done
+                        current["bytes_total"] = total
+
+                    self.client.upload_model(node.host, node.http_port, file, digest, on_progress=progress)
+                    row["status"] = "скопирован"
+                    row["bytes_done"] = size
+            except Exception as exc:
+                row["status"] = "ошибка"
+                row["error"] = str(exc)
+            results.append(row)
+        self._copy_job["status"] = "done"
+        return self._copy_job
+
+    def model_presence(self, path: str) -> dict:
+        from fast_aggregation.cluster.replicas import file_sha256
+
+        file = Path(path)
+        if not file.is_file():
+            return {"nodes": [], "note": "Файл не найден"}
+        digest = file_sha256(file)
+        size = file.stat().st_size
+        rows = []
+        own = self.node.settings.node_id if self.node is not None else ""
+        for node in self.registry.cluster_nodes():
+            if own and node.node_id == own:
+                rows.append({"node_id": node.node_id, "name": node.name, "present": True})
+                continue
+            try:
+                status = self.client.model_status(node.host, node.http_port, {"name": file.name, "size": size, "sha256": digest})
+                rows.append({"node_id": node.node_id, "name": node.name, "present": bool(status.get("present"))})
+            except Exception:
+                rows.append({"node_id": node.node_id, "name": node.name, "present": False, "detail": "узел не ответил"})
+        return {"nodes": rows, "note": "Для запуска через RPC копировать веса на узлы не обязательно."}
 
     def bench_view(self) -> dict:
         from fast_aggregation.cluster.bench import load_history, mark_stale
@@ -4219,6 +5707,21 @@ class CoordinatorService:
     def _roles_path(self) -> Path:
         return self.data_dir / "roles.json"
 
+    def _dashboard_scheme(self) -> str:
+        client = getattr(self, "client", None)
+        scheme = str(getattr(client, "scheme", "") or "")
+        return scheme if scheme in {"http", "https"} else "http"
+
+    def _commit_llm(self) -> None:
+        """Пишет модель на диск только после успешного запуска. Сбой роли не подменяет 30B на другую."""
+
+        if not self._launch:
+            return
+        self._persisted_llm = dict(self._launch)
+        self._profile = dict(self._launch)
+        self._autostart = True
+        self._save_persisted()
+
     def _save_persisted(self) -> None:
         llm = getattr(self, "_persisted_llm", None)
         if llm is None and self._launch and (self._launch.get("model_path") or self._launch.get("hf_repo")):
@@ -4228,6 +5731,9 @@ class CoordinatorService:
             "llm": llm,
             "profile": getattr(self, "_profile", None),
             "autostart": bool(getattr(self, "_autostart", True)),
+            "requirements": {"min_ctx": int(getattr(self, "_min_ctx", 4096) or 4096)},
+            "supervisor": self.supervisor_mode(),
+            "ports": {"engine": int(getattr(self, "_saved_engine_port", 0) or self.engine_port)},
             "embedding": _persisted_role(roles.get("embedding")),
             "rerank": _persisted_role(roles.get("rerank")),
         }
@@ -4266,6 +5772,15 @@ class CoordinatorService:
             self._profile = dict(llm)
         if "autostart" in payload:
             self._autostart = bool(payload.get("autostart"))
+        requirements = payload.get("requirements") if isinstance(payload.get("requirements"), dict) else {}
+        if requirements.get("min_ctx"):
+            self._min_ctx = int(requirements["min_ctx"])
+        if payload.get("supervisor"):
+            self._supervisor_mode = str(payload.get("supervisor"))
+        ports = payload.get("ports") if isinstance(payload.get("ports"), dict) else {}
+        if ports.get("engine"):
+            self._saved_engine_port = int(ports["engine"])
+            self.engine_port = int(ports["engine"])
         from fast_aggregation.cluster.roles import SUGGESTED_ROLES
 
         roles = getattr(self, "_roles", None)
@@ -4285,6 +5800,7 @@ class CoordinatorService:
             spec["tries"] = 0
             spec.setdefault("detail", "Роль восстановлена, ждём узел")
             roles[key] = spec
+        self._rewrite_local_role_hosts()
         if sanitized:
             self._save_persisted()
 
@@ -4432,13 +5948,14 @@ class CoordinatorService:
                     self._restore_call = False
         self.reconcile_aux()
 
-    def assign_role(self, role: str, node_id: str | None = None, model_path: str = "") -> dict:
+    def assign_role(self, role: str, node_id: str | None = None, model_path: str = "", *, pin: bool | None = None, device: str = "") -> dict:
         from fast_aggregation.cluster.identity import resolve_node
         from fast_aggregation.cluster.modelfolders import find_gguf
         from fast_aggregation.cluster.roles import SUGGESTED_ROLES
 
         if role not in SUGGESTED_ROLES:
             raise FastAggError("Роль должна быть embedding или rerank")
+        self._reset_role_check(role)
         spec = dict(SUGGESTED_ROLES[role])
         if not model_path or not Path(model_path).is_file():
             found = find_gguf(self.model_folders(), model_path or str(spec.get("gguf") or ""))
@@ -4460,6 +5977,8 @@ class CoordinatorService:
         spec["error"] = None
         spec["replacing"] = False
         spec["tries"] = 0
+        spec["port"] = self._claim_role_port(int(spec.get("port") or 18081), tracked)
+        spec["launch_at"] = time.time()
         if model_path:
             spec["model_path"] = model_path
             spec["detail"] = "Узел выбран, llama-server запустится при следующем опросе"
@@ -4473,7 +5992,13 @@ class CoordinatorService:
         spec["node"] = tracked.node_id
         spec["node_label"] = f"{tracked.name} · {tracked.host}" if tracked.host else tracked.name
         if model_path and tracked is not None:
-            self._apply_aux_placement(spec, tracked)
+            if device == "cpu":
+                self._apply_cpu_fallback(spec, "выбрано вручную")
+            else:
+                self._apply_aux_placement(spec, tracked)
+        spec["pin"] = bool(node_id) if pin is None else bool(pin)
+        if device in {"cpu", "gpu"}:
+            spec["device"] = device
         roles[role] = spec
         self._save_persisted()
         return spec
@@ -4489,7 +6014,7 @@ class CoordinatorService:
             node = nodes.get(str(spec.get("node_id") or ""))
             online = bool(node and node.online)
             status = spec.get("status") or "down"
-            if status in {"down", "failed"}:
+            if status in {"down", "failed", "stopped"}:
                 continue
             if online and status == "up":
                 if not self._local_aux_running(spec):
@@ -4504,20 +6029,16 @@ class CoordinatorService:
                 spec["state"] = "available"
                 spec["error"] = None
                 continue
-            if not online and status in {"assigned", "starting"}:
-                spec["status"] = "assigned"
-                spec["state"] = "assigned"
-                spec["replacing"] = False
-                if not spec.get("error"):
-                    spec["detail"] = "Ждём появления узла"
-                continue
             if online and status in {"assigned", "starting"}:
                 retry_after = float(spec.get("retry_after") or 0)
                 if retry_after and time.monotonic() < retry_after:
                     continue
                 self._try_launch_assigned(spec, node)
                 continue
-            self._failover_role(spec, nodes)
+            if node is not None and not self._remote_port_down(node):
+                spec["detail"] = "Пульс устарел, порт узла открыт. Роль и модель не трогаю."
+                continue
+            self._consider_role_move(spec)
 
     def _best_aux_node(self, spec: dict, model_path: str):
         """GPU, только если роль влезает целиком. Иначе узел с самой свободной ОЗУ и запасом, чтобы не уйти в своп."""
@@ -4530,7 +6051,7 @@ class CoordinatorService:
         best = None
         best_rank: tuple | None = None
         for node in self.registry.cluster_nodes():
-            if not node.online:
+            if not node.online or _node_excluded(node):
                 continue
             placement, nvidia = self._placement_on(spec, node, model_path)
             ram = int(node.resources.ram_available_mb or 0) if node.resources else 0
@@ -4541,6 +6062,10 @@ class CoordinatorService:
                 rank = (0, ram, 0)
             else:
                 continue
+            from fast_aggregation.cluster.b74 import is_slow_link, link_mbps
+
+            slow = 1 if is_slow_link(link_mbps(node)) else 0
+            rank = (rank[0], slow, rank[1], rank[2])
             if best_rank is None or rank > best_rank:
                 best_rank = rank
                 best = node
@@ -4600,7 +6125,10 @@ class CoordinatorService:
             return True
         try:
             data = method(node.host, node.http_port, path)
-        except FastAggError:
+        except FastAggError as exc:
+            text = str(exc).lower()
+            if "нет связи" in text or "disconnected" in text or "timed out" in text or "timeout" in text:
+                return False
             return True
         return bool(isinstance(data, dict) and data.get("present"))
 
@@ -4623,7 +6151,11 @@ class CoordinatorService:
             return ""
         import hashlib
 
-        digest = hashlib.sha256(file.read_bytes()).hexdigest()
+        digest = hashlib.sha256()
+        with file.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        digest = digest.hexdigest()
         name = file.name
         try:
             info = status(node.host, node.http_port, {"name": name, "size": file.stat().st_size, "sha256": digest})
@@ -4640,44 +6172,25 @@ class CoordinatorService:
         return str(info.get("path") or "") if isinstance(info, dict) else ""
 
     def _retarget_aux_model(self, spec: dict, node):
+        """Файл можно дослать на выбранный узел. На другую машину роль сама не переезжает."""
+
         path = str(spec.get("model_path") or "")
         if self._node_has_model(node, path):
             return node
         if Path(path).is_file():
             uploaded = self._upload_aux_model(node, path)
             if uploaded:
-                self._move_aux_role(spec, node, uploaded, "Файл модели отправлен на узел со свободной памятью, роль запускается там.")
+                spec["model_path"] = uploaded
+                spec["detail"] = f"Файл модели отправлен на выбранный узел {node.name}. Роль остаётся на нём."
                 return node
-        local_id = self.node.settings.node_id if self.node is not None else ""
-        others = sorted(
-            self.registry.cluster_nodes(),
-            key=lambda item: 0 if item.node_id == local_id else 1,
-        )
-        for other in others:
-            if other.node_id == node.node_id or not other.online:
-                continue
-            if self._node_has_model(other, path):
-                self._move_aux_role(spec, other, path, "Файл модели есть на этой машине, роль перенесена сюда.")
-                return other
-        if Path(path).is_file():
-            uploaded = self._upload_aux_model(node, path)
-            if uploaded:
-                self._move_aux_role(spec, node, uploaded, "Файл модели отправлен на узел, роль запускается там.")
-                return node
-            local_id = self.node.settings.node_id if self.node is not None else ""
-            local = self.registry.get(local_id) if local_id else None
-            if local is not None:
-                self._move_aux_role(
-                    spec,
-                    local,
-                    path,
-                    "На узле нет файла модели. Роль запущена на координаторе, где файл лежит.",
-                )
-                return local
+        kept = spec.get("node_label") or node.name
         spec["status"] = "failed"
         spec["state"] = "failed"
         spec["replacing"] = False
-        spec["error"] = f"Файл модели не найден на узле {node.name}: {path}. Роль не запущена, кластер продолжает работу."
+        spec["error"] = (
+            f"Файл модели не найден на узле {node.name}: {path}. "
+            f"Роль остаётся на {kept} и не переносится на координатор."
+        )
         spec["detail"] = spec["error"]
         self._save_persisted()
         return None
@@ -4689,13 +6202,18 @@ class CoordinatorService:
         node = self._retarget_aux_model(spec, node)
         if node is None:
             return
-        self._apply_aux_placement(spec, node)
+        from fast_aggregation.cluster.roles import role_on_cpu
+
+        if not role_on_cpu(spec):
+            self._apply_aux_placement(spec, node)
         spec["replacing"] = True
         spec["status"] = "starting"
         spec["state"] = "starting"
+        spec["launch_at"] = time.time()
         gpu = spec.get("device") == "gpu"
+        agent_port = self._agent_http_port(node, spec)
         try:
-            self._launch_aux(node.host, node.http_port, spec)
+            self._launch_aux(node.host, agent_port, spec)
         except FastAggError as exc:
             if gpu and _gpu_runtime_failure(str(exc)):
                 self._note_recovery(
@@ -4707,7 +6225,7 @@ class CoordinatorService:
                 )
                 self._apply_cpu_fallback(spec, str(exc))
                 try:
-                    self._launch_aux(node.host, node.http_port, spec)
+                    self._launch_aux(node.host, agent_port, spec)
                 except FastAggError as again:
                     exc = again
                 else:
@@ -4777,64 +6295,110 @@ class CoordinatorService:
         return bool(process is not None and process.running())
 
     def _failover_role(self, spec: dict, nodes: dict) -> None:
-        from fast_aggregation.api.bridge import candidates_for
-        from fast_aggregation.cluster.roles import place_auxiliary, role_on_cpu
+        del nodes
+        self._consider_role_move(spec)
 
-        tries = int(spec.get("tries") or 0) + 1
-        spec["tries"] = tries
-        spec["replacing"] = True
-        spec["status"] = "replacing"
-        if tries > 3:
+    def _role_pinned(self, spec: dict) -> bool:
+        return bool(spec.get("pin"))
+
+    def _consider_role_move(self, spec: dict) -> None:
+        """Недоступный узел: роль едет на живой, сначала на координатор. Закреплённую только предлагаем."""
+
+        if self._role_pinned(spec):
+            self._offer_role_move(spec)
+            return
+        self._move_role_to_live(spec)
+
+    def _offer_role_move(self, spec: dict) -> None:
+        label = spec.get("node_label") or spec.get("node_id") or "выбранном узле"
+        role = str(spec.get("role") or "")
+        text = f"Роль {role} закреплена на {label}, узел недоступен. Нажмите «Перенести на координатор»."
+        spec["move_offer"] = True
+        spec["detail"] = text
+        spec["error"] = text
+        self._role_banner = text
+        from fast_aggregation.cluster.v11 import append_audit
+
+        append_audit(self.data_dir, "role", text, "система")
+        self._save_persisted()
+
+    def move_role_to_coordinator(self, role: str) -> dict:
+        key = "rerank" if role == "reranker" else role
+        spec = (getattr(self, "_roles", {}) or {}).get(key)
+        if not spec:
+            raise FastAggError("Роль не назначена")
+        spec["pin"] = False
+        spec["move_offer"] = False
+        self._role_banner = ""
+        self._move_role_to_live(spec)
+        return spec
+
+    def _move_role_to_live(self, spec: dict) -> None:
+        path = str(spec.get("model_path") or "")
+        local = self._coordinator_target()
+        if local is not None and path and Path(path).is_file() and not _node_excluded(local):
+            self._move_aux_role(spec, local, path, "Роль перенесена на координатор: прежний узел недоступен, файл уже есть локально.")
+            spec["pin"] = False
+            self._try_launch_assigned(spec, local)
+            from fast_aggregation.cluster.v11 import append_audit
+
+            append_audit(self.data_dir, "role", spec.get("detail") or "перенос на координатор", "система")
+            return
+        target = self._best_aux_node(spec, path)
+        previous = str(spec.get("node_id") or "")
+        if target is None or target.node_id == previous or self._remote_port_down(target):
+            kept = spec.get("node_label") or previous or "выбранном узле"
             spec["status"] = "failed"
             spec["state"] = "failed"
-            spec["replacing"] = False
-            spec["error"] = "Узел роли недоступен, исчерпаны 3 попытки переноса"
+            spec["error"] = f"Роль остаётся на {kept}: живого узла с запасом нет."
             spec["detail"] = spec["error"]
             self._save_persisted()
             return
-        previous = str(spec.get("node_id") or "")
-        alive = {item.node_id for item in nodes.values() if item.online and item.node_id != previous}
-        memory = "cpu" if role_on_cpu(spec) else "vram"
-        pool = [item for item in candidates_for(self, device=memory) if item.node_id in alive]
-        picked = place_auxiliary(pool, int(spec.get("need_mb") or 0))
-        if picked is None:
-            spec["detail"] = f"попытка {tries} из 3: нет узла со свободной памятью"
-            if tries >= 3:
-                spec["status"] = "down"
-                spec["state"] = "failed"
-                spec["error"] = spec["detail"]
-                spec["replacing"] = False
-            return
-        target = nodes[picked.node_id]
-        try:
-            self._launch_aux(target.host, target.http_port, spec)
-        except FastAggError as exc:
-            message = str(exc)
-            spec["detail"] = f"попытка {tries} из 3: {message}"
-            spec["error"] = spec["detail"]
-            if _certificate_error(message):
-                spec["status"] = "failed"
-                spec["state"] = "failed"
-                spec["replacing"] = False
-                return
-            if tries >= 3:
-                spec["status"] = "down"
-                spec["state"] = "failed"
-                spec["replacing"] = False
-            return
-        spec["node_id"] = picked.node_id
-        spec["host"] = target.host
-        spec["node"] = picked.node_id
-        spec["status"] = "up"
-        spec["state"] = "available"
-        spec["error"] = None
-        spec["replacing"] = False
-        spec["tries"] = 0
-        spec["detail"] = "роль перенесена"
-        local = self.node.settings.node_id if self.node is not None else ""
-        if local and picked.node_id == local:
-            spec["host"] = "127.0.0.1"
-        self._save_persisted()
+        self._move_aux_role(spec, target, path, f"Роль перенесена на {target.name}: прежний узел недоступен.")
+        spec["pin"] = False
+        self._try_launch_assigned(spec, target)
+
+    def _coordinator_target(self):
+        if self.node is None:
+            return None
+        tracked = self.registry.get(self.node.settings.node_id)
+        if tracked is not None:
+            return tracked
+        return type(
+            "N",
+            (),
+            {
+                "node_id": self.node.settings.node_id,
+                "name": "координатор",
+                "host": "127.0.0.1",
+                "http_port": int(getattr(self, "public_port", 0) or 0),
+                "rpc_port": int(getattr(self, "rpc_port", 0) or 0),
+                "limits": None,
+                "resources": getattr(self.node, "resources", None),
+            },
+        )()
+
+    def _remote_port_down(self, node) -> bool:
+        """Чужой узел снят только после двух неудачных TCP-проверок порта, не по устаревшему пульсу."""
+
+        if node is None:
+            return True
+        own = self.node.settings.node_id if self.node is not None else ""
+        if own and str(getattr(node, "node_id", "") or "") == own:
+            return False
+        port = int(getattr(node, "rpc_port", 0) or 0) or int(getattr(node, "http_port", 0) or 0)
+        host = str(getattr(node, "host", "") or "")
+        if not host or port <= 0:
+            return True
+        opener = getattr(self, "_tcp_open", None) or _tcp_open
+        for _ in range(2):
+            try:
+                if opener(host, port, timeout=0.4):
+                    return False
+            except TypeError:
+                if opener(host, port):
+                    return False
+        return True
 
     def _control_endpoint(self, node_id: str, host: str, port: int) -> tuple[str, int]:
         """Свой узел координатора обслуживается по loopback, не по LAN-IP."""
@@ -4844,34 +6408,150 @@ class CoordinatorService:
             return "127.0.0.1", int(port)
         return host, int(port)
 
+    def _aux_targets_local_dashboard(self, node_id: str, host: str, port: int) -> bool:
+        """Свой узел координатора — это HTTPS-панель, не отдельный HTTP-агент.
+
+        Порт панели на этой машине часто 18090. Обычный POST на него обрывается
+        без ответа, даже если роль перед этим числилась на удалённом узле и
+        была перенесена сюда, потому что файл лежит только у координатора.
+        """
+
+        if self.node is None or getattr(self, "aux_starter", None) is not None:
+            return False
+        local = self.node.settings.node_id
+        if local and node_id == local:
+            return True
+        dashboard = int(getattr(self, "public_port", 0) or 0)
+        return bool(dashboard) and str(host) in {"127.0.0.1", "localhost"} and int(port or 0) == dashboard
+
+    def _agent_http_port(self, node, spec: dict | None) -> int:
+        """Перезапуск роли идёт на HTTP агента, не на порт llama-server роли."""
+
+        from fast_aggregation.constants import NODE_HTTP_PORT
+
+        port = int(getattr(node, "http_port", 0) or 0)
+        role_port = int((spec or {}).get("bound_port") or (spec or {}).get("port") or 0)
+        if port <= 0 or port == role_port or 18080 <= port <= 18099:
+            return int(NODE_HTTP_PORT)
+        return port
+
+    def _explain_aux_failure(self, node, role: str, message: str, called_port: int | None = None) -> str:
+        name = getattr(node, "name", "") or "узел"
+        host = getattr(node, "host", "") or ""
+        port = int(called_port if called_port is not None else getattr(node, "http_port", 0) or 0)
+        lowered = message.lower()
+        agent = "disconnected" in lowered or "нет связи" in lowered or "timed out" in lowered or "timeout" in lowered or "таймаут" in lowered
+        if 18080 <= port <= 18099:
+            lead = (
+                f"Перезапуск роли {role} ушёл на порт роли {port}, а не на агент узла {name}. "
+                "Процесс не запускался."
+            )
+        elif agent:
+            lead = (
+                f"Агент узла {name} ({host}:{port}) недоступен. "
+                "Запрос шёл на порт агента, не на порт роли. Процесс роли не запускался."
+            )
+        else:
+            lead = f"Процесс llama-server роли {role} на узле {name} ({host}:{port}) завершился с ошибкой."
+        tail = self._read_role_log(node, role)
+        text = f"{lead} {message}"
+        if tail:
+            text += " Журнал: " + tail
+        return text
+
     def _launch_aux(self, host: str, http_port: int, spec: dict) -> None:
         model = str(spec.get("model_path") or "")
         if not model:
             raise FastAggError("На узле не указан локальный путь к GGUF роли")
-        host, http_port = self._control_endpoint(str(spec.get("node_id") or ""), host, http_port)
+        node_id = str(spec.get("node_id") or "")
+        role = str(spec.get("role") or "")
+        if self._aux_targets_local_dashboard(node_id, host, http_port):
+            try:
+                result = self.node.start_aux(role, model, int(spec.get("port") or 0), list(spec.get("argv") or []))
+            except FastAggError as exc:
+                raise FastAggError(self._explain_aux_failure(self._local_tracked(), role, str(exc))) from exc
+            except Exception as exc:
+                raise FastAggError(self._explain_aux_failure(self._local_tracked(), role, str(exc))) from exc
+            spec["host"] = "127.0.0.1"
+            self._remember_aux_port(spec, result)
+            return
+        host, http_port = self._control_endpoint(node_id, host, http_port)
+        if self._aux_targets_local_dashboard(node_id, host, http_port):
+            self._launch_aux(host, http_port, spec)
+            return
         payload = {
             "role": spec.get("role"),
             "model_path": model,
             "port": int(spec.get("port") or 0),
             "extra_args": list(spec.get("argv") or []),
         }
-        role = str(spec.get("role") or "")
-        self._started_aux.append((host, http_port, role))
         log.info("aux/start %s → %s:%s payload=%s", role, host, http_port, payload)
         starter = getattr(self, "aux_starter", None)
         if starter is not None:
-            starter(host, http_port, payload)
+            result = starter(host, http_port, payload)
+            self._remember_aux_port(spec, result)
+            self._started_aux.append((host, http_port, role))
             return
         method = getattr(self.client, "start_aux", None)
         if method is None:
             raise FastAggError("Клиент узла не запускает вспомогательный llama-server")
-        try:
-            method(host, http_port, payload)
-        except FastAggError as exc:
-            log.warning("aux/start %s ответ ошибки: %s (payload=%s)", role, exc, payload)
-            raise
+        from fast_aggregation.recovery import backoff_seconds
+
+        sleep = getattr(self, "_retry_sleep", time.sleep)
+        last: FastAggError | None = None
+        tracked = self.registry.get(node_id)
+        for attempt in range(3):
+            try:
+                result = method(host, http_port, payload)
+                self._remember_aux_port(spec, result)
+                last = None
+                break
+            except FastAggError as exc:
+                last = exc
+                text = str(exc)
+                log.warning("aux/start %s попытка %s: %s", role, attempt + 1, text)
+                if _certificate_error(text) or _client_http_error(text):
+                    break
+                if attempt < 2:
+                    sleep(min(backoff_seconds(attempt), 2))
+        if last is not None:
+            explained = self._explain_aux_failure(
+                tracked or type("N", (), {"name": host, "host": host, "http_port": http_port, "node_id": node_id})(),
+                role,
+                str(last),
+                called_port=http_port,
+            )
+            spec["log_tail"] = self._read_role_log(tracked, role) if tracked is not None else ""
+            raise FastAggError(explained) from last
+        self._started_aux.append((host, http_port, role))
+
+    def _remember_aux_port(self, spec: dict, result) -> None:
+        if isinstance(result, dict) and result.get("port"):
+            spec["port"] = int(result["port"])
+            spec["bound_port"] = spec["port"]
+
+    def _local_tracked(self):
+        if self.node is None:
+            return None
+        tracked = self.registry.get(self.node.settings.node_id)
+        if tracked is not None:
+            return tracked
+        return type(
+            "N",
+            (),
+            {
+                "name": "координатор",
+                "host": "127.0.0.1",
+                "http_port": int(getattr(self, "public_port", 0) or 0),
+                "node_id": self.node.settings.node_id,
+            },
+        )()
 
     def schedule_bench(self) -> None:
+        if self._work_busy():
+            self._deferred_step = {"reason": "Замер скорости отложен до конца запроса или прогона"}
+            return
+
         def wait_and_run() -> None:
             for _ in range(120):
                 if self.phase != "running":
@@ -4899,7 +6579,41 @@ class CoordinatorService:
         if puller is None or puller.folder != folder:
             puller = ModelPuller(folder, self.data_dir)
             self._model_puller = puller
+            from fast_aggregation.cluster.pullqueue import PullQueue
+
+            self._pull_queue = PullQueue(puller)
+            try:
+                self._pull_queue.restore()
+            except Exception:
+                log.exception("Очередь загрузок не восстановлена")
         return puller
+
+    def pull_queue(self):
+        puller = self.model_puller()
+        queue = getattr(self, "_pull_queue", None)
+        if queue is None or queue.puller is not puller:
+            from fast_aggregation.cluster.pullqueue import PullQueue
+
+            queue = PullQueue(puller)
+            self._pull_queue = queue
+        return queue
+
+    def _check_loras(self, model_path: str | None) -> None:
+        from fast_aggregation.cluster.lora import compatibility_error
+
+        if not model_path:
+            return
+        chosen = list((getattr(self, "_profile", None) or {}).get("loras") or [])
+        single = (getattr(self, "_profile", None) or {}).get("lora_path") or ""
+        paths = [str(item.get("path") or "") for item in chosen if isinstance(item, dict)]
+        if single:
+            paths.append(str(single))
+        for item in paths:
+            if not item:
+                continue
+            error = compatibility_error(Path(model_path), Path(item))
+            if error:
+                raise FastAggError(error)
 
     def _validate_model(self, model_path: str | None, hf_repo: str | None) -> None:
         if bool(model_path) == bool(hf_repo):
@@ -4909,6 +6623,505 @@ class CoordinatorService:
                 f"Файл модели не найден на координаторе: {model_path}. "
                 "GGUF должен лежать на машине координатора, воркеры получают веса по RPC."
             )
+        if model_path:
+            from fast_aggregation.cluster.b74 import check_gguf, require_disk
+
+            try:
+                check_gguf(model_path)
+                require_disk(self.data_dir, 256)
+            except ValueError as exc:
+                raise FastAggError(str(exc)) from exc
+
+    def _job_alive(self, key: str) -> bool:
+        jobs = getattr(self, "_bg_jobs", None)
+        current = jobs.get(key) if isinstance(jobs, dict) else None
+        return bool(current is not None and current.is_alive())
+
+    def _spawn(self, key: str, fn) -> bool:
+        jobs = getattr(self, "_bg_jobs", None)
+        if not isinstance(jobs, dict):
+            jobs = {}
+            self._bg_jobs = jobs
+        current = jobs.get(key)
+        if current is not None and current.is_alive():
+            return False
+
+        def wrapped() -> None:
+            try:
+                fn()
+            except Exception:
+                log.exception("Фоновая операция %s", key)
+
+        thread = threading.Thread(target=wrapped, name=f"fa-{key}", daemon=True)
+        jobs[key] = thread
+        thread.start()
+        return True
+
+    def _restart_llm(self, launch: dict, reason: str) -> None:
+        if self._work_busy():
+            self._defer_model_change()
+            return
+        try:
+            self.start_cluster(
+                model_path=launch.get("model_path"),
+                hf_repo=launch.get("hf_repo"),
+                ctx_size=launch.get("ctx_size"),
+                parallel=int(launch.get("parallel") or 1),
+                allow_cpu=bool(launch.get("allow_cpu")),
+                reserve_mb=int(launch.get("reserve_mb") or 512),
+                cache_type=str(launch.get("cache_type") or "f16"),
+                cache_reuse=int(launch.get("cache_reuse") or 256),
+                slot_save_path=launch.get("slot_save_path") or None,
+                placement=str(launch.get("placement") or "auto"),
+                restart=self.phase == "running",
+                draft_path=launch.get("draft_path") or None,
+                lora_path=launch.get("lora_path") or None,
+                lora_scale=launch.get("lora_scale"),
+                mmproj_path=launch.get("mmproj_path") or None,
+                jinja=bool(launch.get("jinja")),
+                moe=bool(launch.get("moe")),
+                tune=bool(launch.get("tune")),
+                disable_thinking=bool(launch.get("disable_thinking")),
+            )
+        except FastAggError as exc:
+            if "отложен" in str(exc):
+                self._role_banner = str(exc)
+                if self.engine is not None and self.engine.running() and self.phase != "running":
+                    self.phase = "running"
+                    self.error = None
+                return
+            self.phase = "error"
+            self.error = f"{reason}. {exc}"
+            self._watch_banner = self.error
+            from fast_aggregation.cluster.v11 import append_audit
+
+            append_audit(self.data_dir, "stop", self.error, "система")
+
+    def _note_stable_running(self) -> None:
+        if self.phase != "running":
+            self._running_since = None
+            return
+        now = time.time()
+        since = getattr(self, "_running_since", None)
+        if since is None:
+            self._running_since = now
+            return
+        if now - float(since) >= float(getattr(self, "_stable_after", 300) or 300):
+            self._restarts = 0
+            self._degrade_once = False
+
+    def _mark_roles_stopped(self) -> None:
+        roles = getattr(self, "_roles", {}) or {}
+        for spec in roles.values():
+            if spec.get("status") in {"up", "starting", "assigned", "replacing"}:
+                spec["status"] = "stopped"
+                spec["state"] = "stopped"
+                spec["host"] = ""
+                spec["error"] = None
+        if roles:
+            self._save_persisted()
+
+    def _work_busy(self) -> bool:
+        if int(getattr(self, "_chat_active", 0) or 0) > 0:
+            return True
+        try:
+            if self.generation_queue().busy:
+                return True
+        except Exception:
+            pass
+        return time.time() < float(getattr(self, "_run_until", 0) or 0)
+
+    def _defer_model_change(self) -> None:
+        text = "Идёт генерация, перезапуск модели отложен"
+        self._deferred_step = {"reason": text}
+        self._role_banner = text
+
+    def _keep_aux_roles(self) -> None:
+        """Перезапуск LLM не трогает роли на других узлах и локальные aux."""
+
+        roles = getattr(self, "_roles", {}) or {}
+        for spec in roles.values():
+            if spec.get("status") == "stopped" and (spec.get("host") or spec.get("bound_port") or spec.get("port")):
+                spec["status"] = "assigned"
+                spec["state"] = "assigned"
+        self._role_checks = self._heal_role_checks(getattr(self, "_role_checks", {}) or {})
+
+    def _heal_role_checks(self, checks: dict) -> dict:
+        healed = dict(checks or {})
+        for key, spec in (getattr(self, "_roles", {}) or {}).items():
+            row = healed.get(key)
+            if not isinstance(row, dict):
+                continue
+            if spec.get("status") != "stopped" and row.get("detail") == "остановлена":
+                row = dict(row)
+                row["detail"] = "проверяем…"
+                row["state"] = "checking"
+                row["error"] = ""
+                healed[key] = row
+        return healed
+
+    def _shown_check(self, public: dict, shown: dict) -> dict:
+        if public.get("status") != "stopped" and shown.get("detail") == "остановлена":
+            shown = dict(shown)
+            shown["detail"] = "проверяем…"
+            shown["state"] = "checking"
+            shown["error"] = ""
+        return shown
+
+    def _reprobe_kept_roles(self) -> None:
+        """После перезапуска модели сразу вернуть живые роли в up по их порту."""
+
+        checks = dict(getattr(self, "_role_checks", {}) or {})
+        payloads = {
+            "embedding": ({"input": ["ping"]}, "embeddings"),
+            "rerank": ({"query": "ping", "documents": ["a"]}, "rerank"),
+        }
+        for key, (payload, kind) in payloads.items():
+            spec = (getattr(self, "_roles", {}) or {}).get(key) or {}
+            host = str(spec.get("host") or "")
+            port = int(spec.get("bound_port") or spec.get("port") or 0)
+            if not host or port <= 0:
+                continue
+            if spec.get("status") == "stopped":
+                spec["status"] = "assigned"
+                spec["state"] = "assigned"
+            try:
+                ok, error, latency = self._probe_aux(key, payload, kind, timeout=3)
+            except Exception as exc:
+                ok, error, latency = False, str(exc), None
+            if ok:
+                self._promote_role(key)
+                checks[key] = {
+                    "state": "ok",
+                    "error": "",
+                    "detail": "роль отвечает",
+                    "last_ok": time.time(),
+                    "latency_ms": latency,
+                    "fails": 0,
+                    "restarts": [],
+                    "restart_blocked": False,
+                }
+            else:
+                row = dict(checks.get(key) or {})
+                if spec.get("status") != "stopped" and row.get("detail") == "остановлена":
+                    row["state"] = "checking"
+                    row["detail"] = "проверяем…"
+                    row["error"] = ""
+                    checks[key] = row
+        self._role_checks = self._heal_role_checks(checks)
+
+    def set_requirements(self, min_ctx: int) -> dict:
+        value = max(256, int(min_ctx or 4096))
+        self._min_ctx = value
+        self._save_persisted()
+        from fast_aggregation.cluster.v11 import append_audit
+
+        append_audit(self.data_dir, "requirements", f"Минимальный контекст клиента {value}", "клиент")
+        return {"min_ctx": value}
+
+    def begin_run(self, ttl_sec: int = 3600) -> dict:
+        ttl = max(30, int(ttl_sec or 3600))
+        self._run_until = time.time() + ttl
+        return {"running": True, "until": self._run_until, "ttl_sec": ttl}
+
+    def end_run(self) -> dict:
+        self._run_until = 0
+        pending = getattr(self, "_deferred_step", None)
+        if pending:
+            self._role_banner = "Прогон закончился. " + str(pending.get("reason") or "Можно применить отложенный шаг.")
+        return {"running": False, "deferred": pending}
+
+    def confirm_fit(self) -> dict:
+        pending = getattr(self, "_pending_confirm", None)
+        if not pending:
+            raise FastAggError("Нет шага, который ждёт подтверждения")
+        if self._work_busy():
+            self._defer_model_change()
+            raise FastAggError(self._role_banner)
+        self._allow_below_min = True
+        self._pending_confirm = None
+        self._role_banner = ""
+        from fast_aggregation.cluster.v11 import append_audit
+
+        append_audit(self.data_dir, "fit", "Подтверждена деградация ниже минимума клиента", "пользователь")
+        launch = dict(self._launch or {})
+        return self.start_cluster(
+            model_path=launch.get("model_path") or pending.get("model_path"),
+            hf_repo=launch.get("hf_repo"),
+            ctx_size=int(pending.get("ctx_size") or launch.get("ctx_size") or self._client_min_ctx()),
+            parallel=1,
+            allow_cpu=True,
+            reserve_mb=int(launch.get("reserve_mb") or 512),
+            cache_type=str(pending.get("cache_type") or launch.get("cache_type") or "f16"),
+            placement=str(launch.get("placement") or "auto"),
+            moe=bool(launch.get("moe")),
+        )
+
+    def _client_min_ctx(self) -> int:
+        return max(256, int(getattr(self, "_min_ctx", 4096) or 4096))
+
+    def _fit_before_launch(self, model_path, cache_type, ctx_size, allow_cpu, reserve_mb, credit_mb: float = 0) -> dict:
+        from fast_aggregation.cluster.ladder import walk_ladder
+
+        free, ram, weight, kv = self._fit_budget(model_path, ctx_size, reserve_mb)
+        free += max(0.0, float(credit_mb or 0))
+        if free <= 0 and ram <= 0:
+            from fast_aggregation.cluster.v11 import choose_parallel
+
+            picked = choose_parallel(0, int(ctx_size or self._client_min_ctx()), 0, self._client_min_ctx())
+            return {
+                "deferred": False,
+                "cache_type": cache_type or "f16",
+                "ctx_size": int(picked["ctx"]),
+                "cpu_layers": False,
+                "parallel": int(picked["parallel"]),
+            }
+        form = walk_ladder(
+            weight_mb=weight,
+            kv_f16_mb=kv,
+            base_ctx=int(ctx_size or self._client_min_ctx()),
+            ctx=int(ctx_size or self._client_min_ctx()),
+            cache=str(cache_type or "f16"),
+            free_mb=free,
+            min_ctx=self._client_min_ctx(),
+            cpu_layers=bool(allow_cpu),
+            ram_mb=ram,
+        )
+        if self._work_busy() and form["steps"]:
+            self._deferred_step = {"reason": form["steps"][0]["reason"]}
+            self._role_banner = "Идёт запрос или прогон. " + form["steps"][0]["reason"] + " Отложено."
+            from fast_aggregation.cluster.v11 import append_audit
+
+            append_audit(self.data_dir, "fit", self._role_banner, "система")
+            return {
+                "deferred": True,
+                "reason": self._role_banner,
+                "cache_type": cache_type or "f16",
+                "ctx_size": int(ctx_size or self._client_min_ctx()),
+                "cpu_layers": False,
+                "parallel": 1,
+            }
+        for step in form["steps"]:
+            self._record_fit_step(step["reason"])
+        if form.get("confirm") and not getattr(self, "_allow_below_min", False):
+            proposed = form["confirm"]
+            self._pending_confirm = {
+                "cache_type": proposed.get("cache_type") or form["cache_type"],
+                "ctx_size": int(proposed.get("ctx_size") or form["ctx_size"]),
+                "model_path": model_path,
+                "reason": proposed["reason"],
+            }
+            self._role_banner = form["confirm"]["reason"] + " Нажмите «Подтвердить деградацию»."
+            from fast_aggregation.cluster.v11 import append_audit
+
+            append_audit(self.data_dir, "fit", self._role_banner, "система")
+            return {
+                "deferred": True,
+                "reason": self._role_banner,
+                "cache_type": form["cache_type"],
+                "ctx_size": form["ctx_size"],
+                "cpu_layers": form["cpu_layers"],
+                "parallel": 1,
+            }
+        from fast_aggregation.cluster.v11 import choose_parallel
+
+        picked = choose_parallel(int(free), int(form["ctx_size"]), 0, max(int(form["ctx_size"]), self._client_min_ctx()))
+        note = ""
+        for step in form.get("steps") or []:
+            if step.get("kind") == "ctx":
+                note = str(step.get("reason") or "")
+        return {
+            "deferred": False,
+            "cache_type": form["cache_type"],
+            "ctx_size": int(picked["ctx"]),
+            "ctx_reason": note,
+            "cpu_layers": form["cpu_layers"],
+            "parallel": int(picked["parallel"]),
+        }
+
+    def _fit_budget(self, model_path, ctx_size, reserve_mb) -> tuple[float, float, float, float]:
+        weight = 0.0
+        if model_path:
+            try:
+                weight = Path(model_path).stat().st_size / (1024 * 1024)
+            except OSError:
+                weight = 0.0
+        kv = weight * 0.2 * (int(ctx_size or 4096) / 4096)
+        free = 0.0
+        ram = 0.0
+        for node in self.registry.cluster_nodes():
+            resources = node.resources
+            if resources is None:
+                continue
+            ram += float(resources.ram_available_mb or 0)
+            for gpu in resources.gpus:
+                if gpu.vram_free_mb:
+                    free += float(gpu.vram_free_mb)
+        free = max(0.0, free - float(reserve_mb or 0))
+        if free <= 0 and ram:
+            free = ram * 0.25
+        return free, ram, weight, kv
+
+    def _can_retry_fit(self, exc: BaseException, cache_type, ctx_size, allow_cpu) -> bool:
+        text = str(exc).lower()
+        if "out of memory" not in text and "oom" not in text and "не хватает" not in text and "не влез" not in text:
+            return False
+        if self._work_busy() or getattr(self, "_in_fit_retry", False):
+            return False
+        from fast_aggregation.cluster.ladder import walk_ladder
+
+        free, ram, weight, kv = self._fit_budget("", ctx_size, 512)
+        form = walk_ladder(
+            weight_mb=max(weight, 1000),
+            kv_f16_mb=max(kv, 400),
+            base_ctx=int(ctx_size or 4096),
+            ctx=int(ctx_size or 4096),
+            cache=str(cache_type or "f16"),
+            free_mb=max(1.0, free * 0.5),
+            min_ctx=self._client_min_ctx(),
+            cpu_layers=bool(allow_cpu),
+            ram_mb=ram,
+        )
+        if not form["steps"] or form.get("confirm"):
+            if form.get("confirm"):
+                self._pending_confirm = {"cache_type": form["cache_type"], "reason": form["confirm"]["reason"]}
+                self._role_banner = form["confirm"]["reason"]
+            return False
+        step = form["steps"][0]
+        self._fit_retry = _RetryFit(
+            str(step.get("cache_type") or cache_type),
+            int(step.get("ctx_size") or ctx_size or 0),
+            step.get("kind") == "cpu",
+            str(step["reason"]),
+        )
+        return True
+
+    def _record_fit_step(self, reason: str) -> None:
+        self._role_banner = reason
+        self._set_deploy("check", reason, 0, detail=reason)
+        from fast_aggregation.cluster.v11 import append_audit
+
+        append_audit(self.data_dir, "fit", reason, "система")
+
+    def _claim_engine_port(self) -> int:
+        from fast_aggregation.bindpick import choose_listening_port
+        from fast_aggregation.constants import ENGINE_PORT
+
+        preferred = int(getattr(self, "_saved_engine_port", 0) or self.engine_port or ENGINE_PORT)
+        choice = choose_listening_port(preferred, host="127.0.0.1", ranges=((preferred, preferred + 20),), label="модели")
+        self.engine_port = int(choice.port)
+        self._saved_engine_port = self.engine_port
+        return self.engine_port
+
+    def _claim_role_port(self, preferred: int, node=None) -> int:
+        """На чужом узле порт подтверждает сам узел. На координаторе проверяем 127.0.0.1."""
+
+        own = self.node.settings.node_id if self.node is not None else ""
+        remote = node is not None and own and str(getattr(node, "node_id", "") or "") != own
+        if remote:
+            return int(preferred)
+        from fast_aggregation.bindpick import choose_listening_port
+
+        choice = choose_listening_port(int(preferred), host="127.0.0.1", ranges=((int(preferred), int(preferred) + 20),), label="роли")
+        return int(choice.port)
+
+    def ports_view(self) -> dict:
+        roles = getattr(self, "_roles", {}) or {}
+        return {
+            "engine": self.engine_port,
+            "embedding": (roles.get("embedding") or {}).get("port"),
+            "rerank": (roles.get("rerank") or {}).get("port"),
+            "min_ctx": self._client_min_ctx(),
+        }
+
+    def _move_failed_role(self, key: str) -> None:
+        spec = (getattr(self, "_roles", {}) or {}).get(key)
+        if not spec:
+            return
+        self._consider_role_move(spec)
+
+    def _self_names(self) -> set[str]:
+        names = {str(getattr(self, "_host_name", "") or "")}
+        try:
+            import platform
+
+            names.add(platform.node())
+        except Exception:
+            pass
+        if self.node is not None:
+            names.add(self.node.settings.node_id)
+            names.add(str(getattr(self.node.settings, "name", "") or ""))
+        return {item.lower() for item in names if item}
+
+    def _is_self_node(self, node) -> bool:
+        node_id = str(getattr(node, "node_id", "") or "")
+        name = str(getattr(node, "name", "") or "")
+        own = self.node.settings.node_id if self.node is not None else ""
+        if own and node_id == own:
+            return True
+        names = self._self_names()
+        return bool(node_id.lower() in names or name.lower() in names)
+
+    def _spec_is_coordinator(self, spec: dict) -> bool:
+        own = self.node.settings.node_id if self.node is not None else ""
+        if own and str(spec.get("node_id") or "") == own:
+            return True
+        host = str(spec.get("host") or "")
+        remembered = {str(getattr(self, "public_host", "") or ""), str(getattr(self, "_lost_lan", "") or "")}
+        if host and host in remembered and not host.startswith("127."):
+            return True
+        label = str(spec.get("node_label") or "").split("·")[0].strip().lower()
+        return bool(label and label in self._self_names())
+
+    def loopback_for_role(self, spec: dict) -> str:
+        if self._spec_is_coordinator(spec):
+            return "127.0.0.1"
+        return ""
+
+    def _rewrite_local_role_hosts(self) -> None:
+        roles = getattr(self, "_roles", {}) or {}
+        changed = False
+        for spec in roles.values():
+            if not self._spec_is_coordinator(spec):
+                continue
+            if str(spec.get("host") or "") != "127.0.0.1":
+                spec["host"] = "127.0.0.1"
+                changed = True
+        if changed:
+            self._save_persisted()
+
+    def _watch_local_address(self) -> None:
+        """Пропажа или смена LAN-адреса не делает координатор недоступным."""
+
+        from fast_aggregation.netinfo import interface_addresses
+
+        try:
+            ips = {ip for ip, _name in interface_addresses()}
+        except Exception:
+            return
+        if getattr(self, "_lan_ips", None) is not None:
+            ips = set(self._lan_ips)
+        previous = str(getattr(self, "public_host", "") or "")
+        if not previous or previous.startswith("127."):
+            return
+        if previous in ips:
+            return
+        replacement = next((ip for ip in ips if not ip.startswith("127.")), "")
+        self._lost_lan = previous
+        if getattr(self, "_lan_loss_noted", "") == previous and not replacement:
+            self._rewrite_local_role_hosts()
+            return
+        self._lan_loss_noted = previous
+        if replacement:
+            detail = f"Адрес координатора сменился с {previous} на {replacement}. Локальные сервисы остаются на 127.0.0.1."
+            self.public_host = replacement
+        else:
+            detail = f"Адрес координатора {previous} пропал с сетевого адаптера. Локальная работа продолжается через 127.0.0.1."
+        self._role_banner = detail
+        self._rewrite_local_role_hosts()
+        from fast_aggregation.cluster.v11 import append_audit
+
+        append_audit(self.data_dir, "network", detail, "система")
 
     def _poll_loop(self) -> None:
         while not self._stop.wait(self.poll_interval):
@@ -5078,6 +7291,127 @@ class CoordinatorService:
         self._recover_not_before = time.monotonic() + (backoff_seconds(attempt) if failed else 10)
         return events
 
+    def _supervisor_loop(self) -> None:
+        while not self._stop.wait(30):
+            try:
+                self.supervise_once()
+            except Exception:
+                log.exception("Надзор процессов")
+
+    def supervisor_mode(self) -> str:
+        import os
+
+        from fast_aggregation.runtime.supervisor import supervisor_mode as resolve
+
+        env = os.environ.get("FASTAGG_SUPERVISOR", "").strip()
+        if env:
+            return resolve(env)
+        return resolve(getattr(self, "_supervisor_mode", None) or "duplicate")
+
+    def set_supervisor_mode(self, mode: str) -> dict:
+        from fast_aggregation.runtime.supervisor import supervisor_mode as resolve
+
+        self._supervisor_mode = resolve(mode)
+        self._save_persisted()
+        return {"supervisor": self._supervisor_mode}
+
+    def _expected_processes(self) -> list[dict]:
+        import os
+
+        rows: list[dict] = []
+        own = os.getpid()
+        ports = {11435, 18090, 47080, int(getattr(self, "api_port", 0) or 0), int(getattr(self, "public_port", 0) or 0)}
+        for port in ports:
+            if port:
+                rows.append({"role": "agent", "pid": own, "port": int(port)})
+        engine = self.engine
+        if engine is not None and engine.pid() and (engine.running() or self.phase in {"starting", "running"}):
+            port = int(getattr(self, "_traffic_port", 0) or 0) or int(self.engine_port or 0)
+            rows.append({"role": "llm", "pid": int(engine.pid()), "port": port})
+        node = self.node
+        if node is not None:
+            proc = getattr(node, "_process", None)
+            if proc is not None and proc.running() and proc.pid():
+                rows.append({"role": "rpc", "pid": int(proc.pid()), "port": int(node.settings.rpc_port or 0)})
+            for role, item in (getattr(node, "_aux", {}) or {}).items():
+                aux = item.get("process") if isinstance(item, dict) else None
+                if aux is not None and aux.running() and aux.pid():
+                    rows.append({"role": str(role), "pid": int(aux.pid()), "port": int(item.get("port") or 0)})
+        for port, proc in (getattr(self, "_slot_processes", {}) or {}).items():
+            if proc is not None and proc.running() and proc.pid():
+                rows.append({"role": "slot", "pid": int(proc.pid()), "port": int(port)})
+        return rows
+
+    def _stop_slots(self) -> None:
+        for port, process in list((getattr(self, "_slot_processes", {}) or {}).items()):
+            if process is None:
+                continue
+            try:
+                _halt(process, force=True)
+            except Exception:
+                log.exception("Не удалось остановить слот на порту %s", port)
+        self._slot_processes = {}
+        self._model_slots = []
+
+    def supervise_once(self) -> dict:
+        import os
+
+        from fast_aggregation.cluster.v11 import append_audit
+        from fast_aggregation.runtime.processes import kill_process_tree
+        from fast_aggregation.runtime.supervisor import reconcile_processes, snapshot_processes, supervisor_mode
+
+        snapshot = getattr(self, "_process_snapshot", None)
+        seen = snapshot() if callable(snapshot) else snapshot_processes()
+        expected = self._expected_processes()
+        roots = [self.data_dir / "runtimes"]
+        if self.node is not None:
+            roots.append(self.node.settings.data_dir / "runtimes")
+        serving: set[int] = set()
+        engine = self.engine
+        if engine is not None and engine.pid() and engine.running():
+            serving.add(int(engine.pid()))
+        busy = set(serving) if self._work_busy() else set()
+        stage = str((self.deploy or {}).get("stage") or "")
+        launching = self.phase in {"starting", "stopping"} or stage in {"check", "rpc", "unpack", "load", "switch"}
+        result = reconcile_processes(
+            expected,
+            seen,
+            roots=roots,
+            serving_pids=serving,
+            busy_pids=busy,
+            known_pids=self._live_pids(),
+            parent_pid=os.getpid(),
+            launching=launching,
+            mode=self.supervisor_mode(),
+        )
+        kill = getattr(self, "_process_kill", None) or kill_process_tree
+        for stop in result["stops"]:
+            if int(stop["pid"]) == os.getpid():
+                continue
+            try:
+                kill(int(stop["pid"]))
+            except Exception:
+                log.exception("Не удалось остановить pid %s", stop["pid"])
+            append_audit(
+                self.data_dir,
+                "process",
+                f"pid {stop['pid']} порт {stop['port']}: {stop['reason']}",
+                "система",
+            )
+        self._process_rows = result["rows"]
+        self._process_banner = (
+            "Убраны лишние процессы: " + ", ".join(f"{item['role']} pid {item['pid']}" for item in result["stops"])
+            if result["stops"]
+            else ""
+        )
+        own = self.node.settings.node_id if self.node is not None else "coordinator"
+        views = getattr(self, "_process_views", None)
+        if not isinstance(views, dict):
+            views = {}
+            self._process_views = views
+        views[own] = {"rows": self._process_rows, "banner": self._process_banner}
+        return result
+
     def _live_pids(self) -> set[int]:
         found: set[int] = set()
         if self.engine is not None and self.engine.pid():
@@ -5089,7 +7423,70 @@ class CoordinatorService:
                 process = item.get("process") if isinstance(item, dict) else None
                 if process is not None and process.pid():
                     found.add(int(process.pid()))
+        for process in (getattr(self, "_slot_processes", {}) or {}).values():
+            if process is not None and process.pid():
+                found.add(int(process.pid()))
         return found
+
+    def _reap_engine_leftovers(self, *, keep_aux: bool) -> None:
+        """Добивает llama-server основной модели, если ссылка на процесс уже потеряна."""
+
+        from fast_aggregation.runtime.processes import process_executables
+        from fast_aggregation.runtime.supervisor import snapshot_processes
+
+        protected = set()
+        node = self.node
+        if keep_aux and node is not None:
+            for item in (getattr(node, "_aux", {}) or {}).values():
+                process = item.get("process") if isinstance(item, dict) else None
+                if process is not None and process.pid():
+                    protected.add(int(process.pid()))
+        engine_ports = {int(self.engine_port or 0), int(self.engine_port or 0) + 100, int(getattr(self, "_traffic_port", 0) or 0)}
+        engine_ports.discard(0)
+        last = getattr(self, "_last_engine_pid", None)
+        roots = [self.data_dir / "runtimes"]
+        node_data = getattr(getattr(node, "settings", None), "data_dir", None) if node is not None else None
+        if node_data:
+            roots.append(Path(node_data) / "runtimes")
+        seen = []
+        try:
+            seen = snapshot_processes()
+        except Exception:
+            seen = []
+        targets: set[int] = set()
+        for item in seen:
+            pid = int(item.get("pid") or 0)
+            if pid <= 0 or pid in protected:
+                continue
+            exe = Path(str(item.get("exe") or ""))
+            name = exe.name.lower()
+            if name not in {"llama-server", "llama-server.exe"}:
+                continue
+            if not any(self._path_under(exe, root) for root in roots):
+                continue
+            argv = [str(part) for part in (item.get("argv") or [])]
+            blob = " ".join(argv).lower()
+            if "--embedding" in argv or "--rerank" in blob or "--reranking" in blob:
+                continue
+            ports = {int(port) for port in (item.get("ports") or []) if int(port or 0)}
+            if "--rpc" in argv or ports & engine_ports or (last and pid == int(last)):
+                targets.add(pid)
+        if last and self._pid_is_our_llama(int(last)):
+            targets.add(int(last))
+        if not seen:
+            try:
+                for pid, exe in process_executables():
+                    path = Path(exe)
+                    if path.name.lower() in {"llama-server", "llama-server.exe"} and pid not in protected:
+                        if last and int(pid) == int(last) and any(self._path_under(path, root) for root in roots):
+                            targets.add(int(pid))
+            except Exception:
+                pass
+        for pid in targets:
+            if pid in protected:
+                continue
+            if self._pid_is_our_llama(pid):
+                kill_process_tree(pid)
 
     def _run_repair(self, action: dict, *, legacy_root: Path) -> str:
         kind = action["kind"]
@@ -5133,6 +7530,8 @@ class CoordinatorService:
 
         if self.phase == "running":
             self._retry_on_return = False
+        self._watch_local_address()
+        self._rewrite_local_role_hosts()
         if self.node is not None:
             self.node.refresh_resources()
             self.publish_local()
@@ -5159,7 +7558,7 @@ class CoordinatorService:
             log.exception("Не удалось проверить простой")
         solo = solo_mode(self.link_mode())
         for node in self.registry.cluster_nodes():
-            if self.node is not None and node.node_id == self.node.settings.node_id:
+            if self._is_self_node(node):
                 continue
             if not node.host or not node.http_port:
                 continue
@@ -5203,8 +7602,8 @@ class CoordinatorService:
             self._poll_ticks += 1
             self.reconcile_adapter()
             measurer = getattr(self.client, "measure", None)
-            busy = self.phase in {"starting", "stopping"} or self.generation_queue().busy
-            if measurer and self._poll_ticks % 5 == 0 and not busy:
+            busy = self.phase in {"starting", "stopping"} or self.generation_queue().busy or str((self.deploy or {}).get("stage") or "") in {"load", "rpc", "unpack"}
+            if measurer and self._poll_ticks % 20 == 0 and not busy:
                 try:
                     sample = measurer(node.host, node.http_port)
                     from fast_aggregation.cluster.launch_extras import median_mbps
@@ -5216,47 +7615,110 @@ class CoordinatorService:
                     series = list(bucket.get(node.node_id) or [])
                     series.append(float(sample["bandwidth_mbps"]))
                     bucket[node.node_id] = series[-7:]
+                    notes = getattr(self, "_net_notes", None)
+                    if not isinstance(notes, dict):
+                        notes = {}
+                        self._net_notes = notes
+                    current = dict(notes.get(node.node_id) or {})
+                    current["health_ms"] = sample.get("health_ms")
+                    current["download_mbps"] = median_mbps(bucket[node.node_id])
+                    notes[node.node_id] = current
                     self.registry.upsert_details(
                         node.node_id,
-                        rtt_ms=float(sample["rtt_ms"]),
                         bandwidth_mbps=median_mbps(bucket[node.node_id]),
                         seen=False,
                     )
                 except (FastAggError, OSError, TypeError, KeyError):
                     pass
-        self.reconcile_aux()
-        self._maybe_degrade()
+        if time.time() - float(getattr(self, "_status_probe_at", 0) or 0) >= 12 and self.phase not in {"starting", "stopping"}:
+            self._status_probe_at = time.time()
+            self._spawn("cluster-status", self._refresh_cluster_probes)
+        self._note_stable_running()
+        self._spawn("aux", self.reconcile_aux)
+        if self._degrade_pending():
+            self._spawn("degrade", self._run_degrade_once)
         try:
             self.recover_once()
         except Exception:
             log.exception("Автоисправление остановилось и будет повторено позже")
 
-    def _maybe_degrade(self) -> None:
+    def _degrade_pending(self) -> bool:
         if self.phase != "running" or self.plan is None or not self._launch:
-            return
+            return False
+        if getattr(self, "_degrade_once", False):
+            return False
         if time.monotonic() < self._degrade_not_before:
+            return False
+        return bool(self._confirmed_shed())
+
+    def _confirmed_shed(self) -> list[tuple[str, str]]:
+        own = self.node.settings.node_id if self.node is not None else ""
+        rough = shed_reasons(self.plan, self.registry.cluster_nodes(), local_id=own, local_names=self._self_names())
+        confirmed = []
+        for node_id, reason in rough:
+            tracked = self.registry.get(node_id)
+            if tracked is not None and self._remote_port_down(tracked):
+                confirmed.append((node_id, reason))
+        return confirmed
+
+    def _run_degrade_once(self) -> None:
+        """Один перезапуск, если из плана пропал чужой узел. Роли и свой узел модель не гасят."""
+
+        if getattr(self, "_degrade_once", False) or self.phase != "running":
             return
-        reasons = shed_reasons(self.plan, self.registry.cluster_nodes())
+        if self._work_busy():
+            self._defer_model_change()
+            return
+        reasons = self._confirmed_shed()
         if not reasons:
             return
+        self._degrade_once = True
         self._degrade_not_before = time.monotonic() + 20
         self._restarts += 1
-        launch = dict(self._launch)
         message = "; ".join(reason for _node_id, reason in reasons)
-        if self._restarts > 3:
-            self.stop_cluster()
-            self.phase = "error"
-            self.error = "Остановлено после повторных отказов узлов: " + message
-            return
-        self.stop_cluster(keep_launch=True)
-        try:
-            self.start_cluster(**launch)
-        except FastAggError as exc:
-            self.phase = "error"
-            self.error = f"Узел выбыл ({message}), заново модель не помещается: {exc}"
-            return
+        launch = dict(self._launch or {})
+        self._restart_llm(launch, reason=f"узел плана недоступен: {message}")
         if self.plan is not None:
-            self.plan.warnings.append("Слои перераспределены: " + message)
+            self.plan.warnings.append("Один перезапуск из-за узла плана: " + message)
+
+    def _maybe_degrade(self) -> None:
+        if self._degrade_pending():
+            self._run_degrade_once()
+
+
+def _discrete_gpu(gpus: list) -> dict:
+    """Видеокарта для шапки: дискретная NVIDIA, а не пустой Intel UHD в начале списка."""
+
+    rows = [gpu for gpu in gpus or [] if isinstance(gpu, dict)]
+    nvidia = [
+        gpu
+        for gpu in rows
+        if str(gpu.get("vendor") or "").lower() == "nvidia" and int(gpu.get("vram_total_mb") or 0) > 0
+    ]
+    if nvidia:
+        return max(nvidia, key=lambda gpu: int(gpu.get("vram_total_mb") or 0))
+    usable = [gpu for gpu in rows if int(gpu.get("vram_total_mb") or 0) > 0]
+    if usable:
+        return usable[0]
+    return rows[0] if rows else {}
+
+
+def _aux_gguf_name(name: str) -> bool:
+    from fast_aggregation.cluster.roles import SUGGESTED_ROLES
+
+    lowered = (name or "").lower()
+    return any(str(item.get("gguf") or "").lower() == lowered for item in SUGGESTED_ROLES.values())
+
+
+def _model_preference(path: Path, preferred: Path | None) -> tuple:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    rank = 1
+    if preferred is not None and (resolved == preferred or preferred in resolved.parents):
+        rank = 0
+    return (rank, str(resolved))
 
 
 def _tcp_open(host: str, port: int, timeout: float = 2) -> bool:
@@ -5289,10 +7751,36 @@ def pairing_qr_svg(uri: str) -> str:
 
 
 def _halt(process, *, force: bool) -> None:
-    if force and hasattr(process, "kill"):
-        process.kill()
-        return
-    process.stop()
+    pid = process.pid() if hasattr(process, "pid") else None
+    try:
+        if force and hasattr(process, "kill"):
+            process.kill()
+        else:
+            process.stop()
+    except Exception:
+        if pid:
+            try:
+                import psutil
+
+                failed_name = Path(psutil.Process(int(pid)).name() or "").name.lower()
+            except Exception:
+                failed_name = ""
+            if failed_name in {"llama-server", "llama-server.exe"}:
+                kill_process_tree(int(pid))
+    still = False
+    try:
+        still = bool(process.running())
+    except Exception:
+        still = False
+    if pid and still:
+        try:
+            import psutil
+
+            name = Path(psutil.Process(int(pid)).name() or "").name.lower()
+        except Exception:
+            name = ""
+        if name in {"llama-server", "llama-server.exe"} and pid_alive(int(pid)):
+            kill_process_tree(int(pid))
 
 
 def _persisted_role(spec: dict | None) -> dict | None:
@@ -5317,6 +7805,7 @@ def _persisted_role(spec: dict | None) -> dict | None:
         "n_ctx",
         "n_batch",
         "n_ubatch",
+        "pin",
     )
     return {key: spec.get(key) for key in keys}
 
@@ -5330,6 +7819,33 @@ def _node_free_mb(node) -> int:
         if gpu.vram_free_mb is not None:
             free = max(free, int(gpu.vram_free_mb))
     return free
+
+
+class _RetryFit(Exception):
+    def __init__(self, cache: str, ctx: int, cpu: bool, reason: str) -> None:
+        self.cache = cache
+        self.ctx = int(ctx or 0)
+        self.cpu = bool(cpu)
+        self.reason = reason
+
+
+def _slow_aux_response(text: str) -> bool:
+    """Медленный ответ уже установленного соединения. Таймаут соединения сюда не входит."""
+
+    lowered = (text or "").lower()
+    if "соединения" in lowered or "10061" in lowered or "connection refused" in lowered:
+        return False
+    return any(marker in lowered for marker in ("не отвечает (таймаут)", "timed out", "timeout"))
+
+
+def _connect_timeout(text: str) -> bool:
+    lowered = (text or "").lower()
+    return "таймаут соединения" in lowered or "10060" in lowered or "10061" in lowered
+
+
+def _node_excluded(node) -> bool:
+    limits = getattr(node, "limits", None)
+    return bool(limits is not None and getattr(limits, "excluded", False))
 
 
 def _certificate_error(text: str) -> bool:

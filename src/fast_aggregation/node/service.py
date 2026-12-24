@@ -80,7 +80,9 @@ class NodeService:
         except Exception:
             pass
 
-    def refresh_resources(self) -> MachineResources:
+    def refresh_resources(self, *, force: bool = False) -> MachineResources:
+        if not force and time.time() - float(getattr(self, "_resources_at", 0) or 0) < 12 and getattr(self, "resources", None) is not None:
+            return self.resources
         try:
             if self._prober is not None:
                 resources = self._prober()
@@ -95,6 +97,7 @@ class NodeService:
             return self.resources
         apply_vram_override(resources, self.settings.vram_override_mb)
         self.resources = resources
+        self._resources_at = time.time()
         self.probe_error = _probe_error(resources)
         self._touch_announce()
         return resources
@@ -114,9 +117,20 @@ class NodeService:
         except (OSError, TypeError, ValueError):
             pass
 
+    def ensure_listen_firewall(self) -> dict:
+        if getattr(self, "_firewall_checked", False):
+            return {"ok": True, "banner": getattr(self, "firewall_banner", "") or ""}
+        self._firewall_checked = True
+        from fast_aggregation.node.firewall import ensure_firewall_rules
+
+        result = ensure_firewall_rules()
+        self.firewall_banner = str(result.get("banner") or "")
+        return result
+
     def start_maintenance(self) -> None:
         """Обновляет снимок и поднимает ggml-rpc-server, если его нет."""
 
+        self.ensure_listen_firewall()
         if self._maintain is not None:
             return
         stop = threading.Event()
@@ -128,10 +142,12 @@ class NodeService:
                 try:
                     self.refresh_resources()
                     self.ensure_rpc_once()
+                    if not callable(getattr(self, "_supervisor_delegate", None)):
+                        self.supervise_once()
                 except Exception as exc:
                     self.rpc_error = str(exc)
                     self._touch_announce()
-                stop.wait(20)
+                stop.wait(30)
 
         self._maintain = threading.Thread(target=loop, name="fa-node-maintain", daemon=True)
         self._maintain.start()
@@ -228,7 +244,76 @@ class NodeService:
                 "log_tail": process.tail(40) if process else [],
             },
             "rpc_cache": self.rpc_cache_public(),
+            "firewall_banner": getattr(self, "firewall_banner", "") or "",
+            "processes": list(getattr(self, "_process_rows", []) or []),
+            "process_banner": getattr(self, "_process_banner", "") or "",
         }
+
+    def process_view(self) -> dict:
+        return {
+            "processes": list(getattr(self, "_process_rows", []) or []),
+            "process_banner": getattr(self, "_process_banner", "") or "",
+        }
+
+    def _expected_processes(self) -> list[dict]:
+        rows: list[dict] = [{"role": "agent", "pid": os.getpid(), "port": int(self.settings.http_port or 0)}]
+        for fixed in (11435, 18090, 47080):
+            rows.append({"role": "agent", "pid": os.getpid(), "port": fixed})
+        process = self._process
+        if process is not None and process.running() and process.pid():
+            rows.append({"role": "rpc", "pid": int(process.pid()), "port": int(self.settings.rpc_port or 0)})
+        for role, item in (self._aux or {}).items():
+            proc = item.get("process") if isinstance(item, dict) else None
+            if proc is None or not proc.running() or not proc.pid():
+                continue
+            rows.append({"role": str(role), "pid": int(proc.pid()), "port": int(item.get("port") or 0)})
+        return rows
+
+    def supervise_once(self) -> dict:
+        delegate = getattr(self, "_supervisor_delegate", None)
+        if callable(delegate):
+            return delegate()
+        from fast_aggregation.cluster.v11 import append_audit
+        from fast_aggregation.runtime.supervisor import reconcile_processes, snapshot_processes, supervisor_mode
+
+        snapshot = getattr(self, "_process_snapshot", None)
+        seen = snapshot() if callable(snapshot) else snapshot_processes()
+        expected = self._expected_processes()
+        result = reconcile_processes(
+            expected,
+            seen,
+            roots=[self.settings.data_dir / "runtimes"],
+            serving_pids={int(row["pid"]) for row in expected if row.get("role") == "rpc"},
+            known_pids={int(row["pid"]) for row in expected},
+            parent_pid=os.getpid(),
+            mode=supervisor_mode(getattr(self, "_supervisor_mode", None)),
+        )
+        kill = getattr(self, "_process_kill", None)
+        if kill is None:
+            from fast_aggregation.runtime.processes import kill_process_tree
+
+            kill = kill_process_tree
+        for stop in result["stops"]:
+            if int(stop["pid"]) == os.getpid():
+                continue
+            try:
+                kill(int(stop["pid"]))
+            except Exception:
+                continue
+            append_audit(
+                self.settings.data_dir,
+                "process",
+                f"pid {stop['pid']} порт {stop['port']}: {stop['reason']}",
+                "система",
+            )
+        self._process_rows = result["rows"]
+        if result["stops"]:
+            self._process_banner = "Убраны лишние процессы: " + ", ".join(
+                f"{item['role']} pid {item['pid']}" for item in result["stops"]
+            )
+        else:
+            self._process_banner = ""
+        return result
 
     def rpc_cache_public(self) -> dict:
         from fast_aggregation.cluster.rpccache import cache_rpc_dir, drive_free_mb, folder_size_bytes, legacy_rpc_dir
@@ -395,6 +480,10 @@ class NodeService:
             if host == "0.0.0.0":
                 host = "127.0.0.1"
             argv = rpc_server_argv(binary, host=host, port=self.settings.rpc_port, cache=use_cache)
+            try:
+                self.supervise_once()
+            except Exception:
+                pass
             process = self._process_factory(argv, binary.parent, log_path)
             self._stamp_llama_env(process)
             process.start()
@@ -450,22 +539,48 @@ class NodeService:
         host = self.settings.bind_host or "127.0.0.1"
         if host == "0.0.0.0":
             host = "127.0.0.1"
-        argv = [str(binary), "--host", host, "--port", str(port), "--model", model_path, *args]
+        self.ensure_listen_firewall()
+        self.stop_aux(role)
+        try:
+            self.supervise_once()
+        except Exception:
+            pass
+        from fast_aggregation.bindpick import exclusive_bind_free
+
         log_path = self.settings.data_dir / "logs" / f"aux-{role}.log"
-        process = self._process_factory(argv, binary.parent, log_path)
-        self._stamp_llama_env(process)
-        process.start()
-        self._note_server_pid(process)
-        if not self._probe_port(port, host):
+        last_error = ""
+        for candidate in range(int(port or 0), int(port or 0) + 20):
+            if not exclusive_bind_free(candidate, host):
+                last_error = f"Порт {host}:{candidate} уже занят другим процессом"
+                continue
+            argv = [str(binary), "--host", host, "--port", str(candidate), "--model", model_path, *args]
+            process = self._process_factory(argv, binary.parent, log_path)
+            self._stamp_llama_env(process)
+            process.start()
+            self._note_server_pid(process)
+            if self._probe_port(candidate, host):
+                self._aux[role] = {"process": process, "port": candidate, "model": model_path, "running": True}
+                return {"role": role, "port": candidate, "running": True, "model": model_path}
             tail = "\n".join(process.tail(40))
+            code = process.exit_code()
             process.stop()
-            raise RuntimeError_(f"llama-server роли {role} не открыл {host}:{port}. {tail}".rstrip())
-        self._aux[role] = {"process": process, "port": port, "model": model_path, "running": True}
-        return {"role": role, "port": port, "running": True, "model": model_path}
+            last_error = f"llama-server роли {role} не открыл {host}:{candidate}. {tail}".rstrip()
+            if code is None:
+                raise RuntimeError_(last_error)
+        raise RuntimeError_(last_error or f"llama-server роли {role} не открыл порт")
 
     def model_file(self, name: str) -> Path:
         safe = Path(name).name
         return self.settings.data_dir / "models" / safe
+
+    def weight_present(self, name: str, size: int, fingerprint: str) -> dict:
+        from fast_aggregation.cluster.bench import file_fingerprint
+
+        path = self.model_file(name)
+        if not path.is_file() or path.stat().st_size != int(size or 0):
+            return {"present": False, "path": str(path)}
+        got = file_fingerprint(path)
+        return {"present": bool(fingerprint) and got == fingerprint, "path": str(path), "fingerprint": got}
 
     def model_status(self, name: str, size: int, sha256: str) -> dict:
         from fast_aggregation.cluster.replicas import file_sha256, should_copy
@@ -479,7 +594,10 @@ class NodeService:
     def open_model_partial(self, name: str) -> Path:
         path = self.model_file(name)
         path.parent.mkdir(parents=True, exist_ok=True)
-        partial = path.with_suffix(path.suffix + ".partial")
+        partial = path.with_name(path.name + ".part")
+        legacy = path.with_name(path.name + ".partial")
+        if legacy.is_file() and not partial.is_file():
+            return legacy
         return partial
 
     def finish_model_upload(self, name: str, partial: Path, sha256: str) -> dict:
@@ -679,6 +797,12 @@ class NodeService:
 
         subprocess.Popen(silent_install_argv(previous))
         return {"status": "rolling_back"}
+
+    def restart_rpc(self) -> dict:
+        release = self.settings.release or DEFAULT_LLAMA_RELEASE
+        backend = self.rpc_backend
+        self.stop_rpc(force=True)
+        return self.start_rpc(release, backend)
 
     def stop_rpc(self, force: bool = False) -> dict:
         with self._lock:

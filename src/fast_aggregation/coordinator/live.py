@@ -126,6 +126,11 @@ def start_model_slot(service, name: str, path: str) -> dict:
     if mmproj:
         argv.extend(["--mmproj", mmproj])
     log_path = service.data_dir / "logs" / f"slot-{port}.log"
+    if hasattr(service, "supervise_once"):
+        try:
+            service.supervise_once()
+        except Exception:
+            pass
     process = service._process_factory(argv, binary.parent if binary.parent.exists() else None, log_path)
     try:
         process.start()
@@ -528,6 +533,12 @@ def _unpack_whisper(archive: Path, folder: Path, binary_name: str) -> None:
 
 def lora_list(service) -> list[str]:
     return find_loras([str(folder) for folder in service.model_folders()])
+
+
+def lora_details(service) -> list[dict]:
+    from fast_aggregation.cluster.lora import list_loras
+
+    return list_loras(list(service.model_folders()))
 
 
 def transcribe(service, audio: bytes, lang: str) -> dict:

@@ -3,13 +3,13 @@
 
 #define MyAppName "fastagg"
 #ifndef MyAppVersion
-#define MyAppVersion "1.1.9"
+#define MyAppVersion "1.1.13"
 #endif
 #ifndef MyAppVersionFull
-#define MyAppVersionFull "1.1.9"
+#define MyAppVersionFull "1.1.13"
 #endif
 #ifndef MyAppVersionQuad
-#define MyAppVersionQuad "1.1.9.0"
+#define MyAppVersionQuad "1.1.13.0"
 #endif
 #define MyAppExe "fastagg.exe"
 
@@ -23,7 +23,7 @@ DefaultDirName={autopf}\fastagg
 DefaultGroupName=fastagg
 OutputDir=..\dist\installer
 #ifndef SetupBaseName
-#define SetupBaseName "fastagg-setup-1.1.9"
+#define SetupBaseName "fastagg-setup-1.1.13"
 #endif
 OutputBaseFilename={#SetupBaseName}
 Compression=lzma2
@@ -77,6 +77,13 @@ Filename: "{cmd}"; Parameters: "/C netsh advfirewall firewall delete rule name=f
 Filename: "{cmd}"; Parameters: "/C netsh advfirewall firewall delete rule name=fastagg-node & netsh advfirewall firewall add rule name=fastagg-node dir=in action=allow protocol=TCP localport=47000 profile=any"; Flags: runhidden
 Filename: "{cmd}"; Parameters: "/C netsh advfirewall firewall delete rule name=fastagg-rpc & netsh advfirewall firewall add rule name=fastagg-rpc dir=in action=allow protocol=TCP localport=50052 profile=any"; Flags: runhidden
 Filename: "{cmd}"; Parameters: "/C netsh advfirewall firewall delete rule name=fastagg-dashboard & netsh advfirewall firewall add rule name=fastagg-dashboard dir=in action=allow protocol=TCP localport=47080-47099 profile=any"; Flags: runhidden
+Filename: "{cmd}"; Parameters: "/C netsh advfirewall firewall delete rule name=fastagg-roles & netsh advfirewall firewall add rule name=fastagg-roles dir=in action=allow protocol=TCP localport=18080-18099 profile=any"; Flags: runhidden
+Filename: "{cmd}"; Parameters: "/C netsh advfirewall firewall delete rule name=fastagg-rpc-fallback & netsh advfirewall firewall add rule name=fastagg-rpc-fallback dir=in action=allow protocol=TCP localport=50160-50240 profile=any"; Flags: runhidden
+Filename: "{cmd}"; Parameters: "/C netsh advfirewall firewall delete rule name=fastagg-rpc-alt & netsh advfirewall firewall add rule name=fastagg-rpc-alt dir=in action=allow protocol=TCP localport=47150-47249 profile=any"; Flags: runhidden
+Filename: "{cmd}"; Parameters: "/C netsh advfirewall firewall delete rule name=fastagg-dashboard-fallback & netsh advfirewall firewall add rule name=fastagg-dashboard-fallback dir=in action=allow protocol=TCP localport=47100-47499 profile=any"; Flags: runhidden
+Filename: "{cmd}"; Parameters: "/C netsh advfirewall firewall delete rule name=fastagg-dashboard-alt & netsh advfirewall firewall add rule name=fastagg-dashboard-alt dir=in action=allow protocol=TCP localport=18100-18189 profile=any"; Flags: runhidden
+Filename: "{cmd}"; Parameters: "/C netsh advfirewall firewall delete rule name=fastagg-dashboard-wide & netsh advfirewall firewall add rule name=fastagg-dashboard-wide dir=in action=allow protocol=TCP localport=28080-28179 profile=any"; Flags: runhidden
+Filename: "{cmd}"; Parameters: "/C netsh advfirewall firewall delete rule name=fastagg-api & netsh advfirewall firewall add rule name=fastagg-api dir=in action=allow protocol=TCP localport=11435-11450 profile=any"; Flags: runhidden
 Filename: "{app}\{#MyAppExe}"; Description: "Открыть координатор"; Parameters: "coordinator"; Flags: nowait postinstall skipifsilent; Tasks: rolecoord
 Filename: "{app}\{#MyAppExe}"; Description: "Открыть узел"; Parameters: "node"; Flags: nowait postinstall skipifsilent; Tasks: rolenode
 
@@ -85,6 +92,13 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""fastagg-node"""; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""fastagg-rpc"""; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""fastagg-dashboard"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""fastagg-roles"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""fastagg-rpc-fallback"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""fastagg-rpc-alt"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""fastagg-dashboard-fallback"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""fastagg-dashboard-alt"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""fastagg-dashboard-wide"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""fastagg-api"""; Flags: runhidden
 
 [Code]
 const

@@ -71,14 +71,14 @@ class HostProbe:
     hello: dict | None = None
 
 
-def fetch_hello(host: str, port: int, timeout: float = 1.2) -> dict | None:
-    """Сначала HTTPS без проверки сертификата, затем обычный HTTP."""
+def fetch_hello(host: str, port: int, timeout: float = 2.8) -> dict | None:
+    """Сначала короткий HTTPS, затем HTTP. Закрытый порт сюда не доходит."""
 
-    for scheme in ("https", "http"):
+    for scheme, limit in (("https", min(0.8, timeout)), ("http", timeout)):
         try:
             response = httpx.get(
                 f"{scheme}://{host}:{port}/hello",
-                timeout=timeout,
+                timeout=limit,
                 verify=False,
             )
         except httpx.HTTPError:
@@ -95,7 +95,7 @@ def fetch_hello(host: str, port: int, timeout: float = 1.2) -> dict | None:
     return None
 
 
-def probe_host(host: str, port: int, *, timeout: float = 0.4, http_timeout: float = 1.2) -> HostProbe:
+def probe_host(host: str, port: int, *, timeout: float = 0.4, http_timeout: float = 2.8) -> HostProbe:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     try:
@@ -120,7 +120,7 @@ def scan_hosts(
     port: int,
     *,
     timeout: float = 0.4,
-    http_timeout: float = 1.2,
+    http_timeout: float = 2.8,
     workers: int = 48,
     on_progress=None,
 ) -> list[HostProbe]:

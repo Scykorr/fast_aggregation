@@ -103,14 +103,9 @@ def find_mmproj(model_path: str, folders: list[str]) -> str:
 
 
 def find_loras(folders: list[str]) -> list[str]:
-    found = []
-    for folder in folders:
-        root = Path(folder)
-        if not root.is_dir():
-            continue
-        found.extend(str(path) for path in root.glob("*.gguf") if "lora" in path.name.lower())
-        found.extend(str(path) for path in root.glob("*.lora"))
-    return found
+    from fast_aggregation.cluster.lora import list_loras
+
+    return [item["path"] for item in list_loras([Path(folder) for folder in folders])]
 
 
 def check_limit(usage: dict, limit: dict) -> str:

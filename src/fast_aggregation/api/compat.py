@@ -82,6 +82,24 @@ def create_compat_app(
             return JSONResponse({"error": "Нужен Bearer-токен fastagg"}, status_code=401)
         return await call_next(request)
 
+    @app.post("/fastagg/requirements")
+    def requirements(body: dict):
+        value = int(body.get("min_ctx") or 4096)
+        return bridge.service.set_requirements(value)
+
+    @app.post("/fastagg/run/begin")
+    def run_begin(body: dict | None = None):
+        body = body or {}
+        return bridge.service.begin_run(int(body.get("ttl_sec") or 3600))
+
+    @app.post("/fastagg/run/end")
+    def run_end():
+        return bridge.service.end_run()
+
+    @app.get("/fastagg/ports")
+    def ports() -> dict:
+        return bridge.service.ports_view()
+
     @app.post("/fastagg/roles")
     def assign_role(body: dict):
         from fastapi import HTTPException
@@ -178,6 +196,7 @@ def create_compat_app(
         merged = {
             "model": body.get("model"),
             "prompt": _messages_to_prompt(messages),
+            "messages": messages,
             "stream": bool(body.get("stream")),
             "options": {
                 "temperature": body.get("temperature"),
@@ -185,7 +204,22 @@ def create_compat_app(
                 "stop": body.get("stop"),
                 "num_ctx": (body.get("options") or {}).get("num_ctx"),
             },
+            "think": body.get("think"),
+            "chat_template_kwargs": body.get("chat_template_kwargs"),
+            "temperature": body.get("temperature"),
+            "top_p": body.get("top_p"),
+            "min_p": body.get("min_p"),
+            "top_k": body.get("top_k"),
+            "repeat_penalty": body.get("repeat_penalty"),
+            "reasoning_budget": body.get("reasoning_budget"),
         }
+        decision = _thinking_decision(bridge, body)
+        if decision is False:
+            merged["thinking_off"] = True
+        elif decision is True:
+            merged["think"] = True
+        elif decision is None and "think" not in body:
+            merged["think_auto"] = True
         return _generate(merged, gate, bridge, chat=True)
 
     @app.post("/v1/completions")
@@ -216,6 +250,28 @@ def create_compat_app(
     return app
 
 
+def _think_mode(bridge: Any) -> str:
+    service = getattr(bridge, "service", None)
+    if service is None:
+        return "выкл"
+    for source in (getattr(service, "_profile", None) or {}, getattr(service, "_launch", None) or {}):
+        if source.get("think_mode"):
+            return str(source.get("think_mode"))
+        if source.get("disable_thinking"):
+            return "выкл"
+    return "выкл"
+
+
+def _thinking_decision(bridge: Any, body: dict):
+    from fast_aggregation.cluster.thinkmode import resolve_thinking
+
+    return resolve_thinking(body or {}, _think_mode(bridge))
+
+
+def _api_thinking_disabled(bridge: Any) -> bool:
+    return _think_mode(bridge) == "выкл"
+
+
 def _messages_to_prompt(messages: list) -> str:
     lines = []
     for item in messages:
@@ -227,6 +283,15 @@ def _messages_to_prompt(messages: list) -> str:
             content = " ".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
         lines.append(f"{role}: {content}")
     return "\n".join(lines)
+
+
+def _accepts(fn, name: str) -> bool:
+    import inspect
+
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _options(body: dict) -> dict:
@@ -258,28 +323,60 @@ def _generate(body: dict, gate: GenerationQueue, bridge: Any, *, chat: bool):
             headers={"Retry-After": RETRY_AFTER_SEC},
         )
     try:
+        from fast_aggregation.cluster.sampling import apply_sampling, sampling_payload
+
+        service = getattr(bridge, "service", None)
+        profile = getattr(service, "_profile", None) or {}
+        defaults = profile.get("sampling") if isinstance(profile.get("sampling"), dict) else {}
+        if str(profile.get("sampling_preset") or "client") != "client" or defaults:
+            body = apply_sampling(body, defaults)
         options = _options(body)
         requested = options.get("num_ctx")
         effective, clamped = clamp_ctx(requested, bridge.cluster_ctx())
         think = body.get("think")
+        think_auto = bool(body.get("think_auto"))
         temperature = options.get("temperature", body.get("temperature", 0.8))
+        sampling = sampling_payload(body)
+        budget = body.get("reasoning_budget")
+        if budget is None and profile.get("think_budget"):
+            budget = profile.get("think_budget")
         num_predict = options.get("num_predict", body.get("num_predict", 256))
         stop = options.get("stop", body.get("stop"))
         model = str(body.get("model") or bridge.primary_name())
         prompt = str(body.get("prompt") or "")
-        if think is not True and not prompt.lstrip().startswith("/no_think"):
+        if not think_auto and think is not True and not prompt.lstrip().startswith("/no_think"):
             prompt = "/no_think\n" + prompt
         num_predict = _cap_predict(int(num_predict or 256), int(bridge.cluster_ctx() or effective or 4096), prompt)
         system = str(body.get("system") or "")
-        pieces = list(
-            bridge.complete(
-                prompt,
-                system=system,
-                temperature=temperature,
-                num_predict=int(num_predict or 256),
-                stop=stop,
+        messages = list(body.get("messages") or [])
+        use_chat = bool(chat and messages and hasattr(bridge, "complete_chat"))
+        if think_auto:
+            disable_thinking = False
+        else:
+            disable_thinking = bool(body.get("thinking_off") or think is not True or _api_thinking_disabled(bridge))
+        if use_chat:
+            pieces = list(
+                bridge.complete_chat(
+                    messages,
+                    temperature=temperature,
+                    num_predict=int(num_predict or 256),
+                    stop=stop,
+                    disable_thinking=disable_thinking,
+                    **({"sampling": sampling, "reasoning_budget": None if disable_thinking or not budget else int(budget)} if _accepts(bridge.complete_chat, "sampling") else {}),
+                )
             )
-        )
+        else:
+            extra = {"sampling": sampling} if _accepts(bridge.complete, "sampling") else {}
+            pieces = list(
+                bridge.complete(
+                    prompt,
+                    system=system,
+                    temperature=temperature,
+                    num_predict=int(num_predict or 256),
+                    stop=stop,
+                    **extra,
+                )
+            )
         text = strip_think("".join(pieces), think if isinstance(think, bool) else None)
         if body.get("stream"):
             payload = ollama_ndjson([text] if text else pieces, model, effective_ctx=effective, clamped=clamped)
