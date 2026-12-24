@@ -237,13 +237,45 @@
             </select>
           </label>
           <label>Свой контекст<input id="ctx" type="number" min="256" step="256" value="4096" /></label>
-          <label>Сжатие KV-кэша
+          <label>Тип KV-кэша
             <select id="kv-cache">
-              <option value="f16">выкл</option>
+              <option value="f16">f16</option>
               <option value="q8_0">q8_0</option>
-              <option value="q4_0">q4_0, эксперимент</option>
+              <option value="q4_0">q4_0</option>
             </select>
           </label>
+          <label>Профиль нагрузки
+            <select id="load-profile">
+              <option value="chat">Чат</option>
+              <option value="rag">RAG</option>
+            </select>
+          </label>
+          <label>Целевой контекст
+            <select id="target-ctx">
+              <option value="16384">16k</option>
+              <option value="32768">32k</option>
+              <option value="65536">64k</option>
+            </select>
+          </label>
+          <label>Рассуждения
+            <select id="think-filter">
+              <option value="любые">любые</option>
+              <option value="управляемый">управляемый think</option>
+              <option value="reasoning">reasoning</option>
+            </select>
+          </label>
+          <label>Режим рассуждений
+            <select id="think-mode">
+              <option value="авто">авто</option>
+              <option value="выкл">выкл</option>
+              <option value="вкл">вкл</option>
+            </select>
+          </label>
+          <p class="muted" id="think-hint">Режим применяется, только если клиент сам не передал think. Авто не вмешивается в шаблон модели.</p>
+          <button type="button" id="advise-btn" class="ghost">Подобрать модели под это железо</button>
+          <button type="button" id="hardware-bench" class="ghost">Замерить на этом железе</button>
+          <div id="advise-box" class="muted"></div>
+          <div id="crash-box" class="muted"></div>
           <label>Размещение
             <select id="placement">
               <option value="auto">Сначала одна машина, если не влезает — разрез по всем узлам</option>
@@ -297,6 +329,8 @@
           <button type="submit">Показать файлы</button>
         </form>
         <div id="hf-choices"></div>
+        <label>Лимит скорости, МБ/с<input id="pull-speed" type="number" min="0" step="0.5" value="0" /></label>
+        <button type="button" id="pull-speed-save" class="ghost">Сохранить лимит</button>
         <div id="pull-box"></div>
         <div id="pull-msg" class="bad"></div>
       </section>
@@ -722,6 +756,7 @@
           <td>${mb(row.need_mib)}</td>
           <td>файл</td>
           <td>${row.max_context || "—"}</td>
+          <td>${esc(row.verdict || "")}</td>
         </tr>`).join("");
         const rows = localRows + (capacity.recommendations || []).map((row) => `<tr>
           <td>${esc(row.label)}</td>
@@ -729,8 +764,17 @@
           <td>${mb(row.need_mib)}</td>
           <td>${speedText(row)}</td>
           <td>${row.max_context || "—"}</td>
+          <td>${esc(row.verdict || "")}</td>
         </tr>`).join("");
-        $("#recs").innerHTML = `<table><thead><tr><th>Модель</th><th></th><th>Нужно</th><th>Скорость</th><th>Макс. контекст</th></tr></thead><tbody>${rows}</tbody></table>`;
+        $("#recs").innerHTML = `<table><thead><tr><th>Модель</th><th></th><th>Нужно</th><th>Скорость</th><th>Макс. контекст</th><th>Вердикт</th></tr></thead><tbody>${rows}</tbody></table>`;
+        const crash = (state.crashes && state.crashes.last) || null;
+        const crashBox = $("#crash-box");
+        if (crashBox) crashBox.textContent = crash ? ("Последнее падение: " + crash.at + " " + crash.role + " код " + crash.code + ". " + (crash.tail || "")) : "";
+        const hw = state.hardware_bench || {};
+        if (hw.status === "running") {
+          const speed = $("#speed");
+          if (speed) speed.insertAdjacentHTML("beforeend", "<div>" + esc(hw.detail || "Идёт замер") + "</div>");
+        }
       }
       renderPair();
       const layers = (engine.layers && engine.layers.length) ? engine.layers : ((state.plan && state.plan.devices) || []);
@@ -1214,6 +1258,7 @@
         preset.value = known.indexOf(String(ctx)) >= 0 ? String(ctx) : "custom";
       }
       if (profile.cache_type && $("#kv-cache")) $("#kv-cache").value = profile.cache_type;
+      if (profile.think_mode && $("#think-mode")) $("#think-mode").value = profile.think_mode;
       if (profile.placement && $("#placement")) $("#placement").value = profile.placement;
       if (typeof profile.moe === "boolean" && $("#moe-offload")) {
         $("#moe-offload").checked = profile.moe;
@@ -1239,7 +1284,8 @@
         jinja: Boolean($("#use-jinja") && $("#use-jinja").checked),
         tune: Boolean($("#tune-split") && $("#tune-split").checked),
         allow_cpu: Boolean($("#allow-cpu") && $("#allow-cpu").checked),
-        disable_thinking: Boolean($("#no-think") && $("#no-think").checked)
+        disable_thinking: Boolean($("#no-think") && $("#no-think").checked) || (($("#think-mode") && $("#think-mode").value) === "выкл"),
+        think_mode: ($("#think-mode") && $("#think-mode").value) || "выкл"
       };
     }
     function saveProfile() {
@@ -2566,6 +2612,56 @@
       const history = $("#update-history");
       if (history) history.textContent = data.detail || data.status || "";
       refresh();
+    };
+    const adviseBtn = $("#advise-btn");
+    if (adviseBtn) adviseBtn.onclick = async () => {
+      const box = $("#advise-box");
+      if (box) box.textContent = "Идёт подбор…";
+      const response = await fetch("/api/models/advise", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({
+        profile: ($("#load-profile") && $("#load-profile").value) || "chat",
+        ctx: Number(($("#target-ctx") && $("#target-ctx").value) || 16384),
+        cache: ($("#kv-cache") && $("#kv-cache").value) || "f16",
+        think: ($("#think-filter") && $("#think-filter").value) || "любые",
+        allow_cpu: Boolean($("#allow-cpu") && $("#allow-cpu").checked)
+      })});
+      const data = await response.json();
+      if (!response.ok) {
+        if (box) box.textContent = data.detail || "Подбор не удался";
+        return;
+      }
+      const rows = (data.rows || []).map((row) => `<tr>
+        <td>${esc(row.name)}<div class="muted">${esc(row.architecture || "")} ${esc(row.kind || "")}</div></td>
+        <td>${esc(row.verdict || "")}</td>
+        <td>${esc(row.reason || "")}</td>
+        <td>${row.speed_tps || "—"} ${esc(row.speed_kind || "")}</td>
+        <td>${row.hf ? `<a href="${esc(row.hf)}" target="_blank" rel="noreferrer">карточка</a>` : ""} ${row.url ? `<button type="button" class="ghost" data-get="${esc(row.url)}">Скачать</button>` : ""}</td>
+      </tr>`).join("");
+      if (box) box.innerHTML = `<p>${esc(data.note || "")} Бюджет ${Math.round(data.budget_mb || 0)} МиБ, роли ${Math.round(data.aux_reserve_mb || 0)} МиБ.</p><table><thead><tr><th>Модель</th><th>Вердикт</th><th>Почему</th><th>Скорость</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+      if (box) box.querySelectorAll("[data-get]").forEach((button) => {
+        button.onclick = async () => {
+          const url = button.getAttribute("data-get");
+          if ($("#hf-url")) $("#hf-url").value = url;
+          const inspect = await fetch("/api/models/hf/inspect", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({url: url, token: ""})});
+          const found = await inspect.json();
+          const files = (((found.choices || [])[0] || {}).files) || [];
+          if (files.length) await fetch("/api/models/pull", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({files: files})});
+        };
+      });
+    };
+    const hardwareBtn = $("#hardware-bench");
+    if (hardwareBtn) hardwareBtn.onclick = async () => {
+      const response = await fetch("/api/bench/hardware", {method: "POST"});
+      const data = await response.json();
+      if (!response.ok) $("#speed").insertAdjacentHTML("beforeend", "<div class='bad'>" + esc(data.detail || "") + "</div>");
+      refresh();
+    };
+    const speedSave = $("#pull-speed-save");
+    if (speedSave) speedSave.onclick = async () => {
+      await fetch("/api/models/pull/speed", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({speed_mb_s: Number(($("#pull-speed") && $("#pull-speed").value) || 0)})});
+    };
+    const thinkMode = $("#think-mode");
+    if (thinkMode) thinkMode.onchange = () => {
+      if ($("#no-think")) $("#no-think").checked = thinkMode.value === "выкл";
     };
     const rollLagging = $("#roll-lagging");
     if (rollLagging) rollLagging.onclick = async () => {

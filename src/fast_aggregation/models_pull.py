@@ -3,7 +3,8 @@
 Ссылка может указывать на файл (blob или resolve) или на репозиторий.
 Репозиторий разбирается через API Hugging Face, пользователь выбирает
 квантование. Части вида name-00001-of-00003.gguf качаются вместе.
-Недокачанный файл лежит рядом как .partial и продолжается заголовком Range.
+Недокачанный файл лежит рядом как .part и продолжается заголовком Range.
+Старый хвост .partial тоже продолжается.
 """
 
 from __future__ import annotations
@@ -387,6 +388,7 @@ class ModelPuller:
         self._active = 0.0
         self._tick = 0.0
         self._session_bytes = 0
+        self.speed_limit_bps = 0.0
 
     def close(self) -> None:
         if self._owns_client:
@@ -528,7 +530,12 @@ class ModelPuller:
     def _park_bad(self, partial: Path) -> None:
         if not partial.is_file():
             return
-        bad = partial.with_name(partial.name[:-8] + ".bad") if partial.name.endswith(".partial") else partial.with_suffix(partial.suffix + ".bad")
+        if partial.name.endswith(".partial"):
+            bad = partial.with_name(partial.name[: -len(".partial")] + ".bad")
+        elif partial.name.endswith(".part"):
+            bad = partial.with_name(partial.name[: -len(".part")] + ".bad")
+        else:
+            bad = partial.with_suffix(partial.suffix + ".bad")
         bad.unlink(missing_ok=True)
         partial.replace(bad)
 
@@ -536,7 +543,8 @@ class ModelPuller:
         relative = safe_relative(item.path)
         dest = self.folder / relative
         dest.parent.mkdir(parents=True, exist_ok=True)
-        partial = dest.with_name(dest.name + ".partial")
+        legacy = dest.with_name(dest.name + ".partial")
+        partial = legacy if legacy.is_file() else dest.with_name(dest.name + ".part")
         token = self.token()
         attempts = 0
         while True:
@@ -586,6 +594,12 @@ class ModelPuller:
                             handle.write(chunk)
                             have += len(chunk)
                             self._session_bytes += len(chunk)
+                            limit = float(getattr(self, "speed_limit_bps", 0) or 0)
+                            if limit > 0:
+                                elapsed = max(0.001, time.monotonic() - self._started)
+                                expected = self._session_bytes / limit
+                                if expected > elapsed:
+                                    time.sleep(min(1.0, expected - elapsed))
                             overall = carried + have
                             grand = (carried + total) if total is not None else None
                             self._report(overall, grand)

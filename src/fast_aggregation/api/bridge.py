@@ -243,7 +243,9 @@ def _proxy_role(service, role: str, payload: dict, kind: str):
     from fast_aggregation.cluster.roles import role_on_cpu
 
     timeout = 120 if role_on_cpu(spec) else 45
-    return _call_role(service, role, payload, kind, timeout=timeout)
+    from fast_aggregation.cluster.role_retry import call_with_retry
+
+    return call_with_retry(lambda: _call_role(service, role, payload, kind, timeout=timeout))
 
 
 def candidates_for(service, *, device: str = "auto") -> list[AuxCandidate]:

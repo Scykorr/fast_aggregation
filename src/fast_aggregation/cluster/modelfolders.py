@@ -44,7 +44,7 @@ def find_gguf(folders: list[Path], name: str) -> Path | None:
         if not folder.is_dir():
             continue
         for path in folder.rglob("*.gguf"):
-            if not path.is_file() or path.name.endswith(".partial"):
+            if not path.is_file() or path.name.endswith(".partial") or path.name.endswith(".part"):
                 continue
             if path.name.lower() == needle or needle in path.name.lower():
                 matches.append(path)

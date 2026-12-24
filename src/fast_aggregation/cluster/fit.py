@@ -451,30 +451,48 @@ def read_gguf_metadata(path: Path) -> dict[str, int | str]:
     """Читает только пары ключ-значение. Тело тензоров не трогает."""
 
     with path.open("rb") as handle:
-        magic = handle.read(4)
-        if len(magic) < 4 or magic != _GGUF_MAGIC:
-            return {}
-        prefix = handle.read(4 + 8 + 8)
-        # Короткий файл «GGUF» в тестах и заглушках — не повреждённый заголовок.
-        if len(prefix) < 20:
-            return {}
-        _version = _U32.unpack(prefix[:4])[0]
-        _tensors = _U64.unpack(prefix[4:12])[0]
-        kv_count = _U64.unpack(prefix[12:20])[0]
-        if kv_count > _MAX_KV:
-            raise GGUFParseError(f"в заголовке GGUF {kv_count} ключей, это похоже на повреждение")
-        found: dict[str, int | str] = {}
-        for _ in range(kv_count):
-            key = _read_string(handle)
-            vtype = _read_struct(handle, _U32)
-            value = _read_value(handle, vtype)
-            short = _interesting(key)
-            if short and isinstance(value, (int, str)):
-                found[short] = value
-        return found
+        return read_gguf_metadata_handle(handle)
+
+
+def read_gguf_metadata_bytes(data: bytes) -> dict[str, int | str]:
+    """Тот же разбор заголовка из уже скачанного начала файла."""
+
+    import io
+
+    return read_gguf_metadata_handle(io.BytesIO(data))
+
+
+def read_gguf_metadata_handle(handle) -> dict[str, int | str]:
+    magic = handle.read(4)
+    if len(magic) < 4 or magic != _GGUF_MAGIC:
+        return {}
+    prefix = handle.read(4 + 8 + 8)
+    # Короткий файл «GGUF» в тестах и заглушках — не повреждённый заголовок.
+    if len(prefix) < 20:
+        return {}
+    _version = _U32.unpack(prefix[:4])[0]
+    _tensors = _U64.unpack(prefix[4:12])[0]
+    kv_count = _U64.unpack(prefix[12:20])[0]
+    if kv_count > _MAX_KV:
+        raise GGUFParseError(f"в заголовке GGUF {kv_count} ключей, это похоже на повреждение")
+    found: dict[str, int | str] = {}
+    for _ in range(kv_count):
+        key = _read_string(handle)
+        vtype = _read_struct(handle, _U32)
+        value = _read_value(handle, vtype)
+        short = _interesting(key)
+        if short and isinstance(value, (int, str)):
+            found[short] = value
+    return found
 
 
 def _interesting(key: str) -> str | None:
+    if key == "general.architecture":
+        return "architecture"
+    if key == "general.name":
+        return "name"
+    if key == "tokenizer.chat_template":
+        return "chat_template"
     if key.endswith(".block_count"):
         return "block_count"
     if key.endswith(".embedding_length"):
@@ -489,7 +507,9 @@ def _interesting(key: str) -> str | None:
         return "value_length"
     if key.endswith(".context_length"):
         return "context_length"
-    if key.endswith(".expert_count") or key.endswith(".expert_used_count"):
+    if key.endswith(".expert_used_count"):
+        return "expert_used_count"
+    if key.endswith(".expert_count"):
         return "expert_count"
     return None
 

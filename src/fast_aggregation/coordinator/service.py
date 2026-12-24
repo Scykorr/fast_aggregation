@@ -843,6 +843,18 @@ class CoordinatorService:
         lines.append("slots: " + str(snap.get("slots") or []))
         launch = self._launch or {}
         lines.append("Последний запуск: " + ", ".join(f"{key}={launch.get(key)}" for key in ("model_path", "ctx_size", "parallel", "cache_type", "placement")))
+        from fast_aggregation.cluster.crashlog import last_crash, load_crashes
+
+        crash = last_crash(self.data_dir)
+        if crash:
+            lines.append(
+                f"Последнее падение: {crash.get('at')} {crash.get('role')} код {crash.get('code')}"
+            )
+            if crash.get("tail"):
+                lines.append(str(crash.get("tail")))
+        history = load_crashes(self.data_dir)
+        if history:
+            lines.append(f"Сбоев в журнале: {len(history)}")
         logs = self.data_dir / "logs"
         for name in ("llama-server.log", "llama-server-next.log", "rpc-server.log"):
             path = logs / name
@@ -1517,6 +1529,7 @@ class CoordinatorService:
             return
         if getattr(self, "_watch_stopped", False):
             return
+        self._record_dead_processes(dead)
         if "llama-server" in dead and self._remote_nodes_offline():
             stamp = time.strftime("%H:%M:%S")
             self._watch_banner = f"{stamp} Узел ещё не ответил. Повтор не считается в лимит."
@@ -3329,6 +3342,7 @@ class CoordinatorService:
                     code = process.exit_code()
                     reason = getattr(self, "_load_reason", "") or "нет ответа /health"
                     code_text = f" Код выхода: {code}." if code not in (None, 0) else ""
+                    self._remember_crash("llama-server", code, tail)
                     raise RuntimeError_(
                         f"llama-server не ответил на /health. Причина: {reason}.{code_text} {tail}".rstrip()
                     )
@@ -3932,6 +3946,8 @@ class CoordinatorService:
             "cluster_update": self.cluster_update_view(),
             "cluster_panel": self.cluster_panel(),
             "watchdog": self.watchdog_view(),
+            "crashes": self.crash_view(),
+            "hardware_bench": getattr(self, "_hardware_bench", None) or {"status": "idle"},
             "prepare": getattr(self, "_prepare_job", None),
             "metrics_count": len(getattr(self, "_metrics", []) or []),
             "slots": list(getattr(self, "_model_slots", []) or []),
@@ -4071,9 +4087,12 @@ class CoordinatorService:
                     "fits": bool(item.get("fits")),
                     "need_mib": item.get("need_mib"),
                     "max_context": self._max_local_context(item, ctx, reserve_mb),
-                    "tokens_per_second": None,
+                    "tokens_per_second": item.get("speed_tps"),
                     "local": True,
                     "size_mib": item.get("size_mib"),
+                    "verdict": item.get("verdict") or "",
+                    "think": item.get("think") or "",
+                    "architecture": item.get("architecture") or "",
                 }
             )
         return rows
@@ -4109,6 +4128,7 @@ class CoordinatorService:
             "tune": bool(saved.get("tune")) if "tune" in saved else True,
             "allow_cpu": bool(saved.get("allow_cpu")),
             "disable_thinking": bool(saved.get("disable_thinking")),
+            "think_mode": str(saved.get("think_mode") or ("выкл" if saved.get("disable_thinking") else "выкл")),
             "nodes": [str(item) for item in (saved.get("nodes") or []) if item],
             "autostart": bool(getattr(self, "_autostart", True)),
         }
@@ -4130,6 +4150,7 @@ class CoordinatorService:
             "tune",
             "allow_cpu",
             "disable_thinking",
+            "think_mode",
         }
         for key in allowed:
             if key in fields:
@@ -4193,6 +4214,23 @@ class CoordinatorService:
         filtered = filter_argv_by_help(argv, help_text)
         if filtered != argv:
             log.info("Убраны флаги, которых нет в llama-server --help")
+        cache = ""
+        if "--cache-type-k" in filtered:
+            cache = filtered[filtered.index("--cache-type-k") + 1]
+        if cache in {"q8_0", "q4_0"} and "--flash-attn" not in filtered:
+            self._kv_note = "Эта сборка llama-server не умеет flash-attn, KV оставлен f16."
+            cleaned = []
+            skip = 0
+            for index, token in enumerate(filtered):
+                if skip:
+                    skip -= 1
+                    continue
+                if token in {"--cache-type-k", "--cache-type-v"}:
+                    skip = 1
+                    continue
+                cleaned.append(token)
+            cleaned.extend(["--cache-type-k", "f16", "--cache-type-v", "f16"])
+            return cleaned
         return filtered
 
     def _coordinator_ram_mb(self) -> int:
@@ -4429,7 +4467,7 @@ class CoordinatorService:
             files.extend(
                 path
                 for path in folder.rglob("*.gguf")
-                if path.is_file() and not path.name.endswith(".partial") and not path.name.endswith(".bad")
+                if path.is_file() and not path.name.endswith(".partial") and not path.name.endswith(".part") and not path.name.endswith(".bad")
             )
         files = self._dedupe_model_files(files)
         files.sort()
@@ -4531,6 +4569,35 @@ class CoordinatorService:
             "plan": placement,
             "folder": str(file.parent),
             "aux": _aux_gguf_name(file.name),
+            **self._model_analysis(file, need, fits, cache or "f16", ctx),
+        }
+
+    def _model_analysis(self, file: Path, need, fits: bool, cache: str, ctx: int) -> dict:
+        from fast_aggregation.cluster.advisor import estimate_speed, verdict
+        from fast_aggregation.cluster.ggufmeta import read_profile
+
+        profile = read_profile(file)
+        free = 0.0
+        if self.plan is not None:
+            free = float(sum(device.memory_mb for device in self.plan.devices))
+        need_mb = float(need.total_mb) if need is not None else 0.0
+        tight = bool(fits and free and (free - need_mb) < max(512.0, free * 0.08))
+        measured = None
+        bench = self.bench_view() if hasattr(self, "bench_view") else {}
+        latest = bench.get("latest") if isinstance(bench, dict) else None
+        if isinstance(latest, dict) and latest.get("generation_tps"):
+            measured = float(latest.get("generation_tps") or 0)
+        return {
+            "architecture": profile.get("architecture"),
+            "kind": profile.get("kind"),
+            "expert_count": profile.get("expert_count"),
+            "expert_used_count": profile.get("expert_used_count"),
+            "head_count_kv": profile.get("head_count_kv"),
+            "native_ctx": profile.get("context_length"),
+            "think": profile.get("think"),
+            "verdict": verdict(fits_gpu=bool(fits), tight=tight, cpu=not fits, profile="chat", ctx=ctx),
+            "speed_tps": estimate_speed(float(need.weight_mb) if need is not None else 0, measured),
+            "cache_type": cache,
         }
 
     def _dedupe_model_files(self, files: list[Path]) -> list[Path]:
@@ -5204,6 +5271,211 @@ class CoordinatorService:
             return cluster_signature([], [])
         nodes = [(device.node_id, device.backend) for device in self.plan.devices]
         return cluster_signature(nodes, list(self.plan.tensor_split))
+
+    def crash_view(self) -> dict:
+        from fast_aggregation.cluster.crashlog import last_crash, load_crashes
+
+        rows = load_crashes(self.data_dir)
+        return {"last": last_crash(self.data_dir), "history": rows[-8:]}
+
+    def _remember_crash(self, role: str, code: int | None, tail: str) -> None:
+        from fast_aggregation.cluster.crashlog import record_crash
+
+        try:
+            record_crash(self.data_dir, role=role, code=code, tail=tail)
+        except OSError:
+            log.exception("Журнал падения не записан")
+
+    def _record_dead_processes(self, dead: list[str]) -> None:
+        for role in dead:
+            process = None
+            if role == "llama-server":
+                process = self.engine
+            elif role == "rpc-server" and self.node is not None:
+                process = self.node._process
+            elif self.node is not None:
+                item = (getattr(self.node, "_aux", {}) or {}).get(role) or {}
+                process = item.get("process") if isinstance(item, dict) else None
+            code = process.exit_code() if process is not None and hasattr(process, "exit_code") else None
+            tail = "\n".join(process.tail(30)) if process is not None and hasattr(process, "tail") else ""
+            self._remember_crash(role, code, tail)
+
+    def advise_models(self, *, profile: str = "chat", ctx: int = 16384, cache: str = "f16", think: str = "любые", allow_cpu: bool = False) -> dict:
+        from fast_aggregation.cluster.advisor import aux_reserve_mb, offline_rows, pick_gguf_files, score_candidate, search_hub
+        from fast_aggregation.cluster.fit import read_gguf_metadata_bytes
+        from fast_aggregation.models_pull import tree_api_url
+        from fast_aggregation.recovery import internet_open
+
+        profile = "rag" if profile == "rag" else "chat"
+        ctx = int(ctx or 16384)
+        cache = cache if cache in {"f16", "q8_0", "q4_0"} else "f16"
+        free = 0.0
+        for node in self.registry.cluster_nodes():
+            resources = node.resources
+            if resources is None:
+                continue
+            for gpu in resources.gpus:
+                free += float(gpu.vram_free_mb or gpu.vram_total_mb or 0)
+        reserve = aux_reserve_mb(getattr(self, "_roles", {}) or {}, profile=profile)
+        budget = max(0.0, free - reserve)
+        local = []
+        for row in self.list_local_models(ctx, allow_cpu, 512, cache=cache):
+            local.append(row)
+        measured = None
+        latest = (self.bench_view() or {}).get("latest") or {}
+        if isinstance(latest, dict):
+            measured = latest.get("generation_tps")
+        note = ""
+        rows = []
+        if internet_open(timeout=1.5):
+            try:
+                import httpx
+
+                with httpx.Client(timeout=8, trust_env=False, follow_redirects=True) as client:
+                    found = search_hub(client)
+                    for item in found[:16]:
+                        repo = str(item.get("id") or item.get("modelId") or "")
+                        if not repo:
+                            continue
+                        tree = client.get(tree_api_url(repo, "main"), timeout=8)
+                        if tree.status_code != 200:
+                            continue
+                        files = pick_gguf_files(tree.json() if isinstance(tree.json(), list) else [])
+                        chosen = None
+                        for remote in files:
+                            size_mb = float(remote.get("size") or 0) / (1024 * 1024)
+                            if size_mb <= 0:
+                                continue
+                            if chosen is None or abs(size_mb - budget * 0.7) < abs(chosen[0] - budget * 0.7):
+                                chosen = (size_mb, remote)
+                        if chosen is None:
+                            continue
+                        size_mb, remote = chosen
+                        url = f"https://huggingface.co/{repo}/resolve/main/{remote['path']}"
+                        meta = {}
+                        try:
+                            header = client.get(url, headers={"Range": "bytes=0-2097151"}, timeout=12)
+                            if header.status_code in {200, 206} and header.content:
+                                meta = read_gguf_metadata_bytes(header.content)
+                        except Exception:
+                            meta = {}
+                        rows.append(
+                            score_candidate(
+                                name=Path(remote["path"]).name,
+                                weight_mb=size_mb,
+                                meta=meta,
+                                free_mb=budget,
+                                ctx=ctx,
+                                cache=cache,
+                                profile=profile,
+                                think_filter=think,
+                                measured_tps=measured,
+                                downloads=int(item.get("downloads") or 0),
+                                url=url,
+                                repo=repo,
+                                allow_cpu=allow_cpu,
+                            )
+                        )
+            except Exception as exc:
+                note = f"Hugging Face недоступен: {exc}. Показаны локальные файлы и размерные классы."
+                rows = []
+        else:
+            note = "Нет сети. Показаны локальные файлы и ориентиры по размерным классам."
+        if not rows:
+            rows = offline_rows(local, free_mb=budget, ctx=ctx, cache=cache, profile=profile, think_filter=think)
+            if not note:
+                note = "Подходящих карточек Hugging Face нет. Показаны локальные файлы и размерные классы."
+        rows = [row for row in rows if row.get("think_ok")]
+        rows.sort(key=lambda row: __import__("fast_aggregation.cluster.advisor", fromlist=["rank_key"]).rank_key(row))
+        return {
+            "profile": profile,
+            "ctx": ctx,
+            "cache": cache,
+            "budget_mb": round(budget, 1),
+            "aux_reserve_mb": reserve,
+            "note": note,
+            "rows": rows[:20],
+        }
+
+    def start_hardware_bench(self) -> dict:
+        if getattr(self, "_chat_active", 0) or self.generation_queue().busy:
+            raise FastAggError("Сейчас идёт внешняя нагрузка. Замер начнётся, когда запросы закончатся.")
+        if self.phase != "running":
+            raise FastAggError("Сначала запустите скачанную модель.")
+        self._hardware_bench = {"status": "running", "detail": "Замер 4k", "rows": []}
+        self._spawn("hardware-bench", self._run_hardware_bench)
+        return self._hardware_bench
+
+    def _run_hardware_bench(self) -> None:
+        import httpx
+
+        slot = int(self.slot_context() or (self._launch or {}).get("ctx_size") or 4096)
+        rows = []
+        try:
+            for target in (4096, 16384):
+                actual = min(target, slot)
+                limited = actual < target
+                self._hardware_bench = {
+                    "status": "running",
+                    "detail": f"Замер {actual}",
+                    "rows": rows,
+                }
+                prompt = ("слово " * max(32, actual // 8)).strip()
+                response = httpx.post(
+                    f"http://127.0.0.1:{self.engine_port}/completion",
+                    json={"prompt": prompt, "n_predict": 32, "temperature": 0, "stream": False},
+                    timeout=120,
+                    trust_env=False,
+                )
+                payload = response.json() if response.status_code == 200 else {}
+                timings = payload.get("timings") if isinstance(payload, dict) else {}
+                props = {}
+                try:
+                    props_resp = httpx.get(f"http://127.0.0.1:{self.engine_port}/props", timeout=3, trust_env=False)
+                    props = props_resp.json() if props_resp.status_code == 200 else {}
+                except Exception:
+                    props = {}
+                slot_ctx = int(
+                    ((props.get("default_generation_settings") or {}).get("n_ctx") if isinstance(props, dict) else 0)
+                    or slot
+                )
+                rows.append(
+                    {
+                        "requested_ctx": target,
+                        "measured_ctx": actual,
+                        "limited": limited,
+                        "prefill_tps": float((timings or {}).get("prompt_per_second") or 0),
+                        "generation_tps": float((timings or {}).get("predicted_per_second") or 0),
+                        "n_ctx_slot": slot_ctx,
+                        "peak_vram_mb": self._peak_vram_mb(),
+                        "note": "окно меньше 16k, замер на доступном максимуме" if limited and target == 16384 else "",
+                    }
+                )
+            self._hardware_bench = {"status": "done", "detail": "Замер готов", "rows": rows}
+            self._save_hardware_bench(rows)
+        except Exception as exc:
+            self._hardware_bench = {"status": "error", "detail": str(exc), "rows": rows}
+
+    def _peak_vram_mb(self) -> float | None:
+        used = 0.0
+        seen = False
+        for node in self.registry.cluster_nodes():
+            resources = node.resources
+            if resources is None:
+                continue
+            for gpu in resources.gpus:
+                total = float(gpu.vram_total_mb or 0)
+                free = float(gpu.vram_free_mb or 0)
+                if total:
+                    used += max(0.0, total - free)
+                    seen = True
+        return round(used, 1) if seen else None
+
+    def _save_hardware_bench(self, rows: list[dict]) -> None:
+        import json
+
+        path = self.data_dir / "hardware-bench.json"
+        path.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def bench_view(self) -> dict:
         from fast_aggregation.cluster.bench import load_history, mark_stale
@@ -6196,7 +6468,24 @@ class CoordinatorService:
         if puller is None or puller.folder != folder:
             puller = ModelPuller(folder, self.data_dir)
             self._model_puller = puller
+            from fast_aggregation.cluster.pullqueue import PullQueue
+
+            self._pull_queue = PullQueue(puller)
+            try:
+                self._pull_queue.restore()
+            except Exception:
+                log.exception("Очередь загрузок не восстановлена")
         return puller
+
+    def pull_queue(self):
+        puller = self.model_puller()
+        queue = getattr(self, "_pull_queue", None)
+        if queue is None or queue.puller is not puller:
+            from fast_aggregation.cluster.pullqueue import PullQueue
+
+            queue = PullQueue(puller)
+            self._pull_queue = queue
+        return queue
 
     def _validate_model(self, model_path: str | None, hf_repo: str | None) -> None:
         if bool(model_path) == bool(hf_repo):

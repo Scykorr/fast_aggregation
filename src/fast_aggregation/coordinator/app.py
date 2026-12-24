@@ -57,6 +57,7 @@ class StartBody(BaseModel):
     moe: bool | None = None
     tune: bool = False
     disable_thinking: bool = False
+    think_mode: str = ""
 
 
 class PairBody(BaseModel):
@@ -969,7 +970,7 @@ def create_coordinator_app(
 
         try:
             files = files_from_payload(body.files)
-            return service.model_puller().start(files)
+            return service.pull_queue().start(files)
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -982,11 +983,11 @@ def create_coordinator_app(
 
     @app.post("/api/models/pull/pause")
     def hf_pause() -> dict:
-        return service.model_puller().pause()
+        return service.pull_queue().pause()
 
     @app.post("/api/models/pull/resume")
     def hf_resume() -> dict:
-        return service.model_puller().resume()
+        return service.pull_queue().resume()
 
     @app.post("/api/models/pull/cancel")
     def hf_cancel() -> dict:
@@ -1107,6 +1108,8 @@ def create_coordinator_app(
                 tune=bool(body.tune),
                 disable_thinking=bool(body.disable_thinking),
             )
+            if body.think_mode:
+                service.set_profile({"think_mode": body.think_mode, "disable_thinking": body.think_mode == "выкл" or bool(body.disable_thinking)})
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1412,6 +1415,34 @@ def create_coordinator_app(
 
         media = upstream.headers.get("content-type")
         return StreamingResponse(chunks(), status_code=upstream.status_code, media_type=media)
+
+    @app.post("/api/models/advise")
+    def advise_models(body: dict) -> dict:
+        try:
+            return service.advise_models(
+                profile=str(body.get("profile") or "chat"),
+                ctx=int(body.get("ctx") or 16384),
+                cache=str(body.get("cache") or "f16"),
+                think=str(body.get("think") or "любые"),
+                allow_cpu=bool(body.get("allow_cpu")),
+            )
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/bench/hardware")
+    def hardware_bench() -> dict:
+        try:
+            return service.start_hardware_bench()
+        except FastAggError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/bench/hardware")
+    def hardware_bench_state() -> dict:
+        return getattr(service, "_hardware_bench", None) or {"status": "idle"}
+
+    @app.post("/api/models/pull/speed")
+    def pull_speed(body: dict) -> dict:
+        return service.pull_queue().set_speed(float(body.get("speed_mb_s") or 0))
 
     @app.post("/api/bench")
     def start_bench() -> dict:

@@ -129,8 +129,11 @@ def llama_server_argv(
         ]
     )
     kind = (cache_type or "f16").strip().lower()
+    if kind not in {"f16", "q8_0", "q4_0"}:
+        kind = "f16"
+    argv.extend(["--cache-type-k", kind, "--cache-type-v", kind])
     if kind in {"q8_0", "q4_0"}:
-        argv.extend(["--cache-type-k", kind, "--cache-type-v", kind, "--flash-attn", "on"])
+        argv.extend(["--flash-attn", "on"])
     if cache_reuse and cache_reuse > 0:
         argv.extend(["--cache-reuse", str(int(cache_reuse))])
     if slot_save_path:

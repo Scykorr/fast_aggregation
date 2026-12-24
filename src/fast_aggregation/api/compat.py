@@ -205,9 +205,15 @@ def create_compat_app(
                 "num_ctx": (body.get("options") or {}).get("num_ctx"),
             },
             "think": body.get("think"),
+            "chat_template_kwargs": body.get("chat_template_kwargs"),
         }
-        if _api_thinking_disabled(bridge) and body.get("think") is not True:
+        decision = _thinking_decision(bridge, body)
+        if decision is False:
             merged["thinking_off"] = True
+        elif decision is True:
+            merged["think"] = True
+        elif decision is None and "think" not in body:
+            merged["think_auto"] = True
         return _generate(merged, gate, bridge, chat=True)
 
     @app.post("/v1/completions")
@@ -238,14 +244,26 @@ def create_compat_app(
     return app
 
 
-def _api_thinking_disabled(bridge: Any) -> bool:
+def _think_mode(bridge: Any) -> str:
     service = getattr(bridge, "service", None)
     if service is None:
-        return False
+        return "выкл"
     for source in (getattr(service, "_profile", None) or {}, getattr(service, "_launch", None) or {}):
+        if source.get("think_mode"):
+            return str(source.get("think_mode"))
         if source.get("disable_thinking"):
-            return True
-    return False
+            return "выкл"
+    return "выкл"
+
+
+def _thinking_decision(bridge: Any, body: dict):
+    from fast_aggregation.cluster.thinkmode import resolve_thinking
+
+    return resolve_thinking(body or {}, _think_mode(bridge))
+
+
+def _api_thinking_disabled(bridge: Any) -> bool:
+    return _think_mode(bridge) == "выкл"
 
 
 def _messages_to_prompt(messages: list) -> str:
@@ -294,18 +312,22 @@ def _generate(body: dict, gate: GenerationQueue, bridge: Any, *, chat: bool):
         requested = options.get("num_ctx")
         effective, clamped = clamp_ctx(requested, bridge.cluster_ctx())
         think = body.get("think")
+        think_auto = bool(body.get("think_auto"))
         temperature = options.get("temperature", body.get("temperature", 0.8))
         num_predict = options.get("num_predict", body.get("num_predict", 256))
         stop = options.get("stop", body.get("stop"))
         model = str(body.get("model") or bridge.primary_name())
         prompt = str(body.get("prompt") or "")
-        if think is not True and not prompt.lstrip().startswith("/no_think"):
+        if not think_auto and think is not True and not prompt.lstrip().startswith("/no_think"):
             prompt = "/no_think\n" + prompt
         num_predict = _cap_predict(int(num_predict or 256), int(bridge.cluster_ctx() or effective or 4096), prompt)
         system = str(body.get("system") or "")
         messages = list(body.get("messages") or [])
         use_chat = bool(chat and messages and hasattr(bridge, "complete_chat"))
-        disable_thinking = bool(body.get("thinking_off") or think is not True or _api_thinking_disabled(bridge))
+        if think_auto:
+            disable_thinking = False
+        else:
+            disable_thinking = bool(body.get("thinking_off") or think is not True or _api_thinking_disabled(bridge))
         if use_chat:
             pieces = list(
                 bridge.complete_chat(
