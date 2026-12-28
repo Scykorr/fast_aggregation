@@ -32,9 +32,12 @@ def quant_bucket(name: str) -> str:
     return _BUCKET.get(token, "")
 
 
-def suggest_quants(files: list[dict], usable_mib: int, *, ctx: int = 4096) -> list[dict]:
+def suggest_quants(files: list[dict], usable_mib: int, *, ctx: int = 4096, cache: str = "f16") -> list[dict]:
     """По каждому семейству — самый точный квант Q4/Q5/Q8, который влезает, и оценка контекста."""
 
+    kind = (cache or "f16").strip().lower()
+    if kind not in {"f16", "q8_0", "q4_0"}:
+        kind = "f16"
     groups: dict[str, list[dict]] = {}
     for item in files:
         name = str(item.get("name") or "")
@@ -51,7 +54,7 @@ def suggest_quants(files: list[dict], usable_mib: int, *, ctx: int = 4096) -> li
             shape = _shape_for(row["name"])
             weight = row["size_mib"]
             fits = usable_mib >= weight + 512
-            max_ctx = _max_ctx(shape, usable_mib - weight) if fits else 0
+            max_ctx = _max_ctx(shape, usable_mib - weight, cache=kind) if fits else 0
             options.append({**row, "fits": fits, "max_context": max_ctx})
         fitting = [row for row in options if row["fits"]]
         best = max(fitting, key=lambda row: _RANK[row["bucket"]]) if fitting else None
@@ -80,7 +83,7 @@ def _shape_for(name: str) -> tuple[int, int, int, int]:
     return _SHAPE[nearest]
 
 
-def _max_ctx(shape: tuple[int, int, int, int], room_mib: float) -> int:
+def _max_ctx(shape: tuple[int, int, int, int], room_mib: float, cache: str = "f16") -> int:
     if room_mib <= 0:
         return 0
     layers, embd, heads, kv_heads = shape
@@ -88,7 +91,7 @@ def _max_ctx(shape: tuple[int, int, int, int], room_mib: float) -> int:
     best = 0
     while low <= high:
         mid = (low + high) // 2
-        if kv_mib(layers, embd, heads, kv_heads, mid, 1) <= room_mib:
+        if kv_mib(layers, embd, heads, kv_heads, mid, 1, cache=cache) <= room_mib:
             best = mid
             low = mid + 1
         else:

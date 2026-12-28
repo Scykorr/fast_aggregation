@@ -229,3 +229,27 @@ def test_catalog_recommend_uses_kv_cache_type():
 def test_verdict_does_not_claim_optimal_when_native_context_is_short():
     text = verdict(fits_gpu=True, tight=False, cpu=False, profile="rag", ctx=16384, native_ctx_ok=False)
     assert "родной контекст" in text
+
+
+def test_fit_budget_respects_node_vram_quota(tmp_path: Path):
+    from fast_aggregation.cluster.registry import NodeRegistry
+    from fast_aggregation.coordinator.service import CoordinatorService
+    from fast_aggregation.models import resources_from_dict
+
+    service = CoordinatorService(registry=NodeRegistry(ttl=60), data_dir=tmp_path, node=None, background=False)
+    resources = machine(gpus=[gpu(free=96_000, total=96_000)])
+    service.registry.upsert_details(
+        "shared",
+        name="shared",
+        host="10.0.0.8",
+        http_port=47000,
+        rpc_port=50052,
+        resources=resources,
+        preferred_backend="cuda",
+        limits=NodeLimits(memory_cap_mb=20 * 1024),
+        max_vram_mb=25 * 1024,
+        set_max_vram=True,
+        seen=True,
+    )
+    free, _ram, _weight, _kv = service._fit_budget("", 4096, 0)
+    assert free == 20 * 1024

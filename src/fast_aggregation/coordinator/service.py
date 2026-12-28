@@ -1152,10 +1152,11 @@ class CoordinatorService:
         self._mode_compare = result
         return result
 
-    def quant_advice(self, models: list[dict], usable_mib: int, ctx: int = 4096) -> list[dict]:
+    def quant_advice(self, models: list[dict], usable_mib: int, ctx: int = 4096, cache: str = "f16") -> list[dict]:
         from fast_aggregation.cluster.quants import suggest_quants
 
-        return suggest_quants(models, usable_mib, ctx=ctx)
+        kind = cache if cache in {"f16", "q8_0", "q4_0"} else str((getattr(self, "_profile", None) or {}).get("cache_type") or "f16")
+        return suggest_quants(models, usable_mib, ctx=ctx, cache=kind)
 
     def _check_split_cache(self, plan, need) -> None:
         from fast_aggregation.cluster.rpccache import split_cache_error
@@ -4082,6 +4083,7 @@ class CoordinatorService:
 
     def _max_local_context(self, item: dict, ctx: int, reserve_mb: int) -> int:
         from fast_aggregation.cluster.netwatch import fitting_context
+        from fast_aggregation.cluster.vramquota import effective_vram_mb
 
         weight = float(item.get("weight_mib") or 0)
         kv = float(item.get("kv_mib") or 0)
@@ -4090,9 +4092,17 @@ class CoordinatorService:
             resources = node.resources
             if resources is None:
                 continue
+            node_free = 0.0
             for gpu in resources.gpus:
                 if gpu.vram_free_mb:
-                    usable += float(gpu.vram_free_mb)
+                    node_free += float(gpu.vram_free_mb)
+            usable += float(
+                effective_vram_mb(
+                    node_free,
+                    local_cap_mb=getattr(node, "max_vram_mb", None),
+                    coordinator_cap_mb=node.limits.memory_cap_mb if node.limits else None,
+                )
+            )
         usable = max(0.0, usable - float(reserve_mb or 0)) + float(self._running_gpu_credit() or 0)
         if weight <= 0 or usable <= 0:
             estimated = int(ctx) if item.get("fits") else 0
@@ -7017,6 +7027,8 @@ class CoordinatorService:
         }
 
     def _fit_budget(self, model_path, ctx_size, reserve_mb) -> tuple[float, float, float, float]:
+        from fast_aggregation.cluster.vramquota import effective_vram_mb
+
         weight = 0.0
         if model_path:
             try:
@@ -7031,9 +7043,17 @@ class CoordinatorService:
             if resources is None:
                 continue
             ram += float(resources.ram_available_mb or 0)
+            node_free = 0.0
             for gpu in resources.gpus:
                 if gpu.vram_free_mb:
-                    free += float(gpu.vram_free_mb)
+                    node_free += float(gpu.vram_free_mb)
+            free += float(
+                effective_vram_mb(
+                    node_free,
+                    local_cap_mb=getattr(node, "max_vram_mb", None),
+                    coordinator_cap_mb=node.limits.memory_cap_mb if node.limits else None,
+                )
+            )
         free = max(0.0, free - float(reserve_mb or 0))
         if free <= 0 and ram:
             free = ram * 0.25
