@@ -10,6 +10,28 @@ from fast_aggregation.cluster.ladder import KV_FACTOR
 HF_SEARCH = "https://huggingface.co/api/models"
 HEADER_BYTES = 2 * 1024 * 1024
 QUANT_RANK = {"Q4_K_M": 0, "Q5_K_M": 1, "Q4_K_S": 2, "IQ4_XS": 3, "Q6_K": 4, "Q3_K_M": 5, "Q8_0": 6}
+PREFERRED_QUANTS = {"Q4_K_M", "Q5_K_M", "Q6_K"}
+_NON_GENERATIVE_ARCH = {
+    "bert",
+    "nomic-bert",
+    "nomic_bert",
+    "xlm-roberta",
+    "xlm_roberta",
+    "roberta",
+    "jina-bert",
+    "jina_bert",
+}
+_NON_GENERATIVE_MARKERS = (
+    "embed",
+    "embedding",
+    "rerank",
+    "reranker",
+    "bge-",
+    "bge_",
+    "e5-",
+    "gte-",
+    "minilm",
+)
 
 
 def aux_reserve_mb(roles: dict | None, *, profile: str) -> int:
@@ -26,6 +48,19 @@ def aux_reserve_mb(roles: dict | None, *, profile: str) -> int:
     return total
 
 
+def is_generative_llm(meta: dict | None, name: str = "") -> bool:
+    """Отсеивает эмбеддеры и реранкеры из подбора генеративных LLM."""
+
+    info = meta or {}
+    architecture = str(info.get("architecture") or "").strip().lower().replace("_", "-")
+    if architecture in _NON_GENERATIVE_ARCH or architecture.replace("-", "_") in {item.replace("-", "_") for item in _NON_GENERATIVE_ARCH}:
+        return False
+    lowered = f"{name} {info.get('name') or ''} {architecture}".lower()
+    if any(marker in lowered for marker in _NON_GENERATIVE_MARKERS):
+        return False
+    return True
+
+
 def kv_mb(meta: dict, ctx: int, cache: str) -> float:
     per = kv_bytes_per_token(meta, cache or "f16")
     if per <= 0:
@@ -33,9 +68,21 @@ def kv_mb(meta: dict, ctx: int, cache: str) -> float:
     return per * max(0, int(ctx or 0)) / (1024 * 1024)
 
 
-def verdict(*, fits_gpu: bool, tight: bool, cpu: bool, profile: str, ctx: int) -> str:
+def headroom_tokens(headroom_mb: float, meta: dict, cache: str) -> int:
+    """Сколько токенов ещё влезет в оставшуюся VRAM. Без метаданных — грубая оценка."""
+
+    room = max(0.0, float(headroom_mb or 0))
+    per = kv_bytes_per_token(meta, cache or "f16")
+    if per > 0:
+        return int(room * 1024 * 1024 / per)
+    return int(room * 8)
+
+
+def verdict(*, fits_gpu: bool, tight: bool, cpu: bool, profile: str, ctx: int, native_ctx_ok: bool = True) -> str:
     window = f"{int(ctx) // 1024}k"
     label = "RAG" if profile == "rag" else "чата"
+    if not native_ctx_ok:
+        return f"родной контекст меньше окна {window}"
     if fits_gpu and not tight:
         return f"оптимально для {label} {window}"
     if fits_gpu and tight:
@@ -64,14 +111,22 @@ def think_matches(kind: str, wanted: str) -> bool:
 
 
 def rank_key(row: dict) -> tuple:
+    """Золотая середина: целиком на GPU с родным окном, не впритык, затем более мощная модель."""
+
     quant = str(row.get("quant") or "")
+    elite = bool(row.get("fits_gpu")) and bool(row.get("native_ctx_ok")) and bool(row.get("think_ok"))
+    preferred = 0 if quant in PREFERRED_QUANTS else 1
     return (
+        0 if elite else 1,
         0 if row.get("fits_gpu") else 1,
         0 if row.get("fits") else 1,
-        -int(row.get("headroom_ctx") or 0),
+        0 if row.get("native_ctx_ok") else 1,
+        0 if row.get("think_ok") else 1,
+        0 if not row.get("tight") else 1,
+        preferred,
+        -float(row.get("weight_mb") or 0),
         QUANT_RANK.get(quant, 9),
         -float(row.get("speed_tps") or 0),
-        0 if row.get("think_ok") else 1,
         -int(row.get("downloads") or 0),
     )
 
@@ -91,7 +146,9 @@ def score_candidate(
     url: str = "",
     repo: str = "",
     allow_cpu: bool = False,
-) -> dict:
+) -> dict | None:
+    if not is_generative_llm(meta, name):
+        return None
     info = profile_from_meta(meta, filename=name)
     cache_mb = kv_mb(meta, ctx, cache)
     if cache_mb <= 0 and weight_mb > 0:
@@ -104,6 +161,7 @@ def score_candidate(
     fits = fits_gpu or cpu
     think_ok = think_matches(str(info.get("think") or "нет"), think_filter)
     native = int(info.get("context_length") or 0)
+    native_ctx_ok = native <= 0 or native >= int(ctx or 0)
     reason = []
     if fits_gpu:
         reason.append("целиком на GPU")
@@ -112,8 +170,8 @@ def score_candidate(
     else:
         reason.append("не помещается в свободную VRAM после резерва ролей")
     reason.append(f"KV {cache} на {ctx} ток. ≈ {cache_mb:.0f} МиБ")
-    if native and native < ctx:
-        reason.append(f"родной контекст {native} меньше выбранного окна")
+    if not native_ctx_ok:
+        reason.append(f"родной контекст {native} меньше выбранного окна {ctx}")
     reason.append("рассуждение: " + str(info.get("think") or "нет"))
     quant = ""
     upper = name.upper()
@@ -130,10 +188,10 @@ def score_candidate(
         "need_mb": round(need, 1),
         "free_mb": round(free_mb, 1),
         "fits_gpu": fits_gpu,
-        "fits": fits and think_ok,
+        "fits": fits and think_ok and native_ctx_ok,
         "tight": tight,
         "cpu": cpu,
-        "headroom_ctx": int(max(0.0, headroom) * 8),
+        "headroom_ctx": headroom_tokens(headroom, meta, cache),
         "speed_tps": estimate_speed(weight_mb, measured_tps),
         "speed_kind": "замер" if measured_tps else "оценка",
         "quant": quant,
@@ -144,7 +202,15 @@ def score_candidate(
         "kind": info.get("kind"),
         "expert_count": info.get("expert_count"),
         "context_length": native,
-        "verdict": verdict(fits_gpu=fits_gpu, tight=tight, cpu=cpu, profile=profile, ctx=ctx),
+        "native_ctx_ok": native_ctx_ok,
+        "verdict": verdict(
+            fits_gpu=fits_gpu,
+            tight=tight,
+            cpu=cpu,
+            profile=profile,
+            ctx=ctx,
+            native_ctx_ok=native_ctx_ok,
+        ),
         "reason": "; ".join(reason),
         "hf": f"https://huggingface.co/{repo}" if repo else "",
     }
@@ -153,19 +219,19 @@ def score_candidate(
 def offline_rows(local: list[dict], *, free_mb: float, ctx: int, cache: str, profile: str, think_filter: str) -> list[dict]:
     rows = []
     for item in local:
-        rows.append(
-            score_candidate(
-                name=str(item.get("name") or "GGUF"),
-                weight_mb=float(item.get("size_mib") or item.get("weight_mib") or 0),
-                meta=item.get("meta") or {},
-                free_mb=free_mb,
-                ctx=ctx,
-                cache=cache,
-                profile=profile,
-                think_filter=think_filter,
-                measured_tps=item.get("measured_tps"),
-            )
+        row = score_candidate(
+            name=str(item.get("name") or "GGUF"),
+            weight_mb=float(item.get("size_mib") or item.get("weight_mib") or 0),
+            meta=item.get("meta") or {},
+            free_mb=free_mb,
+            ctx=ctx,
+            cache=cache,
+            profile=profile,
+            think_filter=think_filter,
+            measured_tps=item.get("measured_tps"),
         )
+        if row is not None:
+            rows.append(row)
     if not rows:
         for preset in PRESETS:
             weight = float(preset["weight_gib"]) * 1024
@@ -174,6 +240,7 @@ def offline_rows(local: list[dict], *, free_mb: float, ctx: int, cache: str, pro
                 "embedding_length": preset["embd"],
                 "head_count": preset["heads"],
                 "head_count_kv": preset["kv_heads"],
+                "context_length": 32768,
             }
             row = score_candidate(
                 name=str(preset["label"]),
@@ -185,6 +252,8 @@ def offline_rows(local: list[dict], *, free_mb: float, ctx: int, cache: str, pro
                 profile=profile,
                 think_filter=think_filter,
             )
+            if row is None:
+                continue
             row["reason"] = "офлайн: ориентир по размерному классу, не карточка конкретной модели. " + row["reason"]
             rows.append(row)
     rows.sort(key=rank_key)
@@ -218,6 +287,8 @@ def pick_gguf_files(tree: list) -> list[dict]:
         if not path.lower().endswith(".gguf"):
             continue
         if "mmproj" in path.lower():
+            continue
+        if not is_generative_llm({}, path):
             continue
         files.append({"path": path, "size": int(item.get("size") or 0)})
     files.sort(key=lambda row: row["size"])

@@ -18,6 +18,12 @@ class RpcStartBody(BaseModel):
     release: str = Field(min_length=1)
     backend: str | None = None
     cache: bool = True
+    mem_mb: int | None = None
+
+
+class VramQuotaBody(BaseModel):
+    max_vram_mb: int | None = None
+    max_vram_gb: float | None = None
 
 
 class ProgramUpdateBody(BaseModel):
@@ -313,9 +319,19 @@ def create_node_app(
     def start_rpc(body: RpcStartBody, request: Request) -> dict:
         guard(request)
         try:
-            return service.start_rpc(body.release, body.backend, body.cache)
+            return service.start_rpc(body.release, body.backend, body.cache, body.mem_mb)
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/v1/settings/vram")
+    def set_vram_quota(body: VramQuotaBody, request: Request) -> dict:
+        guard(request)
+        from fast_aggregation.cluster.vramquota import gb_to_mb
+
+        value = body.max_vram_mb
+        if value is None and body.max_vram_gb is not None:
+            value = gb_to_mb(body.max_vram_gb)
+        return service.set_max_vram_mb(value)
 
     @app.post("/v1/models/exists")
     def models_exists(body: dict, request: Request) -> dict:

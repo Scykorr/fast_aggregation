@@ -259,6 +259,12 @@ def _common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--backend", default="auto", help="auto, cuda, vulkan, rocm, sycl, cpu, metal")
     parser.add_argument("--vram-mb", type=int, default=0, help="Подставить VRAM, если датчик её не сообщил")
     parser.add_argument(
+        "--max-vram-gb",
+        type=float,
+        default=0,
+        help="Локальная квота VRAM для агрегатора в ГБ. 0 = без ограничения. Координатор не сможет забрать больше",
+    )
+    parser.add_argument(
         "--cuda-build",
         default="",
         help="auto, 12.4 или 13.5. auto смотрит драйвер в nvidia-smi: до 580 берёт 12.4, с 580 — 13.5",
@@ -1370,6 +1376,8 @@ def _build_node(
     include_server_runtime: bool = False,
 ) -> NodeService:
     data = _data_dir(args)
+    from fast_aggregation.cluster.vramquota import gb_to_mb
+
     settings = NodeSettings(
         node_id=load_node_id(data / "node_id"),
         name=args.name or default_node_name(),
@@ -1380,11 +1388,15 @@ def _build_node(
         bind_host=bind_host,
         preferred_backend=args.backend,
         vram_override_mb=args.vram_mb or None,
+        max_vram_mb=gb_to_mb(getattr(args, "max_vram_gb", 0) or 0),
         cuda_build=args.cuda_build or None,
         release=args.release,
         include_server_runtime=include_server_runtime,
     )
-    return NodeService(settings)
+    service = NodeService(settings)
+    if settings.max_vram_mb:
+        service.set_max_vram_mb(settings.max_vram_mb)
+    return service
 
 
 def _data_dir(args: argparse.Namespace):

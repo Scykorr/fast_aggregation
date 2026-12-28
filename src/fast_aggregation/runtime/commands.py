@@ -19,13 +19,20 @@ def rpc_server_argv(
     port: int,
     threads: int | None = None,
     cache: bool = True,
+    mem_mb: int | None = None,
 ) -> list[str]:
     argv = [str(binary), "--host", host, "--port", str(port)]
     if threads is not None and threads > 0:
         argv.extend(["--threads", str(threads)])
+    if mem_mb is not None and int(mem_mb) > 0:
+        argv.extend(["--mem", str(int(mem_mb))])
     if cache:
         argv.append("--cache")
     return argv
+
+
+def rpc_supports_mem(help_text: str) -> bool:
+    return "--mem" in flags_in_help(help_text)
 
 
 def plan_rpc_endpoints(plan: PlacementPlan, *, local_node_id: str | None = None, local_rpc_host: str = "127.0.0.1") -> list[str]:

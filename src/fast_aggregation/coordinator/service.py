@@ -231,6 +231,13 @@ class CoordinatorService:
                 ping = extra.get("ping") or {}
                 row["ping_ms"] = ping.get("ms")
                 row["ping_detail"] = ping.get("detail") or ""
+            warning = (getattr(self, "_rpc_mem_warnings", {}) or {}).get(node_id) or ""
+            if own and node_id == own and self.node is not None:
+                warning = warning or (getattr(self.node, "rpc_mem_warning", None) or "")
+            if warning:
+                rpc = dict(row.get("rpc") or {})
+                rpc["mem_warning"] = warning
+                row["rpc"] = rpc
         return rows
 
     def apply_payload(self, payload: dict, *, manual: bool) -> None:
@@ -260,6 +267,8 @@ class CoordinatorService:
             version=str(payload["version"]) if payload.get("version") else None,
             mac=str(payload.get("mac") or "") or None,
             rpc_cache=payload.get("rpc_cache") if isinstance(payload.get("rpc_cache"), dict) else None,
+            max_vram_mb=payload.get("max_vram_mb"),
+            set_max_vram="max_vram_mb" in payload,
         )
         notes = getattr(self, "_firewall_notes", None)
         if not isinstance(notes, dict):
@@ -3979,13 +3988,29 @@ class CoordinatorService:
         tracked = self.registry.get(node_id)
         if tracked is None:
             raise FastAggError("Узел не найден")
+        previous = tracked.limits.memory_cap_mb if tracked.limits else None
         limits = limits_from_dict(raw) or NodeLimits()
         self.registry.upsert_details(node_id, limits=limits, seen=False)
         self._save_limits()
         updated = self.registry.get(node_id)
-        return updated.limits.to_dict() if updated and updated.limits else {}
+        payload = updated.limits.to_dict() if updated and updated.limits else {}
+        from fast_aggregation.cluster.vramquota import mb_to_gb
 
-    def capacity_report(self, *, allow_cpu: bool, reserve_mb: int, ctx: int) -> dict:
+        payload["max_vram_gb"] = mb_to_gb(payload.get("memory_cap_mb"))
+        restart_needed = bool(tracked.rpc_running) and previous != limits.memory_cap_mb
+        payload["restart_needed"] = restart_needed
+        payload["detail"] = (
+            "Квота сохранена. Чтобы rpc-server применил --mem, перезапустите его кнопкой на карточке узла."
+            if restart_needed
+            else "Квота сохранена."
+        )
+        if updated is not None:
+            quota = updated.to_public(time.time(), self.registry.ttl).get("vram_quota")
+            if isinstance(quota, dict):
+                payload["vram_quota"] = quota
+        return payload
+
+    def capacity_report(self, *, allow_cpu: bool, reserve_mb: int, ctx: int, cache: str = "f16") -> dict:
         try:
             plan = self.preview_plan(allow_cpu=allow_cpu, reserve_mb=reserve_mb)
             plan_dict = plan.to_dict()
@@ -3999,7 +4024,8 @@ class CoordinatorService:
 
         signature = self.cluster_signature()
         history = mark_stale(load_history(self.data_dir / "bench.json"), signature)
-        recommendations = annotate_speeds(recommend(capacity, ctx=ctx), history, signature)
+        kind = cache if cache in {"f16", "q8_0", "q4_0"} else "f16"
+        recommendations = annotate_speeds(recommend(capacity, ctx=ctx, cache=kind), history, signature)
         return {
             "raw_vram_mib": capacity.raw_vram_mib,
             "raw_ram_mib": capacity.raw_ram_mib,
@@ -4008,6 +4034,7 @@ class CoordinatorService:
             "slowest_mbps": capacity.slowest_mbps,
             "compute_class": capacity.compute_class,
             "notes": list(capacity.notes),
+            "cache": kind,
             "plan": plan_dict,
             "plan_error": error,
             "recommendations": recommendations,
@@ -4921,6 +4948,24 @@ class CoordinatorService:
             return
         self.client.start_replica(node.host, node.http_port, {"model_path": model_path, "port": port})
 
+    def _rpc_mem_for_node(self, node_id: str, device_memory_mb: int | None = None) -> int | None:
+        from fast_aggregation.cluster.vramquota import rpc_mem_mb
+
+        tracked = self.registry.get(node_id)
+        if tracked is None:
+            return None
+        free = 0
+        if tracked.resources is not None:
+            for gpu in tracked.resources.gpus:
+                free += int(gpu.vram_free_mb if gpu.vram_free_mb is not None else (gpu.vram_total_mb or 0))
+        if device_memory_mb is not None and device_memory_mb > 0:
+            free = min(free or device_memory_mb, int(device_memory_mb))
+        return rpc_mem_mb(
+            free,
+            local_cap_mb=tracked.max_vram_mb,
+            coordinator_cap_mb=tracked.limits.memory_cap_mb if tracked.limits else None,
+        )
+
     def _start_workers(self, plan: PlacementPlan) -> None:
         launched: set[str] = set()
         nodes = []
@@ -4931,8 +4976,15 @@ class CoordinatorService:
             launched.add(device.node_id)
             nodes.append({"node_id": device.node_id, "name": device.node_name, "status": "starting"})
             self._set_deploy("rpc", "Запуск RPC на узлах", int(100 * (len(nodes) - 1) / total), nodes=nodes)
+            mem_mb = self._rpc_mem_for_node(device.node_id, device.memory_mb)
             if self.node is not None and device.node_id == self.node.settings.node_id:
-                self.node.start_rpc(self.release, device.backend)
+                result = self.node.start_rpc(self.release, device.backend, mem_mb=mem_mb)
+                warning = ""
+                if isinstance(result, dict):
+                    warning = str(result.get("mem_warning") or "")
+                if warning:
+                    self._rpc_mem_warnings = dict(getattr(self, "_rpc_mem_warnings", {}) or {})
+                    self._rpc_mem_warnings[device.node_id] = warning
                 nodes[-1]["status"] = "up"
                 self._set_deploy("rpc", "Запуск RPC на узлах", int(100 * len(nodes) / total), nodes=nodes)
                 self.publish_local()
@@ -4941,11 +4993,20 @@ class CoordinatorService:
             if tracked is None or not tracked.host or not tracked.http_port:
                 raise FastAggError(f"Узел {device.node_name} не имеет HTTP-адреса")
             self._started_remote.append((tracked.host, tracked.http_port, device.node_id))
-            self.client.start_rpc(
+            payload = {"release": self.release, "backend": device.backend, "cache": True}
+            if mem_mb is not None:
+                payload["mem_mb"] = mem_mb
+            result = self.client.start_rpc(
                 tracked.host,
                 tracked.http_port,
-                {"release": self.release, "backend": device.backend, "cache": True},
+                payload,
             )
+            warning = ""
+            if isinstance(result, dict):
+                warning = str(result.get("mem_warning") or "")
+            if warning:
+                self._rpc_mem_warnings = dict(getattr(self, "_rpc_mem_warnings", {}) or {})
+                self._rpc_mem_warnings[device.node_id] = warning
             nodes[-1]["status"] = "up"
             self._set_deploy("rpc", "Запуск RPC на узлах", int(100 * len(nodes) / total), nodes=nodes)
             self.registry.upsert_details(
@@ -5323,9 +5384,11 @@ class CoordinatorService:
 
     def advise_models(self, *, profile: str = "chat", ctx: int = 16384, cache: str = "f16", think: str = "любые", allow_cpu: bool = False) -> dict:
         from fast_aggregation.cluster.advisor import aux_reserve_mb, offline_rows, pick_gguf_files, score_candidate, search_hub
-        from fast_aggregation.cluster.fit import read_gguf_metadata_bytes
+        from fast_aggregation.cluster.fit import read_gguf_metadata, read_gguf_metadata_bytes
+        from fast_aggregation.cluster.vramquota import effective_vram_mb
         from fast_aggregation.models_pull import tree_api_url
         from fast_aggregation.recovery import internet_open
+
 
         profile = "rag" if profile == "rag" else "chat"
         ctx = int(ctx or 16384)
@@ -5335,14 +5398,28 @@ class CoordinatorService:
             resources = node.resources
             if resources is None:
                 continue
+            node_free = 0.0
             for gpu in resources.gpus:
-                free += float(gpu.vram_free_mb or gpu.vram_total_mb or 0)
+                node_free += float(gpu.vram_free_mb or gpu.vram_total_mb or 0)
+            free += float(
+                effective_vram_mb(
+                    node_free,
+                    local_cap_mb=getattr(node, "max_vram_mb", None),
+                    coordinator_cap_mb=node.limits.memory_cap_mb if node.limits else None,
+                )
+            )
         reserve = aux_reserve_mb(getattr(self, "_roles", {}) or {}, profile=profile)
         reserve += int(float((getattr(self, "_profile", None) or {}).get("vram_reserve_gb") or 0) * 1024)
         budget = max(0.0, free - reserve)
         local = []
         for row in self.list_local_models(ctx, allow_cpu, 512, cache=cache):
-            local.append(row)
+            item = dict(row)
+            if not item.get("meta") and item.get("path"):
+                try:
+                    item["meta"] = read_gguf_metadata(Path(str(item["path"])))
+                except Exception:
+                    item["meta"] = {}
+            local.append(item)
         measured = None
         latest = (self.bench_view() or {}).get("latest") or {}
         if isinstance(latest, dict):
@@ -5381,23 +5458,23 @@ class CoordinatorService:
                                 meta = read_gguf_metadata_bytes(header.content)
                         except Exception:
                             meta = {}
-                        rows.append(
-                            score_candidate(
-                                name=Path(remote["path"]).name,
-                                weight_mb=size_mb,
-                                meta=meta,
-                                free_mb=budget,
-                                ctx=ctx,
-                                cache=cache,
-                                profile=profile,
-                                think_filter=think,
-                                measured_tps=measured,
-                                downloads=int(item.get("downloads") or 0),
-                                url=url,
-                                repo=repo,
-                                allow_cpu=allow_cpu,
-                            )
+                        scored = score_candidate(
+                            name=Path(remote["path"]).name,
+                            weight_mb=size_mb,
+                            meta=meta,
+                            free_mb=budget,
+                            ctx=ctx,
+                            cache=cache,
+                            profile=profile,
+                            think_filter=think,
+                            measured_tps=measured,
+                            downloads=int(item.get("downloads") or 0),
+                            url=url,
+                            repo=repo,
+                            allow_cpu=allow_cpu,
                         )
+                        if scored is not None:
+                            rows.append(scored)
             except Exception as exc:
                 note = f"Hugging Face недоступен: {exc}. Показаны локальные файлы и размерные классы."
                 rows = []

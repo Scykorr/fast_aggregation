@@ -354,7 +354,7 @@
   "Сохранить KV": "Save KV",
   "Сохранить бота": "Save the bot",
   "Сохранить для этой модели": "Save for this model",
-  "Сохранить лимит": "Save the limit",
+  "Сохранить лимит": "Save limit",
   "Сохранить папку": "Save the folder",
   "Сохранить подсказку": "Save the prompt",
   "Сохранить пользователя": "Save the user",
@@ -591,7 +591,6 @@
   "вкл": "on",
   "любые": "any",
   "управляемый think": "controllable think",
-  "Сохранить лимит": "Save limit",
   "Сейчас идёт внешняя нагрузка. Замер начнётся, когда запросы закончатся.": "External load is running. Measurement starts when requests finish.",
   "Сначала запустите скачанную модель.": "Start the downloaded model first.",
   "0 ГБ": "0 GB",
@@ -610,5 +609,10 @@
   "Точный RAG": "Precise RAG",
   "Отправить на узлы": "Send to nodes",
   "Для RPC копировать веса не обязательно": "RPC launch does not require copying weights",
-  "Файл модели не найден": "Model file not found"
+  "Файл модели не найден": "Model file not found",
+  "Макс. VRAM для агрегатора, ГБ": "Max aggregator VRAM, GB",
+  "локальная квота узла не задана": "node local quota is not set",
+  "Лимиты": "Limits",
+  "ГБ": "GB",
+  "локальная квота узла": "node local quota"
 }

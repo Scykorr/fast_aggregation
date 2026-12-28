@@ -76,6 +76,7 @@ class LimitsBody(BaseModel):
     min_battery_percent: float | None = None
     memory_reserve_mb: int | None = None
     memory_cap_mb: int | None = None
+    max_vram_gb: float | None = None
 
 
 class ModelQuery(BaseModel):
@@ -297,8 +298,13 @@ def create_coordinator_app(
         return service.rotate_pairing_code() or {}
 
     @app.get("/api/capacity")
-    def capacity(ctx: int = 4096, allow_cpu: bool = False, reserve_mb: int = DEFAULT_VRAM_RESERVE_MB) -> dict:
-        return service.capacity_report(allow_cpu=allow_cpu, reserve_mb=reserve_mb, ctx=max(0, ctx))
+    def capacity(
+        ctx: int = 4096,
+        allow_cpu: bool = False,
+        reserve_mb: int = DEFAULT_VRAM_RESERVE_MB,
+        cache: str = "f16",
+    ) -> dict:
+        return service.capacity_report(allow_cpu=allow_cpu, reserve_mb=reserve_mb, ctx=max(0, ctx), cache=cache)
 
     @app.post("/api/models/dir")
     def save_models_dir(body: ModelsDirBody) -> dict:
@@ -1002,7 +1008,13 @@ def create_coordinator_app(
     @app.post("/api/nodes/{node_id}/limits")
     def limits(node_id: str, body: LimitsBody) -> dict:
         try:
-            saved = service.set_limits(node_id, body.model_dump())
+            payload = body.model_dump()
+            if payload.get("max_vram_gb") is not None and payload.get("memory_cap_mb") is None:
+                from fast_aggregation.cluster.vramquota import gb_to_mb
+
+                payload["memory_cap_mb"] = gb_to_mb(payload.get("max_vram_gb"))
+            payload.pop("max_vram_gb", None)
+            saved = service.set_limits(node_id, payload)
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return saved
@@ -1154,7 +1166,8 @@ def create_coordinator_app(
         @app.post("/v1/rpc/start")
         def local_rpc_start(body: RpcStartBody) -> dict:
             try:
-                result = node.start_rpc(body.release, body.backend, body.cache)
+                mem = getattr(body, "mem_mb", None)
+                result = node.start_rpc(body.release, body.backend, body.cache, mem)
             except FastAggError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             service.publish_local()

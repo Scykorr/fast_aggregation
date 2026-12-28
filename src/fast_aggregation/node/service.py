@@ -38,6 +38,7 @@ class NodeSettings:
     data_dir: Path
     preferred_backend: str = "auto"
     vram_override_mb: int | None = None
+    max_vram_mb: int | None = None
     cuda_build: str | None = None
     release: str = ""
     runtime_mirror: str | None = None
@@ -66,12 +67,14 @@ class NodeService:
         self._deep_probe = prober is None
         self.rpc_backend: str | None = None
         self.rpc_error: str | None = None
+        self.rpc_mem_warning: str | None = None
         self.cuda_build_used: str | None = None
         self.cuda_reason: str | None = None
         self.probe_error = ""
         self._announce: Announce | None = None
         self._maintain: threading.Thread | None = None
         self._aux: dict[str, dict] = {}
+        self._load_local_settings()
         self.resources = self.refresh_resources()
         try:
             from fast_aggregation.runtime.processes import reap_orphaned_servers
@@ -215,6 +218,7 @@ class NodeService:
             rpc_error=self.rpc_error or "",
             rpc_pid=process.pid() if running and process is not None else None,
             http_scheme="http",
+            max_vram_mb=self.settings.max_vram_mb,
         )
 
     def describe(self) -> dict:
@@ -233,6 +237,7 @@ class NodeService:
             "preferred_backend": self.settings.preferred_backend,
             "resources": self.resources.to_dict(),
             "probe_error": self.probe_error,
+            "max_vram_mb": self.settings.max_vram_mb,
             "rpc": {
                 "running": running,
                 "backend": self.rpc_backend,
@@ -241,6 +246,7 @@ class NodeService:
                 "cuda_build": self.cuda_build_used,
                 "cuda_reason": self.cuda_reason,
                 "error": self.rpc_error,
+                "mem_warning": self.rpc_mem_warning,
                 "log_tail": process.tail(40) if process else [],
             },
             "rpc_cache": self.rpc_cache_public(),
@@ -429,7 +435,13 @@ class NodeService:
         current["LLAMA_CACHE"] = folder
         process.env = current
 
-    def start_rpc(self, release: str, backend: str | None = None, cache: bool = True) -> dict:
+    def start_rpc(
+        self,
+        release: str,
+        backend: str | None = None,
+        cache: bool = True,
+        mem_mb: int | None = None,
+    ) -> dict:
         with self._lock:
             self.refresh_resources()
             chosen = choose_backend(
@@ -439,7 +451,8 @@ class NodeService:
             )
             view = self._rpc_cache_resolved()
             use_cache = bool(view.get("enabled", True)) and bool(cache)
-            signature = (use_cache, str(view.get("path") or ""))
+            wanted_mem = self._resolve_rpc_mem(mem_mb)
+            signature = (use_cache, str(view.get("path") or ""), wanted_mem)
             adopted = False
             if use_cache:
                 from fast_aggregation.cluster.rpccache import maybe_adopt_legacy_cache
@@ -479,7 +492,15 @@ class NodeService:
             host = self.settings.bind_host or "127.0.0.1"
             if host == "0.0.0.0":
                 host = "127.0.0.1"
-            argv = rpc_server_argv(binary, host=host, port=self.settings.rpc_port, cache=use_cache)
+            mem_flag, mem_warning = self._rpc_mem_argv(binary, wanted_mem)
+            self.rpc_mem_warning = mem_warning
+            argv = rpc_server_argv(
+                binary,
+                host=host,
+                port=self.settings.rpc_port,
+                cache=use_cache,
+                mem_mb=mem_flag,
+            )
             try:
                 self.supervise_once()
             except Exception:
@@ -814,6 +835,99 @@ class NodeService:
         if self._process is not None:
             _halt(self._process, force=force)
             self._process = None
+
+    def _settings_path(self) -> Path:
+        return self.settings.data_dir / "node-settings.json"
+
+    def _load_local_settings(self) -> None:
+        import json
+
+        from fast_aggregation.cluster.vramquota import normalize_cap_mb
+
+        path = self._settings_path()
+        if not path.is_file():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(payload, dict):
+            return
+        if "max_vram_mb" in payload:
+            self.settings.max_vram_mb = normalize_cap_mb(payload.get("max_vram_mb"))
+
+    def set_max_vram_mb(self, value) -> dict:
+        import json
+
+        from fast_aggregation.cluster.vramquota import mb_to_gb, normalize_cap_mb
+
+        previous = self.settings.max_vram_mb
+        self.settings.max_vram_mb = normalize_cap_mb(value)
+        path = self._settings_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    payload = loaded
+            except (OSError, ValueError):
+                payload = {}
+        payload["max_vram_mb"] = self.settings.max_vram_mb
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._touch_announce()
+        running = bool(self._process and self._process.running())
+        restart_needed = running and previous != self.settings.max_vram_mb
+        return {
+            "max_vram_mb": self.settings.max_vram_mb,
+            "max_vram_gb": mb_to_gb(self.settings.max_vram_mb),
+            "restart_needed": restart_needed,
+            "detail": (
+                "Локальная квота сохранена. Чтобы rpc-server применил --mem, перезапустите его."
+                if restart_needed
+                else "Локальная квота сохранена."
+            ),
+        }
+
+    def _available_vram_mb(self) -> int:
+        total = 0
+        for gpu in self.resources.gpus if self.resources is not None else []:
+            total += int(gpu.vram_free_mb if gpu.vram_free_mb is not None else (gpu.vram_total_mb or 0))
+        return total
+
+    def _resolve_rpc_mem(self, requested: int | None) -> int | None:
+        from fast_aggregation.cluster.vramquota import normalize_cap_mb, rpc_mem_mb
+
+        return rpc_mem_mb(
+            self._available_vram_mb(),
+            local_cap_mb=self.settings.max_vram_mb,
+            coordinator_cap_mb=normalize_cap_mb(requested),
+        )
+
+    def _rpc_mem_argv(self, binary: Path, mem_mb: int | None) -> tuple[int | None, str | None]:
+        if mem_mb is None or int(mem_mb) <= 0:
+            return None, None
+        import subprocess
+
+        from fast_aggregation.runtime.commands import rpc_supports_mem
+
+        help_text = ""
+        try:
+            proc = subprocess.run([str(binary), "--help"], capture_output=True, text=True, timeout=8)
+            help_text = (proc.stdout or "") + (proc.stderr or "")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            help_text = ""
+        if help_text and not rpc_supports_mem(help_text):
+            return None, (
+                f"Эта сборка ggml-rpc-server не поддерживает --mem. "
+                f"Квота {int(mem_mb)} МиБ учтена в планировщике, но rpc-server ею не ограничен."
+            )
+        if not help_text:
+            return None, (
+                f"Не удалось прочитать --help ggml-rpc-server. "
+                f"Квота {int(mem_mb)} МиБ учтена в планировщике, флаг --mem не передан."
+            )
+        return int(mem_mb), None
 
     def _resolve_cuda_build(self, backend: str) -> str | None:
         if backend != "cuda":
