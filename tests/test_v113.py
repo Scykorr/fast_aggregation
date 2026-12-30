@@ -185,10 +185,17 @@ def test_installer_search_and_setup_copies_itself(tmp_path: Path):
     assert "cuda-12.4" in workflow
     assert "github.ref_type == 'tag'" not in workflow
     assert "inputs.cuda" in workflow
+    assert "cuda-v*" in workflow
+    assert "refs/tags/cuda-v" in workflow
+    assert "publish-cuda" in workflow
     release = (ROOT / ".github" / "workflows" / "release-installer.yml").read_text(encoding="utf-8")
     assert 'tags:' in release and '"v*"' in release
+    assert "cuda-v*" not in release
     assert "pick_installer.py" in release
     assert "fastagg-setup-cuda" in workflow
+    notes = (ROOT / "packaging" / "release-notes.md").read_text(encoding="utf-8")
+    assert "установщик CUDA" in notes
+    assert "CUDA и Android в этот выпуск не входят" not in notes
     assert "packaging\\fastagg.iss" in workflow
     android = (ROOT / ".github" / "workflows" / "android-apk.yml").read_text(encoding="utf-8")
     assert "if: false" in android

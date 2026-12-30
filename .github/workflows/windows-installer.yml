@@ -4,7 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
-    tags: ["v*"]
+    tags: ["v*", "cuda-v*"]
   workflow_dispatch:
     inputs:
       cuda:
@@ -80,7 +80,7 @@ jobs:
           if-no-files-found: error
 
       - name: Download CUDA archives
-        if: github.event_name == 'workflow_dispatch' && inputs.cuda
+        if: (github.event_name == 'workflow_dispatch' && inputs.cuda) || startsWith(github.ref, 'refs/tags/cuda-v')
         run: |
           New-Item -ItemType Directory -Force -Path packaging\cuda | Out-Null
           $base = "https://github.com/ggml-org/llama.cpp/releases/download/b12359"
@@ -94,13 +94,13 @@ jobs:
           }
 
       - name: Build CUDA installer
-        if: github.event_name == 'workflow_dispatch' && inputs.cuda
+        if: (github.event_name == 'workflow_dispatch' && inputs.cuda) || startsWith(github.ref, 'refs/tags/cuda-v')
         run: |
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           & $iscc "/DMyAppVersion=$env:FASTAGG_PRODUCT" "/DMyAppVersionFull=$env:FASTAGG_FULL" "/DMyAppVersionQuad=$env:FASTAGG_QUAD" "/DSetupBaseName=fastagg-setup-cuda-$env:FASTAGG_FILE" packaging\fastagg-cuda.iss
 
       - name: Upload CUDA installer
-        if: github.event_name == 'workflow_dispatch' && inputs.cuda
+        if: (github.event_name == 'workflow_dispatch' && inputs.cuda) || startsWith(github.ref, 'refs/tags/cuda-v')
         uses: actions/upload-artifact@v4
         with:
           name: fastagg-setup-cuda-${{ env.FASTAGG_FILE }}
@@ -109,3 +109,38 @@ jobs:
 
       # Выпуск GitHub собирает отдельный workflow release-installer.yml
       # и только по тегу v* или ручному запуску. Обычный push сюда артефакты не публикует.
+
+  publish-cuda:
+    # Тег cuda-v1.1.13 кладёт установщик CUDA в уже опубликованный выпуск v1.1.13.
+    # Лёгкий установщик этого прогона на выпуск не попадает: автообновление берёт маленький файл.
+    if: startsWith(github.ref, 'refs/tags/cuda-v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the CUDA installer from this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist/cuda
+          gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --pattern "fastagg-setup-cuda-*" --dir dist/cuda
+          exe="$(find dist/cuda -name 'fastagg-setup-cuda-*.exe' | head -n 1)"
+          test -n "$exe"
+          test "$(stat -c%s "$exe")" -gt 500000000
+          digest="$(sha256sum "$exe" | awk '{print $1}')"
+          printf '%s  %s\n' "$digest" "$(basename "$exe")" > "${exe}.sha256"
+          echo "CUDA_EXE=$exe" >> "$GITHUB_ENV"
+
+      - name: Attach CUDA installer to the existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME#cuda-}"
+          gh release view "$tag" --repo "${{ github.repository }}" >/dev/null
+          gh release upload "$tag" "$CUDA_EXE" "${CUDA_EXE}.sha256" --repo "${{ github.repository }}" --clobber
+          gh release edit "$tag" --repo "${{ github.repository }}" --notes-file packaging/release-notes.md
+
