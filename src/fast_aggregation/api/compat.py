@@ -385,8 +385,18 @@ def _generate(body: dict, gate: GenerationQueue, bridge: Any, *, chat: bool):
         if not think_auto and think is not True and not prompt.lstrip().startswith("/no_think"):
             prompt = "/no_think\n" + prompt
         num_predict = _cap_predict(int(num_predict or 256), int(bridge.cluster_ctx() or effective or 4096), prompt)
+        from fast_aggregation.cluster.autodeploy import empty_generation_error, is_small_ctx, trim_messages_for_ctx
+
         system = str(body.get("system") or "")
         messages = list(body.get("messages") or [])
+        cluster_ctx = int(bridge.cluster_ctx() or effective or 0)
+        client_set_temp = body.get("temperature") is not None or options.get("temperature") is not None
+        if is_small_ctx(cluster_ctx):
+            messages = trim_messages_for_ctx(messages, cluster_ctx)
+            if system and len(system) > 800:
+                system = ""
+            if not client_set_temp:
+                temperature = 0.5
         use_chat = bool(chat and messages and hasattr(bridge, "complete_chat"))
         if think_auto:
             disable_thinking = False
@@ -416,6 +426,11 @@ def _generate(body: dict, gate: GenerationQueue, bridge: Any, *, chat: bool):
                 )
             )
         text = strip_think("".join(pieces), think if isinstance(think, bool) else None)
+        if not str(text or "").strip() and not any(str(piece or "").strip() for piece in pieces):
+            return JSONResponse(
+                {"error": {"message": empty_generation_error("пустой ответ API"), "type": "empty_response"}},
+                status_code=502,
+            )
         if body.get("stream"):
             payload = ollama_ndjson([text] if text else pieces, model, effective_ctx=effective, clamped=clamped)
             headers = {"X-Fastagg-Effective-Ctx": str(effective)}

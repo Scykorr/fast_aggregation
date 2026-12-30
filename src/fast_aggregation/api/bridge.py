@@ -59,12 +59,27 @@ class ServiceBridge:
             "details": {"family": "fastagg", "parameter_count": ""},
         }
 
+    def _default_temperature(self, temperature):
+        if temperature is not None:
+            return temperature
+        from fast_aggregation.cluster.autodeploy import default_sampling_for_ctx, is_small_ctx
+
+        ctx = int(self.cluster_ctx() or 0)
+        if is_small_ctx(ctx):
+            return float(default_sampling_for_ctx(ctx).get("temperature") or 0.5)
+        return 0.8
+
     def complete(self, prompt: str, *, system: str, temperature, num_predict: int, stop, sampling: dict | None = None) -> list[str]:
+        from fast_aggregation.cluster.autodeploy import empty_generation_error, is_small_ctx, trim_messages_for_ctx
+
+        ctx = int(self.cluster_ctx() or 0)
         text = f"{system}\n{prompt}".strip() if system else prompt
+        if is_small_ctx(ctx) and system and len(str(system)) > 800:
+            text = prompt
         payload: dict = {
             "prompt": text,
             "n_predict": num_predict,
-            "temperature": 0 if temperature is None else temperature,
+            "temperature": self._default_temperature(temperature),
             "stream": False,
         }
         payload.update(sampling or {})
@@ -82,11 +97,19 @@ class ServiceBridge:
             raise CompatError(503, f"llama-server недоступен: {exc}") from exc
         if response.status_code >= 400:
             raise CompatError(503, f"llama-server ответил {response.status_code}")
-        return [str(response.json().get("content") or "")]
+        data = response.json()
+        content = str(data.get("content") or "")
+        predicted = int(data.get("tokens_predicted") or data.get("n_decoded") or 0)
+        if not content.strip() and predicted == 0:
+            raise CompatError(502, empty_generation_error("completion без токенов"))
+        return [content]
 
     def complete_chat(self, messages: list, *, temperature, num_predict: int, stop, disable_thinking: bool = True, sampling: dict | None = None, reasoning_budget: int | None = None) -> list[str]:
         """Отдаёт messages в /v1/chat/completions, чтобы llama-server применил jinja-шаблон."""
 
+        from fast_aggregation.cluster.autodeploy import empty_generation_error, trim_messages_for_ctx
+
+        ctx = int(self.cluster_ctx() or 0)
         prepared = []
         marked = False
         for item in messages:
@@ -99,9 +122,10 @@ class ServiceBridge:
                     row["content"] = "/no_think\n" + content
                 marked = True
             prepared.append(row)
+        prepared = trim_messages_for_ctx(prepared, ctx)
         payload: dict = {
             "messages": prepared,
-            "temperature": 0 if temperature is None else temperature,
+            "temperature": self._default_temperature(temperature),
             "max_tokens": num_predict,
             "stream": False,
         }
@@ -127,7 +151,12 @@ class ServiceBridge:
         data = response.json()
         choices = data.get("choices") or []
         message = (choices[0].get("message") or {}) if choices else {}
-        return [str(message.get("content") or "")]
+        content = str(message.get("content") or "")
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        predicted = int(usage.get("completion_tokens") or data.get("tokens_predicted") or data.get("n_decoded") or 0)
+        if not content.strip() and predicted == 0:
+            raise CompatError(502, empty_generation_error("chat completion без токенов"))
+        return [content]
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         return _proxy_role(self.service, "embedding", {"input": texts}, "embeddings")

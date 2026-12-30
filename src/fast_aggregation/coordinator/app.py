@@ -1470,11 +1470,39 @@ def create_coordinator_app(
                 raise HTTPException(status_code=502, detail=f"llama-server недоступен: {exc}") from exc
 
         async def chunks() -> AsyncIterator[bytes]:
+            from fast_aggregation.cluster.streamguard import (
+                chunk_signals,
+                empty_stream_message,
+                should_emit_empty_error,
+                sse_error_bytes,
+            )
+
+            got_bytes = 0
+            saw_content = False
+            saw_done = False
+            chat_path = path in {"chat/completions", "completions"}
             try:
                 async for chunk in upstream.aiter_raw():
                     if await request.is_disconnected():
                         break
+                    got_bytes += len(chunk)
+                    content_hit, done_hit = chunk_signals(chunk)
+                    saw_content = saw_content or content_hit
+                    saw_done = saw_done or done_hit
                     yield chunk
+                if should_emit_empty_error(
+                    got_bytes=got_bytes,
+                    saw_content=saw_content,
+                    saw_done=saw_done,
+                    status_code=int(upstream.status_code or 200),
+                    chat_path=chat_path,
+                ):
+                    yield sse_error_bytes(empty_stream_message("поток закрыт без токенов"))
+            except httpx.HTTPError as stream_exc:
+                if chat_path and not saw_content:
+                    yield sse_error_bytes(empty_stream_message(f"обрыв связи: {stream_exc}"))
+                else:
+                    raise
             finally:
                 await upstream.aclose()
                 await client.aclose()
@@ -1517,6 +1545,20 @@ def create_coordinator_app(
                 think=str(body.get("think") or "любые"),
                 allow_cpu=bool(body.get("allow_cpu")),
             )
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/models/autodeploy")
+    def autodeploy_model(body: dict) -> dict:
+        try:
+            return service.autodeploy_model(str(body.get("path") or body.get("model_path") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/models/autodeploy/preview")
+    def autodeploy_preview(body: dict) -> dict:
+        try:
+            return service.suggest_autodeploy(str(body.get("path") or body.get("model_path") or ""))
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1764,6 +1806,11 @@ async def _ollama_stream(service, request: Request, *, chat: bool) -> StreamingR
 def _with_prompt_cache(body: bytes, service=None) -> bytes:
     import json
 
+    from fast_aggregation.cluster.autodeploy import (
+        default_sampling_for_ctx,
+        is_small_ctx,
+        trim_messages_for_ctx,
+    )
     from fast_aggregation.cluster.v11 import prefix_key
 
     try:
@@ -1773,6 +1820,20 @@ def _with_prompt_cache(body: bytes, service=None) -> bytes:
     if not isinstance(payload, dict):
         return body
     payload.setdefault("cache_prompt", True)
+    ctx = 0
+    if service is not None:
+        try:
+            ctx = int(service.effective_ctx() if hasattr(service, "effective_ctx") else 0)
+        except Exception:
+            ctx = int((getattr(service, "_launch", None) or {}).get("ctx_size") or 0)
+        if not ctx:
+            ctx = int((getattr(service, "_launch", None) or {}).get("ctx_size") or 0)
+    if payload.get("messages") and is_small_ctx(ctx):
+        payload["messages"] = trim_messages_for_ctx(list(payload.get("messages") or []), ctx)
+        defaults = default_sampling_for_ctx(ctx)
+        for key, value in defaults.items():
+            if payload.get(key) is None:
+                payload[key] = value
     fmt = payload.get("response_format") if isinstance(payload.get("response_format"), dict) else {}
     schema = fmt.get("json_schema") if isinstance(fmt.get("json_schema"), dict) else {}
     body_schema = schema.get("schema") if isinstance(schema.get("schema"), dict) else None

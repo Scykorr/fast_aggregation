@@ -3149,6 +3149,9 @@ class CoordinatorService:
         moe: bool | None = None,
         tune: bool = False,
         disable_thinking: bool = False,
+        use_rpc: bool | None = None,
+        gpu_layers: str | None = None,
+        flash_attn: bool | None = None,
     ) -> dict:
         moe_on = self._moe_flag(moe, model_path)
         with self._lock:
@@ -3280,6 +3283,34 @@ class CoordinatorService:
                 self.plan = plan
                 if len({device.node_id for device in plan.devices}) == 1 and mode != "split":
                     self._assign_side_roles(plan.devices[0].node_id)
+                from fast_aggregation.cluster.autodeploy import is_compact_model, native_context
+                from fast_aggregation.cluster.slotsave import ensure_slot_dir, resolve_slot_save_path
+
+                compact = bool(model_path and is_compact_model(model_path))
+                native_ctx = native_context(model_path) if model_path else 0
+                if compact:
+                    # Мелкие модели (Svod 50M–250M и т.п.) не гоняем через RPC + flash-attn + q8.
+                    if use_rpc is None:
+                        use_rpc = False
+                    if str(cache_type or "f16").lower() in {"q8_0", "q4_0"}:
+                        cache_type = "f16"
+                        plan.warnings.append("Для компактной модели KV сброшен на f16 без flash-attn и без RPC")
+                    allow_cpu = True
+                    if native_ctx > 0 and (not ctx_size or int(ctx_size) > native_ctx):
+                        if self._requested_ctx and int(self._requested_ctx) > native_ctx:
+                            self._ctx_reason = (
+                                self._ctx_reason
+                                or f"Контекст снижен до родного {native_ctx}: у модели маленький n_ctx"
+                            )
+                        ctx_size = native_ctx
+                    if flash_attn is None:
+                        flash_attn = False
+                    if not gpu_layers:
+                        gpu_layers = "0"
+                resolved_rpc = True if use_rpc is None else bool(use_rpc)
+                resolved_layers = str(gpu_layers or "all")
+                resolved_slot = resolve_slot_save_path(self.data_dir, model_path, slot_save_path)
+                ensure_slot_dir(resolved_slot)
                 self._launch = {
                     "model_path": model_path,
                     "hf_repo": hf_repo,
@@ -3291,7 +3322,7 @@ class CoordinatorService:
                     "reserve_mb": reserve_mb,
                     "cache_type": cache_type or "f16",
                     "cache_reuse": cache_reuse or 256,
-                    "slot_save_path": slot_save_path or "",
+                    "slot_save_path": resolved_slot or "",
                     "placement": placement or "auto",
                     "draft_path": draft_path or "",
                     "lora_path": lora_path or "",
@@ -3300,6 +3331,9 @@ class CoordinatorService:
                     "mmproj_path": mmproj_path or "",
                     "jinja": bool(jinja),
                     "disable_thinking": bool(disable_thinking),
+                    "use_rpc": resolved_rpc,
+                    "gpu_layers": resolved_layers,
+                    "flash_attn": flash_attn,
                 }
                 if not self._launch.get("mmproj_path") and model_path:
                     from fast_aggregation.cluster.v10 import find_mmproj
@@ -3368,10 +3402,6 @@ class CoordinatorService:
                     self._launch["ctx_size"] = total
                     self._launch["cache_reuse"] = choose_cache_reuse(free)
                     plan.warnings.append(picked["detail"])
-                if not self._launch.get("slot_save_path") and model_path:
-                    slot_dir = self.data_dir / "kv" / Path(model_path).stem
-                    slot_dir.mkdir(parents=True, exist_ok=True)
-                    self._launch["slot_save_path"] = str(slot_dir)
                 self._launch["moe"] = bool(moe_on)
                 self._launch["tune"] = bool(tune)
                 seen_nodes: list[str] = []
@@ -3389,10 +3419,13 @@ class CoordinatorService:
                     self._reprobe_kept_roles()
                     self._set_deploy("ready", "Реплики готовы", 100)
                     return self.state()
-                self._set_deploy("rpc", "Запуск RPC на узлах", 0, nodes=[])
-                self._note_version_mismatch(plan)
-                self._check_split_cache(plan, need)
-                self._start_workers(plan)
+                if self._launch.get("use_rpc", True):
+                    self._set_deploy("rpc", "Запуск RPC на узлах", 0, nodes=[])
+                    self._note_version_mismatch(plan)
+                    self._check_split_cache(plan, need)
+                    self._start_workers(plan)
+                else:
+                    self._set_deploy("rpc", "Локальный запуск без RPC", 100, nodes=[])
                 self._set_deploy("unpack", "Распаковка сборки", 0)
                 binary = self._ensure_engine_binary()
                 argv = self._filter_launch_argv(
@@ -3405,6 +3438,7 @@ class CoordinatorService:
                     port=self.engine_port,
                     ctx_size=int(self._launch.get("ctx_size") or 0) or None,
                     parallel=int(self._launch.get("parallel") or 1),
+                    gpu_layers=str(self._launch.get("gpu_layers") or "all"),
                     local_node_id=self.node.settings.node_id if self.node else None,
                     local_rpc_host=self._local_rpc_host(),
                     cache_type=str(self._launch.get("cache_type") or "f16"),
@@ -3417,6 +3451,8 @@ class CoordinatorService:
                     mmproj_path=self._launch.get("mmproj_path") or None,
                     enable_jinja=bool(self._launch.get("jinja")),
                     override_tensors=list(self._launch.get("override_tensors") or []),
+                    use_rpc=bool(self._launch.get("use_rpc", True)),
+                    flash_attn=self._launch.get("flash_attn"),
                     ),
                 )
                 log_path = self.data_dir / "logs" / "llama-server.log"
@@ -3647,11 +3683,14 @@ class CoordinatorService:
             raise
 
     def _swap_live(self, model_path: str, launch: dict) -> dict:
+        from fast_aggregation.cluster.slotsave import ensure_slot_dir, resolve_slot_save_path
         from fast_aggregation.cluster.v11 import append_audit
 
         new_port = int(self.engine_port) + 100
         binary = self._ensure_engine_binary()
         plan = self.plan
+        slot_path = resolve_slot_save_path(self.data_dir, model_path, launch.get("slot_save_path"))
+        ensure_slot_dir(slot_path)
         argv = llama_server_argv(
             binary,
             plan,
@@ -3660,11 +3699,12 @@ class CoordinatorService:
             port=new_port,
             ctx_size=launch.get("ctx_size"),
             parallel=int(launch.get("parallel") or 1),
+            gpu_layers=str(launch.get("gpu_layers") or "all"),
             local_node_id=self.node.settings.node_id if self.node else None,
             local_rpc_host=self._local_rpc_host(),
             cache_type=str(launch.get("cache_type") or "f16"),
             cache_reuse=int(launch.get("cache_reuse") or 256),
-            slot_save_path=str(self.data_dir / "kv" / Path(model_path).stem),
+            slot_save_path=slot_path,
             draft_path=launch.get("draft_path") or None,
             lora_path=launch.get("lora_path") or None,
             lora_scale=launch.get("lora_scale"),
@@ -3672,8 +3712,9 @@ class CoordinatorService:
             mmproj_path=launch.get("mmproj_path") or None,
             enable_jinja=bool(launch.get("jinja")),
             override_tensors=list(launch.get("override_tensors") or []),
+            use_rpc=bool(launch.get("use_rpc", True)),
+            flash_attn=launch.get("flash_attn"),
         )
-        (self.data_dir / "kv" / Path(model_path).stem).mkdir(parents=True, exist_ok=True)
         process = self._process_factory(argv, binary.parent, self.data_dir / "logs" / "llama-server-next.log")
         process.start()
         if self._health_check is not None:
@@ -3763,6 +3804,9 @@ class CoordinatorService:
         return self._props_cache
 
     def _engine_uses_rpc(self) -> bool:
+        launch = self._launch or {}
+        if "use_rpc" in launch:
+            return bool(launch.get("use_rpc"))
         engine = self.engine
         args = [str(part) for part in (getattr(engine, "args", None) or getattr(engine, "argv", None) or [])]
         if "--rpc" in args:
@@ -3821,6 +3865,9 @@ class CoordinatorService:
             moe=moe,
             tune=bool(launch.get("tune")),
             disable_thinking=bool(launch.get("disable_thinking") if disable_thinking is None else disable_thinking),
+            use_rpc=launch.get("use_rpc"),
+            gpu_layers=launch.get("gpu_layers"),
+            flash_attn=launch.get("flash_attn"),
         )
 
     def _slot_summary(self) -> dict:
@@ -4390,6 +4437,83 @@ class CoordinatorService:
 
     def set_profile_moe(self, moe: bool) -> dict:
         return self.set_profile({"moe": bool(moe)})
+
+    def suggest_autodeploy(self, model_path: str) -> dict:
+        from fast_aggregation.cluster.autodeploy import suggest_deploy
+
+        path = str(model_path or "").strip()
+        if not path:
+            raise FastAggError("Укажите путь к GGUF")
+        vram = 0.0
+        ram = 0.0
+        max_vram_gb = None
+        for node in self.registry.cluster_nodes():
+            resources = node.resources
+            if resources is None:
+                continue
+            ram += float(resources.ram_available_mb or 0)
+            for gpu in resources.gpus:
+                if gpu.vram_free_mb:
+                    vram += float(gpu.vram_free_mb)
+            limits = getattr(node, "limits", None)
+            if limits is not None and getattr(limits, "max_vram_gb", None):
+                max_vram_gb = float(limits.max_vram_gb)
+        local = getattr(self, "node", None)
+        if local is not None and local.resources is not None and not vram:
+            for gpu in local.resources.gpus:
+                if gpu.vram_free_mb:
+                    vram += float(gpu.vram_free_mb)
+            ram = ram or float(local.resources.ram_available_mb or 0)
+        return suggest_deploy(
+            path,
+            available_vram_mb=vram,
+            max_vram_gb=max_vram_gb,
+            ram_available_mb=ram,
+        )
+
+    def autodeploy_model(self, model_path: str) -> dict:
+        """Кнопка «Развернуть автоматически»: подбор режима + запуск."""
+
+        path = str(model_path or "").strip()
+        if not path:
+            raise FastAggError("Укажите путь к GGUF")
+        if self.phase == "running":
+            active = self.active_model() or {}
+            if active.get("path") and active.get("path") != path:
+                self.stop_cluster(keep_launch=False, keep_aux=True, reason="авторазвёртывание", actor="пользователь")
+                self._wait_engine_release()
+            elif active.get("path") == path and active.get("running"):
+                suggestion = self.suggest_autodeploy(path)
+                state = self.state()
+                state["autodeploy"] = suggestion
+                return state
+        suggestion = self.suggest_autodeploy(path)
+        profile_fields = {
+            "model_path": path,
+            "ctx_size": int(suggestion["ctx_size"]),
+            "cache_type": suggestion["cache_type"],
+            "placement": suggestion["placement"],
+            "allow_cpu": bool(suggestion["allow_cpu"]),
+        }
+        if suggestion.get("sampling_preset") and suggestion["sampling_preset"] != "client":
+            profile_fields["sampling_preset"] = suggestion["sampling_preset"]
+            profile_fields["sampling"] = dict(suggestion.get("sampling") or {})
+        self.set_profile(profile_fields)
+        state = self.start_cluster(
+            model_path=path,
+            hf_repo=None,
+            ctx_size=int(suggestion["ctx_size"]),
+            parallel=1,
+            allow_cpu=bool(suggestion["allow_cpu"]),
+            reserve_mb=512,
+            cache_type=str(suggestion["cache_type"]),
+            placement=str(suggestion["placement"]),
+            use_rpc=bool(suggestion["use_rpc"]),
+            gpu_layers=str(suggestion.get("gpu_layers") or "all"),
+            flash_attn=suggestion.get("flash_attn"),
+        )
+        state["autodeploy"] = suggestion
+        return state
 
     def live_monitor_view(self) -> dict:
         from fast_aggregation.cluster.livemonitor import get_monitor, vram_by_role

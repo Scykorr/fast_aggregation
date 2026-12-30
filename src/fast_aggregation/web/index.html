@@ -997,7 +997,7 @@
           <td>${mb(item.size_mib)}</td>
           <td>${mb(item.need_mib)}</td>
           <td class="${item.running || item.fits ? "ok" : "bad"}">${esc(item.running ? "запущена" : (item.fit_text || (item.fits ? "влезет" : (item.error || "не влезет"))))}${item.running ? "" : (item.placement_note ? " " + esc(item.placement_note) : "")}</td>
-          <td>${item.folder ? `<div class="muted">${esc(item.folder)}</div>` : ""}${modelMark(item)}${item.aux ? "" : `<button class="ghost" data-start="${esc(item.path)}" data-restart="${item.path && state.phase === "running" && state.active_model && state.active_model.path === item.path ? "1" : ""}">${item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path === item.path ? "Перезапустить" : (item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path !== item.path ? "Переключиться на эту" : "Развернуть")}</button>`}${item.path ? `<button class="ghost" data-copy="${esc(item.path)}">Отправить на узлы</button><div class="muted">Для RPC копировать веса не обязательно</div>` : ""}</td>
+          <td>${item.folder ? `<div class="muted">${esc(item.folder)}</div>` : ""}${modelMark(item)}${item.aux ? "" : `<button class="ghost" data-start="${esc(item.path)}" data-restart="${item.path && state.phase === "running" && state.active_model && state.active_model.path === item.path ? "1" : ""}">${item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path === item.path ? "Перезапустить" : (item.path && state.phase === "running" && state.active_model && state.active_model.running && state.active_model.path !== item.path ? "Переключиться на эту" : "Развернуть")}</button><button class="ghost" data-autodeploy="${esc(item.path)}">Развернуть автоматически</button>`}${item.path ? `<button class="ghost" data-copy="${esc(item.path)}">Отправить на узлы</button><div class="muted">Для RPC копировать веса не обязательно</div>` : ""}</td>
         </tr>`).join("") + "</tbody></table>";
     }
 
@@ -1792,23 +1792,8 @@
       renderPull(data);
       watchPull();
     });
-    $("#files").addEventListener("click", async (event) => {
-      const path = event.target.dataset && event.target.dataset.start;
-      if (!path) return;
-      event.target.disabled = true;
-      window.__modelError = "";
-      const box = $("#deploy-box");
-      if (box) { box.hidden = false; box.textContent = "Запуск…"; }
-      const job = $("#model-job");
-      const switching = state.active_model && state.active_model.running && state.active_model.path && state.active_model.path !== path;
-      if (job) job.textContent = switching ? "Перезапуск с остановкой текущей модели…" : "Запуск…";
-      const ctxValue = ($("#ctx-preset") && $("#ctx-preset").value === "auto") ? 0 : (Number($("#ctx").value) || 4096);
-      const response = await fetch(switching ? "/api/cluster/switch" : "/api/cluster/start", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({model_path: path, ctx_size: ctxValue, allow_cpu: $("#allow-cpu").checked, parallel: 1, reserve_mb: 512, cache_type: ($("#kv-cache") && $("#kv-cache").value) || "f16", placement: ($("#placement") && $("#placement").value) || "auto", restart: event.target.dataset.restart === "1", draft_path: ($("#draft-path") && $("#draft-path").value) || "", lora_path: ($("#lora-pick") && $("#lora-pick").value) || "", lora_scale: Number(($("#lora-scale") && $("#lora-scale").value) || 1), jinja: Boolean($("#use-jinja") && $("#use-jinja").checked), tune: Boolean($("#tune-split") && $("#tune-split").checked), moe: Boolean($("#moe-offload") && $("#moe-offload").checked), disable_thinking: Boolean($("#no-think") && $("#no-think").checked)})
-      });
-      const watch = setInterval(async () => {
+    async function watchDeploy(box) {
+      return setInterval(async () => {
         try {
           const status = await fetch("/api/cluster/status");
           const body = await status.json();
@@ -1834,6 +1819,57 @@
           }
         } catch (error) { /* опрос ещё идёт */ }
       }, 700);
+    }
+    $("#files").addEventListener("click", async (event) => {
+      const autoPath = event.target.dataset && event.target.dataset.autodeploy;
+      if (autoPath) {
+        event.target.disabled = true;
+        window.__modelError = "";
+        const box = $("#deploy-box");
+        if (box) { box.hidden = false; box.textContent = "Автоподбор режима…"; }
+        const job = $("#model-job");
+        if (job) job.textContent = "Развернуть автоматически…";
+        const watch = await watchDeploy(box);
+        const response = await fetch("/api/models/autodeploy", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({path: autoPath})
+        });
+        const data = await response.json();
+        clearInterval(watch);
+        const statusLine = (data.autodeploy && data.autodeploy.status) || "";
+        if (!response.ok) {
+          window.__modelError = data.detail || "Авторазвёртывание не удалось";
+          $("#file-msg").textContent = window.__modelError;
+          if (job) job.textContent = window.__modelError;
+        } else {
+          window.__modelError = "";
+          $("#file-msg").textContent = statusLine || "";
+          if (job) job.textContent = statusLine || (job.textContent || "");
+          const banner = $("#request-error");
+          if (banner) banner.textContent = "";
+          if (box && statusLine) box.insertAdjacentHTML("beforeend", "<div class='ok'>" + esc(statusLine) + "</div>");
+        }
+        event.target.disabled = false;
+        refresh();
+        return;
+      }
+      const path = event.target.dataset && event.target.dataset.start;
+      if (!path) return;
+      event.target.disabled = true;
+      window.__modelError = "";
+      const box = $("#deploy-box");
+      if (box) { box.hidden = false; box.textContent = "Запуск…"; }
+      const job = $("#model-job");
+      const switching = state.active_model && state.active_model.running && state.active_model.path && state.active_model.path !== path;
+      if (job) job.textContent = switching ? "Перезапуск с остановкой текущей модели…" : "Запуск…";
+      const ctxValue = ($("#ctx-preset") && $("#ctx-preset").value === "auto") ? 0 : (Number($("#ctx").value) || 4096);
+      const response = await fetch(switching ? "/api/cluster/switch" : "/api/cluster/start", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({model_path: path, ctx_size: ctxValue, allow_cpu: $("#allow-cpu").checked, parallel: 1, reserve_mb: 512, cache_type: ($("#kv-cache") && $("#kv-cache").value) || "f16", placement: ($("#placement") && $("#placement").value) || "auto", restart: event.target.dataset.restart === "1", draft_path: ($("#draft-path") && $("#draft-path").value) || "", lora_path: ($("#lora-pick") && $("#lora-pick").value) || "", lora_scale: Number(($("#lora-scale") && $("#lora-scale").value) || 1), jinja: Boolean($("#use-jinja") && $("#use-jinja").checked), tune: Boolean($("#tune-split") && $("#tune-split").checked), moe: Boolean($("#moe-offload") && $("#moe-offload").checked), disable_thinking: Boolean($("#no-think") && $("#no-think").checked)})
+      });
+      const watch = await watchDeploy(box);
       const data = await response.json();
       clearInterval(watch);
       if (!response.ok) {
@@ -1949,9 +1985,12 @@
       });
       const trimmed = trimMessages(messages, ctx);
       messages = trimmed.messages;
-      if (preset.system) messages.unshift({role: "system", content: preset.system});
+      const smallCtx = ctx > 0 && ctx <= 2048;
+      if (preset.system && !(smallCtx && String(preset.system).length > 800)) {
+        messages.unshift({role: "system", content: preset.system});
+      }
       const picked = $("#prompt-pick") && $("#prompt-pick").value;
-      if (picked) messages.unshift({role: "system", content: picked});
+      if (picked && !(smallCtx && String(picked).length > 800)) messages.unshift({role: "system", content: picked});
       const body = {model: ($("#chat-model") && $("#chat-model").value) || "local", messages, stream: true};
       if ($("#use-tools") && $("#use-tools").checked) {
         body.tools = [{type: "function", function: {name: "cluster_status", description: "статус кластера", parameters: {type: "object", properties: {}}}}];
@@ -1964,7 +2003,10 @@
         } catch (error) { /* схема останется пустой */ }
       }
       if (preset.temperature != null && preset.temperature !== "") body.temperature = Number(preset.temperature);
+      else if (smallCtx) body.temperature = 0.5;
       if (preset.top_p != null && preset.top_p !== "") body.top_p = Number(preset.top_p);
+      else if (smallCtx) body.top_p = 0.9;
+      if (smallCtx && (preset.temperature == null || preset.temperature === "")) body.repeat_penalty = 1.04;
       const asked = preset.max_tokens != null && preset.max_tokens !== "" ? Number(preset.max_tokens) : 1024;
       const room = Math.max(16, ctx - trimmed.used - 64);
       body.max_tokens = Math.min(asked, room);
@@ -1973,9 +2015,11 @@
       chatAbort = new AbortController();
       const started = performance.now();
       let sawToken = false;
+      let sawDone = false;
       const target = chat.messages[chat.messages.length - 1];
       const place = servingNote();
       target.stats = {mode: place.mode, nodes: place.nodes, ttft_ms: null, tps: null, tokens: null};
+      target.error = "";
       $("#stop").disabled = false;
       const headers = {"Content-Type": "application/json", "X-Fastagg-Client": clientId()};
       const savedKey = localStorage.getItem("fastagg-api-key");
@@ -2000,10 +2044,10 @@
         const parts = buffer.split("\n");
         buffer = parts.pop();
         for (const line of parts) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith("data:")) continue;
-          const payload = trimmed.slice(5).trim();
-          if (payload === "[DONE]") continue;
+          const trimmedLine = line.trim();
+          if (!trimmedLine.startsWith("data:")) continue;
+          const payload = trimmedLine.slice(5).trim();
+          if (payload === "[DONE]") { sawDone = true; continue; }
           try {
             const json = JSON.parse(payload);
             const delta = json.choices && json.choices[0] && json.choices[0].delta;
@@ -2020,7 +2064,10 @@
             }
             const choice = json.choices && json.choices[0];
             if (choice && choice.finish_reason === "length") target.truncated = true;
-            if (json.error) throw new Error(json.error.message || json.error);
+            if (json.error) {
+              target.error = json.error.message || String(json.error);
+              throw new Error(target.error);
+            }
             const usage = json.usage || {};
             if (usage.completion_tokens) target.stats.tokens = usage.completion_tokens;
             if (json.timings && json.timings.predicted_per_second) target.stats.tps = json.timings.predicted_per_second;
@@ -2035,7 +2082,13 @@
         const trimmedLine = buffer.trim();
         if (trimmedLine.startsWith("data:") && trimmedLine.slice(5).trim() !== "[DONE]") {
           try { JSON.parse(trimmedLine.slice(5).trim()); } catch (error) { target.error = target.error || "Поток оборвался"; }
+        } else if (trimmedLine.startsWith("data:") && trimmedLine.slice(5).trim() === "[DONE]") {
+          sawDone = true;
         }
+      }
+      if (!sawToken) {
+        target.error = target.error || "Модель не вернула ни одного токена. Возможны обрыв rpc-server, пустой ответ (n_decoded=0) или поток без [DONE].";
+        $("#chat-msg").textContent = target.error;
       }
       if (target.truncated) target.content += "\n\nответ оборван: не хватило контекста";
       target.stats.context = trimmed.used + "/" + ctx;

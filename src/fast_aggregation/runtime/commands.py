@@ -103,6 +103,8 @@ def llama_server_argv(
     mmproj_path: str | None = None,
     enable_jinja: bool = False,
     override_tensors: list[str] | None = None,
+    use_rpc: bool = True,
+    flash_attn: bool | None = None,
 ) -> list[str]:
     if not model_path and not hf_repo:
         raise ValueError("Нужен путь к GGUF или репозиторий Hugging Face")
@@ -122,25 +124,30 @@ def llama_server_argv(
         argv.extend(["--ctx-size", str(ctx_size)])
     if parallel and parallel > 0:
         argv.extend(["--parallel", str(parallel)])
-    argv.extend(
-        [
-            "--rpc",
-            ",".join(endpoints),
-            "--split-mode",
-            "layer",
-            "--gpu-layers",
-            str(gpu_layers),
-            "--device",
-            ",".join(plan.device_flags),
-            "--tensor-split",
-            ",".join(str(value) for value in plan.tensor_split),
-        ]
-    )
+    if use_rpc and endpoints:
+        argv.extend(
+            [
+                "--rpc",
+                ",".join(endpoints),
+                "--split-mode",
+                "layer",
+                "--gpu-layers",
+                str(gpu_layers),
+                "--device",
+                ",".join(plan.device_flags),
+                "--tensor-split",
+                ",".join(str(value) for value in plan.tensor_split),
+            ]
+        )
+    else:
+        # Локальный CPU/GPU без RPC: мелкие модели не гоняем через rpc-server.
+        argv.extend(["--gpu-layers", str(gpu_layers)])
     kind = (cache_type or "f16").strip().lower()
     if kind not in {"f16", "q8_0", "q4_0"}:
         kind = "f16"
     argv.extend(["--cache-type-k", kind, "--cache-type-v", kind])
-    if kind in {"q8_0", "q4_0"}:
+    want_flash = flash_attn if flash_attn is not None else (kind in {"q8_0", "q4_0"} and bool(use_rpc and endpoints))
+    if want_flash:
         argv.extend(["--flash-attn", "on"])
     if cache_reuse and cache_reuse > 0:
         argv.extend(["--cache-reuse", str(int(cache_reuse))])
