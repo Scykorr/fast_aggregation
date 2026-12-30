@@ -72,6 +72,8 @@ def _dispatch(argv: list[str] | None = None) -> int:
     _common(node)
     node.add_argument("action", nargs="?", default="serve", choices=("serve", "status"), help="status печатает JSON диагностики и не запускает службу")
     node.add_argument("--http-port", type=int, default=NODE_HTTP_PORT)
+    node.add_argument("--node-port", type=int, default=None, help="То же, что --http-port")
+    node.add_argument("--llama-bin-dir", default="", help="Каталог с уже собранным llama-server/rpc-server")
     node.add_argument("--open", action="store_true", help="Без токена. Только своя лаборатория")
     node.add_argument("--insecure-http", action="store_true", help="HTTP без TLS")
     node.add_argument("--allow-download", action="store_true", help="Разрешить скачивание llama.cpp из интернета")
@@ -87,10 +89,14 @@ def _dispatch(argv: list[str] | None = None) -> int:
         "--port",
         type=int,
         default=None,
-        help="Порт дашборда. По умолчанию сохранённый или 47080. Если диапазон исключён VPN, берётся другой.",
+        help="Порт дашборда. По умолчанию сохранённый или 18090. Если диапазон исключён VPN, берётся другой.",
     )
-    coord.add_argument("--dashboard-port", type=int, default=None, help="То же, что --port")
-    coord.add_argument("--engine-port", type=int, default=ENGINE_PORT)
+    coord.add_argument("--dashboard-port", type=int, default=None, help="То же, что --port / --ui-port")
+    coord.add_argument("--ui-port", type=int, default=None, help="Порт UI/дашборда (по умолчанию 18090)")
+    coord.add_argument("--engine-port", type=int, default=ENGINE_PORT, help="Порт llama-server / LLM")
+    coord.add_argument("--llm-port", type=int, default=None, help="То же, что --engine-port (по умолчанию 18080, автоподбор если занят)")
+    coord.add_argument("--node-port", type=int, default=None, help="HTTP-порт узла (по умолчанию 47000)")
+    coord.add_argument("--llama-bin-dir", default="", help="Каталог с уже собранным llama-server/rpc-server без скачивания архива")
     coord.add_argument("--no-participate", action="store_true", help="Не отдавать ресурсы этой машины в план")
     coord.add_argument("--open", action="store_true", help="Без токена и без TLS. Только своя лаборатория")
     coord.add_argument("--insecure-http", action="store_true")
@@ -99,6 +105,8 @@ def _dispatch(argv: list[str] | None = None) -> int:
     coord.add_argument("--api-bind", default="127.0.0.1", help="Адрес Ollama-совместимого порта. 0.0.0.0 — доступ из WSL")
     coord.add_argument("--api-port", type=int, default=None, help="Порт API. Пусто — сохранённый или 11435")
     coord.add_argument("--api-token", default="", help="Bearer для совместимого порта. Пусто — без проверки")
+    coord.add_argument("--llm-port-auto", action="store_true", default=True, help="Если --llm-port занят, выбрать свободный рядом")
+    coord.add_argument("--no-llm-port-auto", action="store_false", dest="llm_port_auto", help="Не подбирать --llm-port автоматически")
 
     join = sub.add_parser("join", help="Сопрячь этот компьютер с координатором")
     join.add_argument("--url", required=True, help="fastagg://... или https://host:port")
@@ -179,6 +187,18 @@ def _dispatch(argv: list[str] | None = None) -> int:
     doctor.add_argument("--release", default=DEFAULT_LLAMA_RELEASE)
     doctor.add_argument("--data-dir", default="")
 
+    linux = sub.add_parser("linux-service", help="Сгенерировать userspace-сервис systemd и скрипты без sudo")
+    linux.add_argument("--data-dir", default="")
+    linux.add_argument("--bind", default="127.0.0.1")
+    linux.add_argument("--ui-port", type=int, default=18090)
+    linux.add_argument("--api-port", type=int, default=11435)
+    linux.add_argument("--llm-port", type=int, default=ENGINE_PORT)
+    linux.add_argument("--rpc-port", type=int, default=RPC_PORT)
+    linux.add_argument("--node-port", type=int, default=NODE_HTTP_PORT)
+    linux.add_argument("--llama-bin-dir", default="")
+    linux.add_argument("--max-vram-gb", type=float, default=0)
+    linux.add_argument("--unit-path", default="", help="Путь к unit-файлу. Пусто — ~/.config/systemd/user/fastagg-coordinator.service")
+
     args = parser.parse_args(argv)
     try:
         sys.stdout.reconfigure(line_buffering=True)
@@ -225,6 +245,8 @@ def _dispatch(argv: list[str] | None = None) -> int:
         return _tray(args)
     if args.command == "update":
         return _self_update()
+    if args.command == "linux-service":
+        return _linux_service(args)
     parser.error("Неизвестная команда")
     return 2
 
@@ -423,7 +445,28 @@ def _serve_node(args: argparse.Namespace) -> int:
         token = _prompt_for_pairing(args, data)
         membership = load_membership(data) or membership
     from fast_aggregation.bindpick import lan_adapters, pick_lan_adapter
+    from fast_aggregation.runtime.portcheck import require_free
 
+    if getattr(args, "node_port", None):
+        args.http_port = int(args.node_port)
+    try:
+        require_free("node", int(args.http_port), "0.0.0.0")
+        require_free("rpc", int(args.rpc_port), args.bind if args.bind not in {"", "0.0.0.0"} else "0.0.0.0")
+    except FastAggError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    llama_bin = str(getattr(args, "llama_bin_dir", "") or "").strip()
+    if llama_bin:
+        from fast_aggregation.runtime.llamabin import resolve_and_probe
+
+        try:
+            resolve_and_probe(llama_bin, role="rpc")
+        except FastAggError:
+            try:
+                resolve_and_probe(llama_bin, role="server")
+            except FastAggError as exc:
+                print(exc, file=sys.stderr)
+                return 1
     lan = pick_lan_adapter(lan_adapters(), args.advertise or ("" if args.bind in {"", "0.0.0.0"} else args.bind))
     advertise = args.advertise or (lan.ip if lan else "")
     node_bind = advertise or (args.bind if args.bind not in {"", "0.0.0.0"} else "")
@@ -433,6 +476,8 @@ def _serve_node(args: argparse.Namespace) -> int:
         bind_host=node_bind,
         advertise=advertise,
     )
+    if llama_bin:
+        service.llama_bin_dir = llama_bin
     service.settings.allow_download = bool(args.allow_download)
     mirror = args.runtime_from.strip()
     if not mirror and membership:
@@ -593,9 +638,46 @@ def _run_coordinator(
 
     logging.info("координатор: чтение настроек и выбор портов")
     saved = read_state(data)
-    explicit_dash = args.dashboard_port if getattr(args, "dashboard_port", None) else args.port
+    explicit_dash = (
+        args.dashboard_port
+        if getattr(args, "dashboard_port", None)
+        else (args.port if getattr(args, "port", None) else getattr(args, "ui_port", None))
+    )
     explicit_rpc = None if args.rpc_port == RPC_PORT and saved.get("rpc_port") else args.rpc_port
+    engine_port = int(getattr(args, "llm_port", None) or args.engine_port or ENGINE_PORT)
+    args.engine_port = engine_port
+    llama_bin = str(getattr(args, "llama_bin_dir", "") or "").strip() or None
+    if llama_bin:
+        from fast_aggregation.runtime.llamabin import resolve_and_probe
+
+        try:
+            resolve_and_probe(llama_bin, role="server")
+        except FastAggError as exc:
+            _record_error(data, write_state, read_state, str(exc))
+            print(exc, file=sys.stderr)
+            wait_before_close(pause)
+            return 1
     try:
+        from fast_aggregation.runtime.portcheck import pick_free_port, require_free
+
+        # UI/API/RPC: жёсткая ранняя проверка, если порт задан явно и занят — понятная ошибка.
+        # LLM: автоподбор, если :18080 занят (например веб RAG-5060).
+        if explicit_dash is not None:
+            require_free("ui", int(explicit_dash), args.bind if args.bind not in {"", "0.0.0.0"} else "0.0.0.0")
+        if getattr(args, "api_port", None) is not None:
+            require_free("api", int(args.api_port), "127.0.0.1")
+        if explicit_rpc is not None:
+            require_free("rpc", int(explicit_rpc), args.bind if args.bind not in {"", "0.0.0.0"} else "0.0.0.0")
+        llm_auto = bool(getattr(args, "llm_port_auto", True))
+        if llm_auto:
+            free_llm = pick_free_port(engine_port, host="127.0.0.1", kind="llm")
+            if free_llm != engine_port:
+                logging.info("Порт LLM %s занят, выбран свободный %s", engine_port, free_llm)
+                print(f"Порт LLM {engine_port} занят, выбран {free_llm}", flush=True)
+            engine_port = free_llm
+            args.engine_port = engine_port
+        else:
+            require_free("llm", engine_port, "127.0.0.1")
         plan = plan_ports(
             dashboard=explicit_dash,
             api=getattr(args, "api_port", None),
@@ -610,7 +692,6 @@ def _run_coordinator(
     except FastAggError as exc:
         _record_error(data, write_state, read_state, str(exc))
         print(exc, file=sys.stderr)
-        print(f"Журнал: {log_path}", file=sys.stderr)
         wait_before_close(pause)
         return 1
     if plan.dashboard_port == args.engine_port:
@@ -693,6 +774,11 @@ def _run_coordinator(
     service.adapter_name = plan.adapter_name
     service.trusted_bundle = data / "trusted-bundle.pem"
     service.allow_download = bool(args.allow_download)
+    if llama_bin:
+        service.llama_bin_dir = llama_bin
+    service._port_notes = list(getattr(plan, "notes", ()) or [])
+    if engine_port != ENGINE_PORT:
+        service._port_notes = list(service._port_notes) + [f"Порт LLM: {engine_port}"]
     service.models_dir = models_dir
     service.models_dir.mkdir(parents=True, exist_ok=True)
     saved_dirs = saved.get("models_dirs") if isinstance(saved.get("models_dirs"), list) else []
@@ -736,12 +822,15 @@ def _run_coordinator(
             f"Дашборд: {dashboard_url}",
             f"OpenAI API: {dashboard_url}/v1",
             f"Совместимый API: http://{plan.api_bind}:{plan.api_port}",
+            f"LLM (llama-server): 127.0.0.1:{args.engine_port}",
             f"RPC: {plan.rpc_host}:{plan.rpc_port}",
             f"Для узлов: {advertise_url}",
             f"Сборка llama.cpp: {args.release}.",
             f"Журнал: {log_path}",
         ]
     )
+    if llama_bin:
+        lines.append(f"Бинарники llama.cpp: {llama_bin}")
     if code:
         from fast_aggregation.security.token import join_uri
 
@@ -1287,6 +1376,31 @@ def _runtime_fetch_target(system: str, backend: str, cuda_build: str, probe) -> 
     return "cuda", chosen
 
 
+def _linux_service(args: argparse.Namespace) -> int:
+    from fast_aggregation.cluster.linux_service import write_user_service
+    from fast_aggregation.paths import home_dir
+
+    data = Path(args.data_dir) if args.data_dir else home_dir()
+    data.mkdir(parents=True, exist_ok=True)
+    result = write_user_service(
+        data,
+        bind=str(args.bind or "127.0.0.1"),
+        ui_port=int(args.ui_port or 18090),
+        api_port=int(args.api_port or 11435),
+        llm_port=int(args.llm_port or ENGINE_PORT),
+        rpc_port=int(args.rpc_port or RPC_PORT),
+        node_port=int(args.node_port or NODE_HTTP_PORT),
+        llama_bin_dir=str(args.llama_bin_dir or "").strip() or None,
+        max_vram_gb=float(args.max_vram_gb or 0) or None,
+        unit_path=Path(args.unit_path) if args.unit_path else None,
+    )
+    print(result["unit"])
+    for name, path in (result.get("scripts") or {}).items():
+        print(f"{name}: {path}")
+    print(result["hint"])
+    return 0
+
+
 def _self_update() -> int:
     from fast_aggregation.recovery import internet_open
     from fast_aggregation.update import pull_and_install, source_root, subprocess_runner
@@ -1396,6 +1510,9 @@ def _build_node(
     service = NodeService(settings)
     if settings.max_vram_mb:
         service.set_max_vram_mb(settings.max_vram_mb)
+    llama_bin = str(getattr(args, "llama_bin_dir", "") or "").strip()
+    if llama_bin:
+        service.llama_bin_dir = llama_bin
     return service
 
 

@@ -42,9 +42,9 @@ VPN_MARKERS = (
 )
 # Несколько окон, затем эфемерный порт. 50000–50059 на этой машине уже исключены.
 DASHBOARD_RANGES: tuple[tuple[int, int], ...] = (
+    (18090, 18189),
     (47080, 47099),
     (47100, 47499),
-    (18090, 18189),
     (28080, 28179),
 )
 RPC_RANGES: tuple[tuple[int, int], ...] = (
@@ -396,7 +396,7 @@ def plan_ports(
             return None
         return value or None
 
-    dash_pref = dashboard or saved_port("port") or 47080
+    dash_pref = dashboard or saved_port("port") or 18090
     dash = choose_listening_port(
         dash_pref,
         host="0.0.0.0" if bind in {"", "0.0.0.0"} else node_host,

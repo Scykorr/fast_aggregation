@@ -211,6 +211,11 @@ def create_compat_app(
             "min_p": body.get("min_p"),
             "top_k": body.get("top_k"),
             "repeat_penalty": body.get("repeat_penalty"),
+            "repeat_last_n": body.get("repeat_last_n"),
+            "presence_penalty": body.get("presence_penalty"),
+            "frequency_penalty": body.get("frequency_penalty"),
+            "dry_multiplier": body.get("dry_multiplier"),
+            "seed": body.get("seed"),
             "reasoning_budget": body.get("reasoning_budget"),
         }
         decision = _thinking_decision(bridge, body)
@@ -242,9 +247,24 @@ def create_compat_app(
 
     @app.post("/v1/rerank")
     def rerank(body: dict):
+        service = getattr(bridge, "service", None)
+        token = None
+        if service is not None:
+            from fast_aggregation.cluster.livemonitor import get_monitor
+
+            token = get_monitor(service).begin(route="/v1/rerank", role="rerank")
         try:
-            return bridge.rerank(str(body.get("query") or ""), list(body.get("documents") or []), body.get("top_n"))
+            result = bridge.rerank(str(body.get("query") or ""), list(body.get("documents") or []), body.get("top_n"))
+            if token and service is not None:
+                from fast_aggregation.cluster.livemonitor import get_monitor
+
+                get_monitor(service).end(token, tokens=len(list(body.get("documents") or [])))
+            return result
         except CompatError as exc:
+            if token and service is not None:
+                from fast_aggregation.cluster.livemonitor import get_monitor
+
+                get_monitor(service).end(token)
             return JSONResponse({"error": exc.detail}, status_code=exc.status)
 
     return app
@@ -307,6 +327,8 @@ def _cap_predict(requested: int, ctx: int, prompt: str) -> int:
 
 
 def _generate(body: dict, gate: GenerationQueue, bridge: Any, *, chat: bool):
+    import time as _time
+
     phase = str(getattr(getattr(bridge, "service", None), "phase", "") or "")
     if phase in {"starting", "stopping"}:
         return JSONResponse(
@@ -316,20 +338,36 @@ def _generate(body: dict, gate: GenerationQueue, bridge: Any, *, chat: bool):
         )
     if not bridge.llm_ready():
         return JSONResponse({"error": "Основная модель кластера не запущена"}, status_code=503, headers={"Retry-After": "5"})
+    queued_at = _time.time()
     if not gate.acquire():
         return JSONResponse(
             {"error": "Очередь генерации заполнена"},
             status_code=429,
             headers={"Retry-After": RETRY_AFTER_SEC},
         )
+    monitor_token = None
     try:
-        from fast_aggregation.cluster.sampling import apply_sampling, sampling_payload
+        from fast_aggregation.cluster.sampling import apply_sampling, preset_values, sampling_payload, load_custom_presets
 
         service = getattr(bridge, "service", None)
+        if service is not None:
+            from fast_aggregation.cluster.livemonitor import get_monitor
+
+            monitor_token = get_monitor(service).begin(
+                route="/v1/chat/completions" if chat else "/v1/completions",
+                role="llm",
+                model=str(body.get("model") or ""),
+                queued_at=queued_at,
+            )
         profile = getattr(service, "_profile", None) or {}
         defaults = profile.get("sampling") if isinstance(profile.get("sampling"), dict) else {}
-        if str(profile.get("sampling_preset") or "client") != "client" or defaults:
-            body = apply_sampling(body, defaults)
+        preset_name = str(profile.get("sampling_preset") or "client")
+        if preset_name != "client" and not defaults:
+            customs = load_custom_presets(service.data_dir) if service is not None else {}
+            defaults = preset_values(preset_name, customs=customs)
+        override = bool(profile.get("sampling_override"))
+        if preset_name != "client" or defaults or override:
+            body = apply_sampling(body, defaults, override=override)
         options = _options(body)
         requested = options.get("num_ctx")
         effective, clamped = clamp_ctx(requested, bridge.cluster_ctx())
@@ -395,10 +433,21 @@ def _generate(body: dict, gate: GenerationQueue, bridge: Any, *, chat: bool):
             body_out["message"] = {"role": "assistant", "content": text}
         else:
             body_out[content_key] = text
+        if monitor_token and service is not None:
+            from fast_aggregation.cluster.livemonitor import get_monitor
+
+            get_monitor(service).end(monitor_token, tokens=max(1, len(text.split())))
+            monitor_token = None
         return JSONResponse(body_out, headers={"X-Fastagg-Effective-Ctx": str(effective)})
     except CompatError as exc:
         return JSONResponse({"error": exc.detail}, status_code=exc.status)
     finally:
+        if monitor_token:
+            service = getattr(bridge, "service", None)
+            if service is not None:
+                from fast_aggregation.cluster.livemonitor import get_monitor
+
+                get_monitor(service).end(monitor_token)
         gate.release()
 
 
@@ -413,10 +462,24 @@ def _embed(body: dict, bridge: Any, *, ollama: bool):
     spec = SUGGESTED_ROLES["embedding"]
     if len(texts) > int(spec["max_batch"]):
         return JSONResponse({"error": f"Пакет больше {spec['max_batch']}"}, status_code=400)
+    service = getattr(bridge, "service", None)
+    token = None
+    if service is not None:
+        from fast_aggregation.cluster.livemonitor import get_monitor
+
+        token = get_monitor(service).begin(route="/v1/embeddings", role="embedding")
     try:
         vectors = bridge.embed(texts)
     except CompatError as exc:
+        if token and service is not None:
+            from fast_aggregation.cluster.livemonitor import get_monitor
+
+            get_monitor(service).end(token)
         return JSONResponse({"error": exc.detail}, status_code=exc.status)
+    if token and service is not None:
+        from fast_aggregation.cluster.livemonitor import get_monitor
+
+        get_monitor(service).end(token, tokens=len(texts))
     identity = bridge.embedding_identity()
     if ollama:
         return {"model": identity["gguf"], "embedding_model_id": identity["embedding_model_id"], "embeddings": vectors, "dim": identity["dim"]}

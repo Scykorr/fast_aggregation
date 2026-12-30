@@ -314,6 +314,19 @@
           <p id="draft-warn" class="warn"></p>
           <button type="button" id="prepare-nodes" class="ghost">Подготовить узлы</button>
           <button type="button" id="stop-all" class="ghost">Остановить всё</button>
+          <p id="stop-all-status" class="muted"></p>
+          <label>Автовыгрузка по простою, минут<input id="idle-ttl" type="number" min="0" step="1" value="0" /></label>
+          <p class="muted">0 — выкл. После TTL модель выгружается; новый API-запрос поднимает её снова с проверкой свободной VRAM.</p>
+          <label>Имя RAG-профиля<input id="rag-profile-name" placeholder="мой RAG" /></label>
+          <button type="button" id="rag-profile-save" class="ghost">Сохранить RAG-профиль</button>
+          <label>RAG-профиль
+            <select id="rag-profile-pick"><option value="">— нет —</option></select>
+          </label>
+          <button type="button" id="rag-profile-apply" class="ghost">Применить RAG-профиль</button>
+          <button type="button" id="rag-profile-delete" class="ghost">Удалить RAG-профиль</button>
+          <p id="rag-profile-msg" class="muted"></p>
+          <button type="button" id="linux-service-btn" class="ghost">Сгенерировать Linux-сервис без sudo</button>
+          <p id="linux-service-msg" class="muted"></p>
           <button type="button" id="power-off" class="ghost">Выключить</button>
           <button type="button" id="catalog-btn" class="ghost">Каталог моделей</button>
           <button type="button" id="draft-compare" class="ghost">Сравнить с черновиком</button>
@@ -426,6 +439,11 @@
         <div id="monitor-feed" class="muted">Ждём снимок.</div>
       </section>
       <section>
+        <h2>Живые запросы API и VRAM</h2>
+        <div id="live-api" class="muted">Пока нет активных запросов.</div>
+        <div id="live-vram" class="muted"></div>
+      </section>
+      <section>
         <h2>Узлы</h2>
         <div id="monitor-nodes"></div>
       </section>
@@ -517,17 +535,37 @@
               <label>Пресет сэмплинга
                 <select id="sampling-preset">
                   <option value="client">По умолчанию / клиентский</option>
+                  <option value="balanced">Сбалансированный (Balanced)</option>
                   <option value="rag">Точный RAG</option>
                   <option value="analytics">Аналитика</option>
                   <option value="chat">Свободный чат</option>
                 </select>
               </label>
+              <label>Пользовательский пресет
+                <select id="custom-sampling-preset"><option value="">— нет —</option></select>
+              </label>
+              <label>Имя нового пресета<input id="custom-sampling-name" placeholder="мой пресет" /></label>
+              <button type="button" id="custom-sampling-save" class="ghost">Сохранить пресет</button>
+              <button type="button" id="custom-sampling-delete" class="ghost">Удалить пресет</button>
+              <label>Приоритет пресета агрегатора<input id="sampling-override" type="checkbox" /></label>
+              <p class="muted">Если включено, значения пресета принудительно переопределяют параметры из запроса клиента.</p>
               <label>Системная подсказка<textarea id="preset-system" rows="2"></textarea></label>
               <label>Температура<input id="preset-temperature" type="number" step="0.1" value="0.7" /></label>
               <label>top_p<input id="preset-top-p" type="number" step="0.05" value="0.9" /></label>
               <label>min_p<input id="preset-min-p" type="number" step="0.01" value="0.05" /></label>
               <label>top_k<input id="preset-top-k" type="number" value="40" /></label>
-              <label>repeat_penalty<input id="preset-repeat" type="number" step="0.05" value="1.05" /></label>
+              <label>repeat_penalty<input id="preset-repeat" type="number" step="0.01" value="1.05" /></label>
+              <details id="sampling-advanced">
+                <summary>Расширенные параметры сэмплинга</summary>
+                <label>repeat_last_n<input id="preset-repeat-last-n" type="number" step="1" value="64" /></label>
+                <p class="muted">0 — выкл, −1 — весь контекст.</p>
+                <label>presence_penalty<input id="preset-presence" type="number" step="0.05" value="0" /></label>
+                <label>frequency_penalty<input id="preset-frequency" type="number" step="0.05" value="0" /></label>
+                <label>dry_multiplier<input id="preset-dry" type="number" step="0.05" value="0" /></label>
+                <p class="muted">DRY-сэмплинг в llama.cpp. 0 — выкл.</p>
+                <label>seed<input id="preset-seed" type="number" step="1" value="-1" /></label>
+                <p class="muted">−1 — случайный, иначе фиксированное число.</p>
+              </details>
               <label>Макс. токенов<input id="preset-max" type="number" value="1024" /></label>
               <label>Контекст<input id="preset-ctx" type="number" value="4096" /></label>
               <button type="submit" class="ghost">Сохранить для этой модели</button>
@@ -655,6 +693,7 @@
         const bits = [];
         if (ports.dashboard) bits.push("дашборд " + ports.dashboard);
         if (ports.api) bits.push("API " + (ports.api_bind || "") + ":" + ports.api);
+        if (ports.engine || state.engine_port) bits.push("LLM " + (ports.engine || state.engine_port));
         if (ports.rpc) bits.push("RPC " + ports.rpc);
         if (state.adapter) bits.push("адаптер " + state.adapter);
         net.textContent = bits.join(" · ");
@@ -1196,6 +1235,29 @@
       const watch = state.watchdog && state.watchdog.banner;
       if (watch) bits.push(watch);
       feed.textContent = bits.filter(Boolean).join(" · ");
+      const liveApi = $("#live-api");
+      const liveVram = $("#live-vram");
+      const live = state.live || {};
+      if (liveApi) {
+        const active = live.active || [];
+        const queue = live.queue || {};
+        liveApi.innerHTML = [
+          "Активных запросов: " + (live.active_count || 0),
+          "очередь: " + (queue.waiting != null ? queue.waiting : (queue.active != null ? queue.active : "—")),
+          "ожидание: " + (live.queue_wait_avg_sec != null ? live.queue_wait_avg_sec + " с" : "—"),
+          "скорость: " + (live.tps_current != null ? live.tps_current + " ток/с" : (live.tps_avg != null ? "ср. " + live.tps_avg + " ток/с" : "—"))
+        ].join(" · ") + (active.length ? "<ul>" + active.map((row) => "<li>" + esc(row.route || "") + " / " + esc(row.role || "") + (row.tps != null ? " · " + row.tps + " ток/с" : "") + "</li>").join("") + "</ul>" : "");
+      }
+      if (liveVram) {
+        const vram = live.vram || {};
+        const roles = (vram.roles) || {};
+        const parts = Object.keys(roles).map((key) => {
+          const row = roles[key] || {};
+          return esc(row.label || key) + ": " + Math.round(row.used_mb || 0) + " МиБ" + (row.running ? " (работает)" : "");
+        });
+        const quota = vram.quota_mb != null ? Math.round(vram.quota_mb) + " МиБ квота" : "квота н/д";
+        liveVram.textContent = (parts.join(" · ") || "Нет данных по ролям") + " · занято " + Math.round(vram.used_mb || 0) + " МиБ · " + quota;
+      }
       if (nodesBox) {
         const rows = state.nodes || [];
         nodesBox.innerHTML = rows.length ? "<table><thead><tr><th>Машина</th><th>GPU</th><th>ОЗУ</th><th>Сеть</th></tr></thead><tbody>" + rows.map((node) => {
@@ -1288,6 +1350,19 @@
       if (profile.cache_type && $("#kv-cache")) $("#kv-cache").value = profile.cache_type;
       if (profile.think_mode && $("#think-mode")) $("#think-mode").value = profile.think_mode;
       if (profile.sampling_preset && $("#sampling-preset")) $("#sampling-preset").value = profile.sampling_preset;
+      if ($("#sampling-override") && typeof profile.sampling_override === "boolean") $("#sampling-override").checked = profile.sampling_override;
+      if (profile.idle_ttl_minutes != null && $("#idle-ttl")) $("#idle-ttl").value = String(profile.idle_ttl_minutes || 0);
+      const sampling = profile.sampling || {};
+      if ($("#preset-temperature") && sampling.temperature != null) $("#preset-temperature").value = sampling.temperature;
+      if ($("#preset-top-p") && sampling.top_p != null) $("#preset-top-p").value = sampling.top_p;
+      if ($("#preset-min-p") && sampling.min_p != null) $("#preset-min-p").value = sampling.min_p;
+      if ($("#preset-top-k") && sampling.top_k != null) $("#preset-top-k").value = sampling.top_k;
+      if ($("#preset-repeat") && sampling.repeat_penalty != null) $("#preset-repeat").value = sampling.repeat_penalty;
+      if ($("#preset-repeat-last-n") && sampling.repeat_last_n != null) $("#preset-repeat-last-n").value = sampling.repeat_last_n;
+      if ($("#preset-presence") && sampling.presence_penalty != null) $("#preset-presence").value = sampling.presence_penalty;
+      if ($("#preset-frequency") && sampling.frequency_penalty != null) $("#preset-frequency").value = sampling.frequency_penalty;
+      if ($("#preset-dry") && sampling.dry_multiplier != null) $("#preset-dry").value = sampling.dry_multiplier;
+      if ($("#preset-seed") && sampling.seed != null) $("#preset-seed").value = sampling.seed;
       if (profile.vram_reserve_gb != null && $("#vram-reserve")) $("#vram-reserve").value = String(profile.vram_reserve_gb);
       if ($("#prompt-cache") && typeof profile.prompt_cache === "boolean") $("#prompt-cache").checked = profile.prompt_cache;
       if (profile.think_budget != null && $("#think-budget")) $("#think-budget").value = profile.think_budget;
@@ -1319,16 +1394,23 @@
         disable_thinking: Boolean($("#no-think") && $("#no-think").checked) || (($("#think-mode") && $("#think-mode").value) === "выкл"),
         think_mode: ($("#think-mode") && $("#think-mode").value) || "выкл",
         sampling_preset: ($("#sampling-preset") && $("#sampling-preset").value) || "client",
+        sampling_override: Boolean($("#sampling-override") && $("#sampling-override").checked),
         sampling: {
           temperature: Number(($("#preset-temperature") && $("#preset-temperature").value) || 0.7),
           top_p: Number(($("#preset-top-p") && $("#preset-top-p").value) || 0.9),
           min_p: Number(($("#preset-min-p") && $("#preset-min-p").value) || 0.05),
           top_k: Number(($("#preset-top-k") && $("#preset-top-k").value) || 40),
-          repeat_penalty: Number(($("#preset-repeat") && $("#preset-repeat").value) || 1.05)
+          repeat_penalty: Number(($("#preset-repeat") && $("#preset-repeat").value) || 1.05),
+          repeat_last_n: Number(($("#preset-repeat-last-n") && $("#preset-repeat-last-n").value) || 64),
+          presence_penalty: Number(($("#preset-presence") && $("#preset-presence").value) || 0),
+          frequency_penalty: Number(($("#preset-frequency") && $("#preset-frequency").value) || 0),
+          dry_multiplier: Number(($("#preset-dry") && $("#preset-dry").value) || 0),
+          seed: Number(($("#preset-seed") && $("#preset-seed").value) || -1)
         },
         think_budget: Number(($("#think-budget") && $("#think-budget").value) || 0),
         prompt_cache: !($("#prompt-cache") && !$("#prompt-cache").checked),
         vram_reserve_gb: Number(($("#vram-reserve") && $("#vram-reserve").value) || 0),
+        idle_ttl_minutes: Number(($("#idle-ttl") && $("#idle-ttl").value) || 0),
         loras: Array.from(document.querySelectorAll("[data-lora]:checked")).map((item) => ({path: item.getAttribute("data-lora"), scale: Number(item.getAttribute("data-scale") || 1)}))
       };
     }
@@ -1347,15 +1429,30 @@
       const stopAll = $("#stop-all");
       if (stopAll) stopAll.onclick = async () => {
         if (!confirm("Остановить модель и роли на всех узлах? Видеокарты освободятся, координатор останется.")) return;
-        await fetch("/api/cluster/stop", {method: "POST"});
-        window.__modelError = "";
-        const fileMsg = $("#file-msg");
-        if (fileMsg) fileMsg.textContent = "";
-        const banner = $("#request-error");
-        if (banner) banner.textContent = "";
-        const job = $("#model-job");
-        if (job) job.textContent = "";
-        refresh();
+        const status = $("#stop-all-status");
+        stopAll.disabled = true;
+        const old = stopAll.textContent;
+        stopAll.textContent = "Останавливаем…";
+        if (status) status.textContent = "Останавливаем процессы и освобождаем VRAM…";
+        try {
+          const response = await fetch("/api/cluster/stop", {method: "POST"});
+          const data = await response.json().catch(() => ({}));
+          const report = (data && data.stop_report) || {};
+          if (status) status.textContent = report.detail || "Остановка завершена.";
+          window.__modelError = "";
+          const fileMsg = $("#file-msg");
+          if (fileMsg) fileMsg.textContent = report.detail || "";
+          const banner = $("#request-error");
+          if (banner) banner.textContent = "";
+          const job = $("#model-job");
+          if (job) job.textContent = report.detail || "";
+        } catch (err) {
+          if (status) status.textContent = "Остановка не завершилась: " + (err && err.message ? err.message : "нет ответа");
+        } finally {
+          stopAll.disabled = false;
+          stopAll.textContent = old || "Остановить всё";
+          refresh();
+        }
       };
       const power = $("#power-off");
       if (power) power.onclick = async () => {
@@ -1415,6 +1512,11 @@
       const place = ($("#placement") && $("#placement").value) || "auto";
       const integ = await fetch("/api/integration");
       if (integ.ok && typeof renderIntegration === "function") renderIntegration(await integ.json());
+      fillCustomSamplingPresets(state.sampling_presets || {});
+      fillRagProfiles(state.rag_profiles || {});
+      if (state.stop_report && state.stop_report.detail && $("#stop-all-status")) {
+        $("#stop-all-status").textContent = state.stop_report.detail;
+      }
       const files = await fetch(`/api/models?ctx=${ctx}&allow_cpu=${allow}&moe=${moe}&place=${encodeURIComponent(place)}&cache=${encodeURIComponent(cache)}`);
       if (!files.ok) {
         showFetchError("#models-error", files, await files.json().catch(() => ({})));
@@ -2690,21 +2792,127 @@
       await fetch("/api/models/copy", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({path: button.getAttribute("data-copy")})});
       refresh();
     });
+    function applySamplingValues(chosen) {
+      if (!chosen) return;
+      if (chosen.temperature != null && $("#preset-temperature")) $("#preset-temperature").value = chosen.temperature;
+      if (chosen.top_p != null && $("#preset-top-p")) $("#preset-top-p").value = chosen.top_p;
+      if (chosen.min_p != null && $("#preset-min-p")) $("#preset-min-p").value = chosen.min_p;
+      if (chosen.top_k != null && $("#preset-top-k")) $("#preset-top-k").value = chosen.top_k;
+      if (chosen.repeat_penalty != null && $("#preset-repeat")) $("#preset-repeat").value = chosen.repeat_penalty;
+      if (chosen.repeat_last_n != null && $("#preset-repeat-last-n")) $("#preset-repeat-last-n").value = chosen.repeat_last_n;
+      if (chosen.presence_penalty != null && $("#preset-presence")) $("#preset-presence").value = chosen.presence_penalty;
+      if (chosen.frequency_penalty != null && $("#preset-frequency")) $("#preset-frequency").value = chosen.frequency_penalty;
+      if (chosen.dry_multiplier != null && $("#preset-dry")) $("#preset-dry").value = chosen.dry_multiplier;
+      if (chosen.seed != null && $("#preset-seed")) $("#preset-seed").value = chosen.seed;
+    }
+    function fillCustomSamplingPresets(presets) {
+      const select = $("#custom-sampling-preset");
+      if (!select) return;
+      const current = select.value;
+      const custom = (presets && presets.custom) || {};
+      select.innerHTML = '<option value="">— нет —</option>' + Object.keys(custom).map((name) => `<option value="${esc(name)}">${esc(name)}</option>`).join("");
+      if (current && custom[current]) select.value = current;
+    }
+    function fillRagProfiles(profiles) {
+      const select = $("#rag-profile-pick");
+      if (!select) return;
+      const current = select.value;
+      const rows = (profiles && profiles.profiles) || profiles || {};
+      select.innerHTML = '<option value="">— нет —</option>' + Object.keys(rows).map((name) => `<option value="${esc(name)}">${esc(name)}</option>`).join("");
+      if (current && rows[current]) select.value = current;
+    }
     const samplingPreset = $("#sampling-preset");
     if (samplingPreset) samplingPreset.onchange = () => {
       const presets = {
-        rag: {temperature: 0.1, top_p: 0.8, min_p: 0.05, top_k: 20, repeat_penalty: 1.05},
-        analytics: {temperature: 0.3, top_p: 0.9, min_p: 0.05, top_k: 40, repeat_penalty: 1.1},
-        chat: {temperature: 0.8, top_p: 0.95, min_p: 0.02, top_k: 40, repeat_penalty: 1.05}
+        balanced: {temperature: 0.5, top_p: 0.9, min_p: 0.05, top_k: 40, repeat_penalty: 1.04, repeat_last_n: 64},
+        rag: {temperature: 0.1, top_p: 0.8, min_p: 0.05, top_k: 20, repeat_penalty: 1.05, repeat_last_n: 64},
+        analytics: {temperature: 0.3, top_p: 0.9, min_p: 0.05, top_k: 40, repeat_penalty: 1.1, repeat_last_n: 64},
+        chat: {temperature: 0.8, top_p: 0.95, min_p: 0.02, top_k: 40, repeat_penalty: 1.05, repeat_last_n: 64}
       };
-      const chosen = presets[samplingPreset.value];
-      if (!chosen) return;
-      $("#preset-temperature").value = chosen.temperature;
-      $("#preset-top-p").value = chosen.top_p;
-      if ($("#preset-min-p")) $("#preset-min-p").value = chosen.min_p;
-      if ($("#preset-top-k")) $("#preset-top-k").value = chosen.top_k;
-      if ($("#preset-repeat")) $("#preset-repeat").value = chosen.repeat_penalty;
+      applySamplingValues(presets[samplingPreset.value]);
+      saveProfile();
     };
+    const customSamplingPick = $("#custom-sampling-preset");
+    if (customSamplingPick) customSamplingPick.onchange = () => {
+      const name = customSamplingPick.value;
+      const custom = ((state.sampling_presets || {}).custom) || {};
+      if (name && custom[name]) {
+        if (samplingPreset) samplingPreset.value = name;
+        applySamplingValues(custom[name]);
+        saveProfile();
+      }
+    };
+    const customSamplingSave = $("#custom-sampling-save");
+    if (customSamplingSave) customSamplingSave.onclick = async () => {
+      const name = (($("#custom-sampling-name") && $("#custom-sampling-name").value) || "").trim();
+      if (!name) return;
+      const values = (currentProfile().sampling) || {};
+      const response = await fetch("/api/sampling/presets", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name, values})});
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) { alert(data.detail || "Не удалось сохранить пресет"); return; }
+      fillCustomSamplingPresets({custom: data.custom || {}});
+      if (customSamplingPick) customSamplingPick.value = name;
+      if (samplingPreset) samplingPreset.value = name;
+      saveProfile();
+    };
+    const customSamplingDelete = $("#custom-sampling-delete");
+    if (customSamplingDelete) customSamplingDelete.onclick = async () => {
+      const name = (customSamplingPick && customSamplingPick.value) || (($("#custom-sampling-name") && $("#custom-sampling-name").value) || "").trim();
+      if (!name) return;
+      await fetch("/api/sampling/presets/" + encodeURIComponent(name), {method: "DELETE"});
+      refresh();
+    };
+    const ragSave = $("#rag-profile-save");
+    if (ragSave) ragSave.onclick = async () => {
+      const name = (($("#rag-profile-name") && $("#rag-profile-name").value) || "").trim();
+      const box = $("#rag-profile-msg");
+      if (!name) { if (box) box.textContent = "Укажите имя RAG-профиля"; return; }
+      const profile = currentProfile();
+      const payload = {
+        name,
+        profile: {
+          llm: {model_path: profile.model_path || (state.profile || {}).model_path || "", ctx_size: profile.ctx_size, cache_type: profile.cache_type, allow_cpu: profile.allow_cpu},
+          embedding: ((state.roles || {}).embedding) || {},
+          rerank: ((state.roles || {}).rerank) || {},
+          sampling_preset: profile.sampling_preset,
+          sampling: profile.sampling,
+          ctx_size: profile.ctx_size,
+          cache_type: profile.cache_type
+        }
+      };
+      const response = await fetch("/api/rag-profiles", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)});
+      const data = await response.json().catch(() => ({}));
+      if (box) box.textContent = response.ok ? "RAG-профиль сохранён" : (data.detail || "Не удалось сохранить");
+      if (response.ok) fillRagProfiles({profiles: data.profiles || {}});
+    };
+    const ragApply = $("#rag-profile-apply");
+    if (ragApply) ragApply.onclick = async () => {
+      const name = ($("#rag-profile-pick") && $("#rag-profile-pick").value) || (($("#rag-profile-name") && $("#rag-profile-name").value) || "").trim();
+      const box = $("#rag-profile-msg");
+      if (!name) { if (box) box.textContent = "Выберите RAG-профиль"; return; }
+      if (box) box.textContent = "Проверяем VRAM и поднимаем роли…";
+      const response = await fetch("/api/rag-profiles/apply", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name, start: true})});
+      const data = await response.json().catch(() => ({}));
+      if (box) box.textContent = response.ok ? (data.detail || "RAG-профиль применён") : (data.detail || "Не удалось применить");
+      refresh();
+    };
+    const ragDelete = $("#rag-profile-delete");
+    if (ragDelete) ragDelete.onclick = async () => {
+      const name = ($("#rag-profile-pick") && $("#rag-profile-pick").value) || "";
+      if (!name) return;
+      await fetch("/api/rag-profiles/" + encodeURIComponent(name), {method: "DELETE"});
+      refresh();
+    };
+    const linuxBtn = $("#linux-service-btn");
+    if (linuxBtn) linuxBtn.onclick = async () => {
+      const box = $("#linux-service-msg");
+      if (box) box.textContent = "Генерирую unit и скрипты…";
+      const response = await fetch("/api/linux-service", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+      const data = await response.json().catch(() => ({}));
+      if (box) box.textContent = response.ok ? (data.hint || data.unit || "Готово") : (data.detail || "Не удалось создать сервис");
+    };
+    if ($("#idle-ttl")) $("#idle-ttl").addEventListener("change", () => saveProfile());
+    if ($("#sampling-override")) $("#sampling-override").addEventListener("change", () => saveProfile());
     const adviseBtn = $("#advise-btn");
     if (adviseBtn) adviseBtn.onclick = async () => {
       const box = $("#advise-box");

@@ -14,6 +14,7 @@ from fast_aggregation.resources.command import SubprocessRunner
 from fast_aggregation.resources.parsers import (
     apply_vulkan_memory,
     merge_gpu_lists,
+    parse_amd_smi_vram,
     parse_cpu_name_text,
     parse_macos_displays,
     parse_nvidia_smi,
@@ -48,6 +49,8 @@ class RawOutputs:
     vulkan_full: str = ""
     vulkaninfo_present: bool = False
     rocm_present: bool = False
+    amd_smi_present: bool = False
+    amd_gpus: list[GpuDevice] = field(default_factory=list)
     sysfs_gpus: list[GpuDevice] = field(default_factory=list)
     macos_gpus: list[GpuDevice] = field(default_factory=list)
     nvml_gpus: list[GpuDevice] = field(default_factory=list)
@@ -189,6 +192,24 @@ def collect_outputs(
             raw.macos_gpus = parse_macos_displays(profile.stdout)
 
     raw.rocm_present = runner.which("rocm-smi")
+    raw.amd_smi_present = bool(runner.which("amd-smi"))
+    if system == "Linux":
+        for binary, args in (
+            ("amd-smi", ["amd-smi", "static", "--vram", "--json"]),
+            ("amd-smi", ["amd-smi", "monitor", "--vram", "--json"]),
+            ("rocm-smi", ["rocm-smi", "--showmeminfo", "vram"]),
+        ):
+            if not runner.which(binary):
+                continue
+            completed = runner.run(_resolved(runner, args), timeout=12)
+            if not (completed.ok or completed.stdout):
+                continue
+            parsed = parse_amd_smi_vram(completed.stdout or "")
+            if parsed:
+                raw.amd_gpus = parsed
+                if binary == "rocm-smi":
+                    raw.rocm_present = True
+                break
     raw.vulkaninfo_present = runner.which("vulkaninfo")
     if raw.vulkaninfo_present:
         summary = runner.run(["vulkaninfo", "--summary"], timeout=12)
@@ -219,7 +240,7 @@ def assemble_resources(
         nvidia_gpus = list(raw.nvml_gpus)
     win32_gpus = parse_win32_video_controllers(raw.powershell) if system == "Windows" else []
     vulkan_gpus = parse_vulkan_summary(raw.vulkan_summary)
-    gpus = merge_gpu_lists(nvidia_gpus, raw.macos_gpus, raw.sysfs_gpus, win32_gpus, vulkan_gpus)
+    gpus = merge_gpu_lists(nvidia_gpus, raw.amd_gpus, raw.macos_gpus, raw.sysfs_gpus, win32_gpus, vulkan_gpus)
     if raw.vulkan_full:
         apply_vulkan_memory(gpus, parse_vulkan_memory(raw.vulkan_full))
     backends = _backends(

@@ -618,6 +618,9 @@ def save_power_settings(data_dir: Path, payload: dict) -> dict:
 
 def tick_idle(service, now: float | None = None) -> str:
     settings = power_settings(service.data_dir)
+    profile = getattr(service, "_profile", None) or {}
+    profile_ttl = int(profile.get("idle_ttl_minutes") or 0)
+    idle_minutes = profile_ttl if profile_ttl > 0 else int(settings["idle_minutes"] or 0)
     moment = time.localtime(now if now is not None else time.time())
     stamp = now if now is not None else time.time()
     night = in_night(moment, settings["night_from"], settings["night_to"])
@@ -625,12 +628,12 @@ def tick_idle(service, now: float | None = None) -> str:
     if last is None:
         last = stamp
     idle_for = stamp - float(last)
-    should = night or (settings["idle_minutes"] > 0 and idle_for >= settings["idle_minutes"] * 60 and service.phase == "running")
+    should = night or (idle_minutes > 0 and idle_for >= idle_minutes * 60 and service.phase == "running")
     if should and service.phase == "running" and service._launch:
         service._idle_hold = dict(service._launch)
         service.stop_cluster(keep_launch=True)
         service._launch = dict(service._idle_hold)
-        reason = "Ночной режим выгрузил модель." if night else f"Простой дольше {settings['idle_minutes']} мин, модель выгружена."
+        reason = "Ночной режим выгрузил модель." if night else f"Простой дольше {idle_minutes} мин, модель выгружена."
         append_audit(service.data_dir, "model", reason)
         return reason
     if settings["power_limit_w"] > 0:

@@ -1149,6 +1149,53 @@ def create_coordinator_app(
     def stop_cluster() -> dict:
         return service.stop_cluster(reason="Остановить всё", actor="пользователь")
 
+    @app.get("/api/sampling/presets")
+    def sampling_presets() -> dict:
+        return service.sampling_presets_view()
+
+    @app.post("/api/sampling/presets")
+    def save_sampling_preset(body: dict) -> dict:
+        try:
+            return service.save_sampling_preset(str((body or {}).get("name") or ""), (body or {}).get("values") or body or {})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/sampling/presets/{name}")
+    def delete_sampling_preset(name: str) -> dict:
+        return service.delete_sampling_preset(name)
+
+    @app.get("/api/rag-profiles")
+    def rag_profiles() -> dict:
+        return service.rag_profiles_view()
+
+    @app.post("/api/rag-profiles")
+    def save_rag_profile(body: dict) -> dict:
+        try:
+            return service.save_rag_profile(str((body or {}).get("name") or ""), (body or {}).get("profile") or body or {})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/rag-profiles/apply")
+    def apply_rag_profile(body: dict) -> dict:
+        try:
+            return service.apply_rag_profile(str((body or {}).get("name") or ""), start=bool((body or {}).get("start", True)))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FastAggError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.delete("/api/rag-profiles/{name}")
+    def delete_rag_profile(name: str) -> dict:
+        return service.delete_rag_profile(name)
+
+    @app.post("/api/linux-service")
+    def linux_service(body: dict | None = None) -> dict:
+        return service.install_linux_service(body or {})
+
+    @app.get("/api/live")
+    def live_monitor() -> dict:
+        return service.live_monitor_view()
+
     @app.post("/api/cluster/shutdown")
     def shutdown_cluster() -> dict:
         return service.shutdown_coordinator()
@@ -1315,6 +1362,13 @@ def create_coordinator_app(
             hold = dict(service._idle_hold)
             service._idle_hold = None
             try:
+                if hasattr(service, "_watchdog_vram_ok") and not service._watchdog_vram_ok():
+                    service._idle_hold = hold
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Недостаточно свободной VRAM в пределах квоты, чтобы снова поднять модель после простоя. Освободите память соседней нагрузки и повторите запрос.",
+                    )
+                service._role_banner = "Поднимаем модель после простоя…"
                 service.start_cluster(
                     model_path=hold.get("model_path"),
                     hf_repo=hold.get("hf_repo"),
@@ -1334,6 +1388,8 @@ def create_coordinator_app(
                     moe=hold.get("moe"),
                     tune=bool(hold.get("tune")),
                 )
+            except HTTPException:
+                raise
             except FastAggError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
         if service.phase != "running" and chosen_port is None:

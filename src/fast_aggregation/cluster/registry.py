@@ -298,6 +298,17 @@ class NodeRegistry:
                 current.last_seen = moment
             return self._dedupe_locked(current)
 
+    def touch(self, node_id: str, now: float | None = None) -> bool:
+        """Освежить last_seen без опроса. Для собственного узла координатора после сна."""
+
+        moment = time.time() if now is None else now
+        with self._lock:
+            current = self._nodes.get(node_id)
+            if current is None:
+                return False
+            current.last_seen = moment
+            return True
+
     def mark_error(self, node_id: str, message: str) -> None:
         with self._lock:
             current = self._nodes.get(node_id)

@@ -200,9 +200,57 @@ class CoordinatorService:
         if own:
             self.registry.mark_error(own, "")
 
+    def refresh_local_node(self, *, deep: bool = False) -> None:
+        """Освежить собственный узел без долгого опроса.
+
+        После сна/смены Wi‑Fi ``last_seen`` мог протухнуть по TTL, и планировщик
+        ошибочно писал «Узел … не в сети и пропущен». Лёгкий touch + кэш ресурсов
+        достаточно, чтобы живой локальный узел снова участвовал в плане.
+        """
+
+        if self.node is None:
+            return
+        if deep:
+            self.publish_local()
+            return
+        settings = self.node.settings
+        own = str(getattr(settings, "node_id", "") or "")
+        if not own:
+            return
+        host = str(
+            getattr(settings, "advertise_host", None)
+            or getattr(self, "public_host", "")
+            or ""
+        )
+        resources = getattr(self.node, "resources", None)
+        tracked = self.registry.get(own)
+        if tracked is None and callable(getattr(self.node, "describe", None)):
+            # Ещё нет записи — один раз зарегистрировать через describe.
+            self.publish_local()
+            return
+        self.registry.upsert_details(
+            own,
+            name=str(getattr(settings, "name", None) or (tracked.name if tracked else own) or own),
+            host=host or (tracked.host if tracked else "") or "127.0.0.1",
+            http_port=int(getattr(settings, "http_port", 0) or (tracked.http_port if tracked else 0) or 0),
+            rpc_port=int(getattr(settings, "rpc_port", 0) or (tracked.rpc_port if tracked else 0) or 0),
+            resources=resources if resources is not None else (tracked.resources if tracked else None),
+            preferred_backend=str(
+                getattr(settings, "preferred_backend", None)
+                or (tracked.preferred_backend if tracked else None)
+                or "auto"
+            ),
+            max_vram_mb=getattr(settings, "max_vram_mb", None),
+            set_max_vram=getattr(settings, "max_vram_mb", None) is not None,
+            seen=True,
+        )
+        self.registry.touch(own)
+        self.registry.mark_error(own, "")
+
     def listed_nodes(self) -> list[dict]:
         from fast_aggregation.cluster.rollout import collapse_nodes
 
+        self.refresh_local_node()
         own = self.node.settings.node_id if self.node is not None else ""
         rows = collapse_nodes(self.registry.public_nodes(), own, str(getattr(self, "public_host", "") or ""))
         for row in rows:
@@ -212,6 +260,8 @@ class CoordinatorService:
                 row["bandwidth_at"] = seen[node_id]
             if own and str(row.get("node_id") or "") == own:
                 row["local"] = True
+                row["online"] = True
+                row["availability"] = "ok" if (row.get("rpc") or {}).get("running") else "starting"
                 rpc = row.get("rpc") if isinstance(row.get("rpc"), dict) else {}
                 if not rpc.get("running"):
                     row["availability"] = "starting"
@@ -308,6 +358,7 @@ class CoordinatorService:
             raise FastAggError("Узел не найден")
 
     def preview_plan(self, *, allow_cpu: bool, reserve_mb: int, need_mb: float | None = None) -> PlacementPlan:
+        self.refresh_local_node()
         nodes = self._nodes_after_aux()
         notes = getattr(self, "_net_notes", {}) or {}
         for node in nodes:
@@ -1564,8 +1615,71 @@ class CoordinatorService:
         if self._work_busy():
             self._defer_model_change()
             return
+        if not self._watchdog_vram_ok():
+            stamp = time.strftime("%H:%M:%S")
+            text = f"{stamp} Перезапуск отложен: недостаточно свободной VRAM в пределах квоты (защита от OOM-цикла)."
+            self._watch_banner = text
+            history = list(getattr(self, "_watch_history", []) or [])
+            history.append({"text": text, "attempt": attempt, "at": stamp, "oom_guard": True})
+            self._watch_history = history[-20:]
+            return
         launch = dict(self._launch)
         self._spawn("llm-restart", lambda: self._restart_llm(launch, reason="llama-server остановился"))
+
+    def _watchdog_vram_ok(self) -> bool:
+        """Перед автоперезапуском сверить свободную VRAM с оценкой нужды модели."""
+
+        launch = getattr(self, "_launch", None) or {}
+        need = float(getattr(self, "_running_gpu_mb", 0) or 0)
+        if need <= 0 and launch.get("model_path"):
+            try:
+                need = float(self.estimate_role_vram_mb("llm", str(launch.get("model_path")), ctx_size=int(launch.get("ctx_size") or 4096), cache_type=str(launch.get("cache_type") or "f16")) or 0)
+            except Exception:
+                need = 0
+        free = self._remote_vram_free()
+        if free is None:
+            return True
+        quota = self.effective_cluster_vram_mb()
+        budget = float(free)
+        if quota is not None:
+            budget = min(budget, float(quota))
+        if need <= 0:
+            return budget > 256
+        return budget + 64 >= need
+
+    def effective_cluster_vram_mb(self) -> float | None:
+        try:
+            from fast_aggregation.cluster.vramquota import effective_vram_mb
+
+            total = 0.0
+            for node in self.listed_nodes():
+                resources = node.get("resources") or {}
+                node_free = 0.0
+                for gpu in resources.get("gpus") or []:
+                    node_free += float(gpu.get("vram_free_mb") or 0)
+                total += float(
+                    effective_vram_mb(
+                        node_free,
+                        local_cap_mb=node.get("max_vram_mb"),
+                        coordinator_cap_mb=(node.get("limits") or {}).get("memory_cap_mb") if isinstance(node.get("limits"), dict) else None,
+                    )
+                    or node_free
+                )
+            return total
+        except Exception:
+            return None
+
+    def estimate_role_vram_mb(self, role: str, model_path: str, *, ctx_size: int = 4096, cache_type: str = "f16") -> float:
+        from fast_aggregation.cluster.fit import estimate_need
+
+        try:
+            need = estimate_need(str(model_path), ctx_size=int(ctx_size or 4096), parallel=1, cache=str(cache_type or "f16"))
+            return float(getattr(need, "total_mb", 0) or 0)
+        except Exception:
+            path = Path(model_path)
+            if path.is_file():
+                return max(256.0, path.stat().st_size / (1024 * 1024))
+            return 0.0
 
     def _remote_nodes_offline(self) -> bool:
         own = self.node.settings.node_id if self.node is not None else ""
@@ -3854,6 +3968,10 @@ class CoordinatorService:
     def _pid_is_our_llama(self, pid: int) -> bool:
         if not pid_alive(int(pid)):
             return False
+        from fast_aggregation.cluster.pidregistry import owned_entry
+
+        if owned_entry(self.data_dir, int(pid)) is not None:
+            return True
         try:
             import psutil
 
@@ -3863,6 +3981,9 @@ class CoordinatorService:
                 return False
             exe = Path(live.exe() or "")
             roots = [self.data_dir / "runtimes"]
+            bin_dir = getattr(self, "llama_bin_dir", None)
+            if bin_dir:
+                roots.append(Path(bin_dir))
             node_data = getattr(getattr(self.node, "settings", None), "data_dir", None) if self.node is not None else None
             if node_data:
                 roots.append(Path(node_data) / "runtimes")
@@ -3882,9 +4003,47 @@ class CoordinatorService:
             time.sleep(0.2)
 
     def stop_cluster(self, *, keep_launch: bool = False, keep_aux: bool = False, reason: str = "", actor: str = "") -> dict:
+        before_free = self._remote_vram_free()
         with self._lock:
             self._stop_unlocked(keep_launch=keep_launch, keep_aux=keep_aux, reason=reason, actor=actor)
-            return self.state()
+            from fast_aggregation.cluster.pidregistry import stop_owned
+
+            pid_report = stop_owned(self.data_dir, kill=kill_process_tree)
+            after_free = self._remote_vram_free()
+            freed = None
+            if before_free is not None and after_free is not None:
+                freed = max(0, int(after_free) - int(before_free))
+            report = {
+                "stopped_count": int(pid_report.get("stopped_count") or 0),
+                "already_dead_count": int(pid_report.get("already_dead_count") or 0),
+                "skipped_count": int(pid_report.get("skipped_count") or 0),
+                "error_count": int(pid_report.get("error_count") or 0),
+                "stopped": pid_report.get("stopped") or [],
+                "already_dead": pid_report.get("already_dead") or [],
+                "skipped": pid_report.get("skipped") or [],
+                "errors": pid_report.get("errors") or [],
+                "vram_freed_mb": freed,
+                "detail": self._stop_report_text(pid_report, freed),
+            }
+            self._last_stop_report = report
+            state = self.state()
+            state["stop_report"] = report
+            return state
+
+    def _stop_report_text(self, pid_report: dict, freed_mb: int | None) -> str:
+        parts = [
+            f"Остановлено процессов: {int(pid_report.get('stopped_count') or 0)}",
+            f"уже не работало: {int(pid_report.get('already_dead_count') or 0)}",
+        ]
+        if freed_mb is not None:
+            parts.append(f"освобождено VRAM ≈ {freed_mb} МиБ")
+        skipped = int(pid_report.get("skipped_count") or 0)
+        errors = int(pid_report.get("error_count") or 0)
+        if skipped:
+            parts.append(f"пропущено чужих: {skipped}")
+        if errors:
+            parts.append(f"ошибок: {errors}")
+        return "; ".join(parts)
 
     def _stop_unlocked(self, *, keep_launch: bool = False, keep_aux: bool = False, reason: str = "", actor: str = "") -> None:
         self._user_stop = True
@@ -3961,6 +4120,10 @@ class CoordinatorService:
             "cluster_update": self.cluster_update_view(),
             "cluster_panel": self.cluster_panel(),
             "watchdog": self.watchdog_view(),
+            "live": self.live_monitor_view(),
+            "stop_report": getattr(self, "_last_stop_report", None),
+            "sampling_presets": self.sampling_presets_view(),
+            "rag_profiles": self.rag_profiles_view(),
             "crashes": self.crash_view(),
             "hardware_bench": getattr(self, "_hardware_bench", None) or {"status": "idle"},
             "bench_history": self.bench_history_view(),
@@ -4175,9 +4338,11 @@ class CoordinatorService:
             "think_mode": str(saved.get("think_mode") or ("выкл" if saved.get("disable_thinking") else "выкл")),
             "sampling_preset": saved.get("sampling_preset") or "client",
             "sampling": saved.get("sampling") if isinstance(saved.get("sampling"), dict) else {},
+            "sampling_override": bool(saved.get("sampling_override")),
             "think_budget": int(saved.get("think_budget") or 0),
             "prompt_cache": bool(saved.get("prompt_cache")) if "prompt_cache" in saved else True,
             "vram_reserve_gb": float(saved.get("vram_reserve_gb") or 0),
+            "idle_ttl_minutes": int(saved.get("idle_ttl_minutes") if "idle_ttl_minutes" in saved else (saved.get("idle_minutes") or 0) or 0),
             "loras": saved.get("loras") if isinstance(saved.get("loras"), list) else [],
             "nodes": [str(item) for item in (saved.get("nodes") or []) if item],
             "autostart": bool(getattr(self, "_autostart", True)),
@@ -4203,9 +4368,11 @@ class CoordinatorService:
             "think_mode",
             "sampling_preset",
             "sampling",
+            "sampling_override",
             "think_budget",
             "prompt_cache",
             "vram_reserve_gb",
+            "idle_ttl_minutes",
             "loras",
         }
         for key in allowed:
@@ -4223,6 +4390,74 @@ class CoordinatorService:
 
     def set_profile_moe(self, moe: bool) -> dict:
         return self.set_profile({"moe": bool(moe)})
+
+    def live_monitor_view(self) -> dict:
+        from fast_aggregation.cluster.livemonitor import get_monitor, vram_by_role
+
+        queue = {}
+        try:
+            queue = self.generation_queue().snapshot()
+        except Exception:
+            queue = {}
+        return get_monitor(self).snapshot(vram=vram_by_role(self), queue=queue)
+
+    def sampling_presets_view(self) -> dict:
+        from fast_aggregation.cluster.sampling import list_presets, load_custom_presets
+
+        return {
+            "builtin": list_presets(None),
+            "custom": load_custom_presets(self.data_dir),
+            "all": list_presets(self.data_dir),
+        }
+
+    def save_sampling_preset(self, name: str, values: dict) -> dict:
+        from fast_aggregation.cluster.sampling import save_custom_preset
+
+        custom = save_custom_preset(self.data_dir, name, values or {})
+        return {"custom": custom, "all": self.sampling_presets_view()["all"]}
+
+    def delete_sampling_preset(self, name: str) -> dict:
+        from fast_aggregation.cluster.sampling import delete_custom_preset
+
+        custom = delete_custom_preset(self.data_dir, name)
+        return {"custom": custom, "all": self.sampling_presets_view()["all"]}
+
+    def rag_profiles_view(self) -> dict:
+        from fast_aggregation.cluster.rag_profile import load_profiles
+
+        return {"profiles": load_profiles(self.data_dir)}
+
+    def save_rag_profile(self, name: str, profile: dict) -> dict:
+        from fast_aggregation.cluster.rag_profile import save_profile
+
+        saved = save_profile(self.data_dir, name, profile or {})
+        return {"name": name, "profile": saved, "profiles": self.rag_profiles_view()["profiles"]}
+
+    def delete_rag_profile(self, name: str) -> dict:
+        from fast_aggregation.cluster.rag_profile import delete_profile
+
+        profiles = delete_profile(self.data_dir, name)
+        return {"profiles": profiles}
+
+    def apply_rag_profile(self, name: str, *, start: bool = True) -> dict:
+        from fast_aggregation.cluster.rag_profile import apply_profile
+
+        return apply_profile(self, name, start=start)
+
+    def install_linux_service(self, payload: dict | None = None) -> dict:
+        from fast_aggregation.cluster.linux_service import write_user_service
+
+        body = payload if isinstance(payload, dict) else {}
+        return write_user_service(
+            self.data_dir,
+            bind=str(body.get("bind") or "127.0.0.1"),
+            ui_port=int(body["ui_port"]) if body.get("ui_port") else int(getattr(self, "public_port", 0) or 18090),
+            api_port=int(body["api_port"]) if body.get("api_port") else int(getattr(self, "api_port", 0) or 11435),
+            llm_port=int(body["llm_port"]) if body.get("llm_port") else int(self.engine_port or 18080),
+            rpc_port=int(body["rpc_port"]) if body.get("rpc_port") else int(getattr(self, "rpc_port", 0) or 50052),
+            llama_bin_dir=str(body.get("llama_bin_dir") or getattr(self, "llama_bin_dir", "") or "") or None,
+            max_vram_gb=float(body["max_vram_gb"]) if body.get("max_vram_gb") else None,
+        )
 
     def _project_fit(
         self,
@@ -4410,6 +4645,16 @@ class CoordinatorService:
             return
         try:
             remember_server_pid(self.data_dir, int(pid))
+            from fast_aggregation.cluster.pidregistry import register_process
+
+            register_process(
+                self.data_dir,
+                pid=int(pid),
+                role=str(getattr(self, "_registering_role", None) or "llm"),
+                port=int(getattr(self, "engine_port", 0) or 0) or None,
+                cmdline=list(getattr(self.engine, "args", []) or []),
+                exe=str((getattr(self.engine, "args", None) or [""])[0] if getattr(self, "engine", None) else ""),
+            )
         except (OSError, TypeError, ValueError):
             log.debug("pid сервера не записан")
 
@@ -5028,6 +5273,15 @@ class CoordinatorService:
             )
 
     def _ensure_engine_binary(self) -> Path:
+        bin_dir = getattr(self, "llama_bin_dir", None) or ""
+        if not bin_dir:
+            import os
+
+            bin_dir = (os.environ.get("FASTAGG_LLAMA_BIN_DIR") or "").strip()
+        if bin_dir:
+            from fast_aggregation.runtime.llamabin import resolve_and_probe
+
+            return resolve_and_probe(bin_dir, role="server")
         system = self.node.resources.os_name if self.node else platform.system()
         arch = self.node.resources.arch if self.node else normalize_arch(platform.machine())
         backend = engine_backend(system)
