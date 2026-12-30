@@ -19,13 +19,20 @@ def rpc_server_argv(
     port: int,
     threads: int | None = None,
     cache: bool = True,
+    mem_mb: int | None = None,
 ) -> list[str]:
     argv = [str(binary), "--host", host, "--port", str(port)]
     if threads is not None and threads > 0:
         argv.extend(["--threads", str(threads)])
+    if mem_mb is not None and int(mem_mb) > 0:
+        argv.extend(["--mem", str(int(mem_mb))])
     if cache:
         argv.append("--cache")
     return argv
+
+
+def rpc_supports_mem(help_text: str) -> bool:
+    return "--mem" in flags_in_help(help_text)
 
 
 def plan_rpc_endpoints(plan: PlacementPlan, *, local_node_id: str | None = None, local_rpc_host: str = "127.0.0.1") -> list[str]:
@@ -92,9 +99,12 @@ def llama_server_argv(
     draft_max: int = 8,
     lora_path: str | None = None,
     lora_scale: float | None = None,
+    loras: list | None = None,
     mmproj_path: str | None = None,
     enable_jinja: bool = False,
     override_tensors: list[str] | None = None,
+    use_rpc: bool = True,
+    flash_attn: bool | None = None,
 ) -> list[str]:
     if not model_path and not hf_repo:
         raise ValueError("Нужен путь к GGUF или репозиторий Hugging Face")
@@ -114,33 +124,50 @@ def llama_server_argv(
         argv.extend(["--ctx-size", str(ctx_size)])
     if parallel and parallel > 0:
         argv.extend(["--parallel", str(parallel)])
-    argv.extend(
-        [
-            "--rpc",
-            ",".join(endpoints),
-            "--split-mode",
-            "layer",
-            "--gpu-layers",
-            str(gpu_layers),
-            "--device",
-            ",".join(plan.device_flags),
-            "--tensor-split",
-            ",".join(str(value) for value in plan.tensor_split),
-        ]
-    )
+    if use_rpc and endpoints:
+        argv.extend(
+            [
+                "--rpc",
+                ",".join(endpoints),
+                "--split-mode",
+                "layer",
+                "--gpu-layers",
+                str(gpu_layers),
+                "--device",
+                ",".join(plan.device_flags),
+                "--tensor-split",
+                ",".join(str(value) for value in plan.tensor_split),
+            ]
+        )
+    else:
+        # Локальный CPU/GPU без RPC: мелкие модели не гоняем через rpc-server.
+        argv.extend(["--gpu-layers", str(gpu_layers)])
     kind = (cache_type or "f16").strip().lower()
-    if kind in {"q8_0", "q4_0"}:
-        argv.extend(["--cache-type-k", kind, "--cache-type-v", kind, "--flash-attn", "on"])
+    if kind not in {"f16", "q8_0", "q4_0"}:
+        kind = "f16"
+    argv.extend(["--cache-type-k", kind, "--cache-type-v", kind])
+    want_flash = flash_attn if flash_attn is not None else (kind in {"q8_0", "q4_0"} and bool(use_rpc and endpoints))
+    if want_flash:
+        argv.extend(["--flash-attn", "on"])
     if cache_reuse and cache_reuse > 0:
         argv.extend(["--cache-reuse", str(int(cache_reuse))])
     if slot_save_path:
         argv.extend(["--slot-save-path", slot_save_path])
     if draft_path:
         argv.extend(["--model-draft", draft_path, "--draft-max", str(max(1, int(draft_max or 8)))])
-    if lora_path:
-        argv.extend(["--lora", lora_path])
-        if lora_scale is not None:
-            argv.extend(["--lora-scale", str(lora_scale)])
+    chosen = list(loras or [])
+    if lora_path and not chosen:
+        chosen = [{"path": lora_path, "scale": 1 if lora_scale is None else lora_scale}]
+    usable = [item for item in chosen if str((item or {}).get("path") or "")]
+    if len(usable) == 1:
+        path = str(usable[0].get("path"))
+        argv.extend(["--lora", path])
+        scale = usable[0].get("scale")
+        if scale is not None:
+            argv.extend(["--lora-scale", str(scale)])
+    else:
+        for item in usable:
+            argv.extend(["--lora-scaled", str(item.get("path")), str(item.get("scale") if item.get("scale") is not None else 1)])
     if mmproj_path:
         argv.extend(["--mmproj", mmproj_path])
     if enable_jinja:

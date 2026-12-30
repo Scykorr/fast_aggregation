@@ -67,12 +67,13 @@ class Capacity:
     notes: tuple[str, ...]
 
 
-def kv_mib(layers: int, embd: int, heads: int, kv_heads: int, ctx: int, parallel: int = 1) -> float:
+def kv_mib(layers: int, embd: int, heads: int, kv_heads: int, ctx: int, parallel: int = 1, cache: str = "f16") -> float:
     if heads <= 0 or ctx <= 0:
         return 0.0
     head_dim = embd / heads
     slots = max(1, parallel)
-    return layers * ctx * kv_heads * head_dim * 2 * 2 * slots / (1024 * 1024)
+    width = {"f16": 2.0, "q8_0": 1.0, "q4_0": 0.5}.get((cache or "f16").strip().lower(), 2.0)
+    return layers * ctx * kv_heads * head_dim * 2 * width * slots / (1024 * 1024)
 
 
 def summarize_capacity(plan: PlacementPlan | None, nodes: list[ClusterNode]) -> Capacity:
@@ -110,14 +111,21 @@ def summarize_capacity(plan: PlacementPlan | None, nodes: list[ClusterNode]) -> 
     )
 
 
-def recommend(capacity: Capacity, *, ctx: int, parallel: int = 1) -> list[dict]:
+def recommend(capacity: Capacity, *, ctx: int, parallel: int = 1, cache: str = "f16") -> list[dict]:
+    kind = (cache or "f16").strip().lower()
+    if kind not in {"f16", "q8_0", "q4_0"}:
+        kind = "f16"
     rows = []
     for preset in PRESETS:
         weight = preset["weight_gib"] * 1024
-        cache = kv_mib(preset["layers"], preset["embd"], preset["heads"], preset["kv_heads"], ctx, parallel)
-        need = weight + cache + RPC_OVERHEAD_MIB
+        kv = kv_mib(preset["layers"], preset["embd"], preset["heads"], preset["kv_heads"], ctx, parallel, cache=kind)
+        need = weight + kv + RPC_OVERHEAD_MIB
         fits = need <= capacity.usable_mib
-        max_ctx = _max_context(preset, capacity.usable_mib, parallel) if fits or capacity.usable_mib > weight + RPC_OVERHEAD_MIB else 0
+        max_ctx = (
+            _max_context(preset, capacity.usable_mib, parallel, cache=kind)
+            if fits or capacity.usable_mib > weight + RPC_OVERHEAD_MIB
+            else 0
+        )
         rows.append(
             {
                 "id": preset["id"],
@@ -125,17 +133,18 @@ def recommend(capacity: Capacity, *, ctx: int, parallel: int = 1) -> list[dict]:
                 "quant": preset["quant"],
                 "params_b": preset["params_b"],
                 "weight_mib": round(weight),
-                "kv_mib": round(cache),
+                "kv_mib": round(kv),
                 "need_mib": round(need),
                 "fits": fits,
                 "max_context": max_ctx,
+                "cache": kind,
                 "tokens_per_second": _tokens_per_second(preset, capacity) if fits else None,
             }
         )
     return rows
 
 
-def _max_context(preset: dict, usable_mib: int, parallel: int) -> int:
+def _max_context(preset: dict, usable_mib: int, parallel: int, cache: str = "f16") -> int:
     weight = preset["weight_gib"] * 1024
     room = usable_mib - weight - RPC_OVERHEAD_MIB
     if room <= 0:
@@ -144,8 +153,8 @@ def _max_context(preset: dict, usable_mib: int, parallel: int) -> int:
     best = 0
     while low <= high:
         mid = (low + high) // 2
-        cache = kv_mib(preset["layers"], preset["embd"], preset["heads"], preset["kv_heads"], mid, parallel)
-        if cache <= room:
+        kv = kv_mib(preset["layers"], preset["embd"], preset["heads"], preset["kv_heads"], mid, parallel, cache=cache)
+        if kv <= room:
             best = mid
             low = mid + 1
         else:

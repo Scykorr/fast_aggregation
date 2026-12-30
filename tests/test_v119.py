@@ -58,7 +58,7 @@ def test_probe_restarts_embedding_after_three_failures(tmp_path):
         service.probe_roles_once(
             now=now + index,
             results={
-                "embedding": (False, "Узел DOD-VC:18081 не отвечает (таймаут)", None),
+                "embedding": (False, "Узел DOD-VC:18081 оборвал связь", None),
                 "rerank": (True, "", 12.0),
                 "llm": (True, "", 8.0),
             },
@@ -69,7 +69,7 @@ def test_probe_restarts_embedding_after_three_failures(tmp_path):
     assert check["restarts"] == [now + 2]
     again = service.probe_roles_once(
         now=now + 3,
-        results={"embedding": (False, "таймаут", None), "rerank": (True, "", 1), "llm": (True, "", 1)},
+        results={"embedding": (False, "Узел DOD-VC:18081 оборвал связь", None), "rerank": (True, "", 1), "llm": (True, "", 1)},
     )
     assert calls == ["embedding"]
     assert again["embedding"]["fails"] == 1

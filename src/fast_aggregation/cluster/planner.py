@@ -109,6 +109,9 @@ def plan_placement(
         detail = "; ".join(warnings) if warnings else "в реестре нет узлов"
         raise PlacementError(f"Нечего распределять: {detail}")
 
+    from fast_aggregation.cluster.b74 import prefer_fast_rpc
+
+    devices = prefer_fast_rpc(devices, warnings, need_mb)
     _cap_slow_links(devices, warnings, need_mb)
     total = sum(device.weight for device in devices) or 1
     for device in devices:
@@ -257,9 +260,11 @@ def _blocked_by_limits(node: ClusterNode) -> str | None:
 
 
 def _cap_memory(node: ClusterNode, memory: int) -> int:
-    if node.limits and node.limits.memory_cap_mb is not None:
-        return min(memory, max(0, node.limits.memory_cap_mb))
-    return memory
+    from fast_aggregation.cluster.vramquota import effective_vram_mb
+
+    local = getattr(node, "max_vram_mb", None)
+    coordinator = node.limits.memory_cap_mb if node.limits else None
+    return effective_vram_mb(memory, local_cap_mb=local, coordinator_cap_mb=coordinator)
 
 
 def _device(

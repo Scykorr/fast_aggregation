@@ -91,10 +91,22 @@ def verify_llama(folder: Path) -> None:
             raise SystemExit(f"llama-server --help не содержит {flag}")
     print("help-ok")
     model = folder / "stories260K.gguf"
-    download_resume(
-        "https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf",
-        model,
-    )
+    last_error = None
+    for attempt in range(5):
+        try:
+            download_resume(
+                "https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf",
+                model,
+            )
+            last_error = None
+            break
+        except Exception as exc:
+            last_error = exc
+            if "429" not in str(exc) or attempt == 4:
+                raise
+            time.sleep(2 * (attempt + 1))
+    if last_error is not None:
+        raise last_error
     rpc = _rpc_binary(exe.parent)
     rpc_proc = subprocess.Popen([str(rpc), "--host", "127.0.0.1", "--port", "50052"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     port = 18111

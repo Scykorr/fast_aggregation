@@ -76,7 +76,7 @@ def test_unreachable_ghost_is_skipped_and_the_rest_still_update():
                 "online": False,
                 "limits": {"excluded": True},
             },
-            {"name": "DOD-VC", "label": "DOD-VC", "host": "10.32.237.73", "version": "0.7.2+30", "node_id": "vc", "online": True},
+            {"name": "DOD-VC", "label": "DOD-VC", "host": "10.32.237.73", "version": "0.7.1+27", "node_id": "vc", "online": True},
         ],
     )
     assert rows[1]["action"] == "skip"

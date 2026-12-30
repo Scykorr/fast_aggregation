@@ -121,6 +121,10 @@ def cluster_rows(coordinator_name: str, coordinator_host: str, coordinator_versi
             action = "skip"
             detail = "skipped: недоступен"
             hint = ""
+        elif version and version == str(coordinator_version or ""):
+            action = "skip"
+            detail = "уже актуален"
+            hint = ""
         else:
             action = "remote"
             detail = ""

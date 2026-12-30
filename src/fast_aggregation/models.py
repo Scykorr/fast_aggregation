@@ -172,6 +172,7 @@ class Announce:
     rpc_error: str | None = None
     rpc_pid: int | None = None
     http_scheme: str = ""
+    max_vram_mb: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -220,6 +221,7 @@ class ClusterNode:
     bandwidth_mbps: float | None = None
     limits: NodeLimits | None = None
     resource_error: str = ""
+    max_vram_mb: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -235,6 +237,7 @@ class ClusterNode:
             "rtt_ms": self.rtt_ms,
             "bandwidth_mbps": self.bandwidth_mbps,
             "limits": self.limits.to_dict() if self.limits else None,
+            "max_vram_mb": self.max_vram_mb,
         }
 
 

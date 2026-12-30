@@ -40,6 +40,7 @@ class TrackedNode:
     mac: str = ""
     fingerprint: str = ""
     rpc_cache: dict | None = None
+    max_vram_mb: int | None = None
 
     def online(self, now: float, ttl: float) -> bool:
         return (now - self.last_seen) <= ttl
@@ -59,6 +60,7 @@ class TrackedNode:
             bandwidth_mbps=self.bandwidth_mbps,
             limits=self.limits,
             resource_error=self.resource_error,
+            max_vram_mb=self.max_vram_mb,
         )
 
     def to_public(self, now: float, ttl: float) -> dict:
@@ -102,12 +104,53 @@ class TrackedNode:
             "version_detail": status["detail"],
             "mac": self.mac,
             "rpc_cache": dict(self.rpc_cache) if isinstance(self.rpc_cache, dict) else None,
+            "max_vram_mb": self.max_vram_mb,
+            "vram_quota": self._vram_quota_view(),
         }
+
+
+    def _vram_quota_view(self) -> dict:
+        from fast_aggregation.cluster.vramquota import effective_vram_mb, mb_to_gb, normalize_cap_mb, quota_label
+
+        total = 0
+        free = 0
+        if self.resources is not None:
+            for gpu in self.resources.gpus:
+                total += int(gpu.vram_total_mb or 0)
+                free += int(gpu.vram_free_mb if gpu.vram_free_mb is not None else (gpu.vram_total_mb or 0))
+        local = normalize_cap_mb(self.max_vram_mb)
+        coordinator = normalize_cap_mb(self.limits.memory_cap_mb if self.limits else None)
+        effective = effective_vram_mb(free, local_cap_mb=local, coordinator_cap_mb=coordinator) if (local or coordinator) else None
+        return {
+            "local_mb": local,
+            "coordinator_mb": coordinator,
+            "total_mb": total or None,
+            "free_mb": free or None,
+            "effective_mb": effective,
+            "local_gb": mb_to_gb(local),
+            "coordinator_gb": mb_to_gb(coordinator),
+            "label": quota_label(total_mb=total, effective_mb=effective, local_cap_mb=local, coordinator_cap_mb=coordinator),
+        }
+
+
+def peer_ttl_sec() -> float:
+    """PEER_TTL_SEC, либо FASTAGG_PEER_TTL из окружения, если он задан и больше нуля."""
+
+    import os
+
+    raw = os.environ.get("FASTAGG_PEER_TTL", "").strip()
+    if not raw:
+        return PEER_TTL_SEC
+    try:
+        value = float(raw)
+    except ValueError:
+        return PEER_TTL_SEC
+    return value if value > 0 else PEER_TTL_SEC
 
 
 @dataclass
 class NodeRegistry:
-    ttl: float = PEER_TTL_SEC
+    ttl: float = field(default_factory=peer_ttl_sec)
     _nodes: dict[str, TrackedNode] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -147,6 +190,8 @@ class NodeRegistry:
                 current.rpc_pid = announce.rpc_pid
             if announce.fingerprint:
                 current.fingerprint = announce.fingerprint
+            if getattr(announce, "max_vram_mb", None) is not None:
+                current.max_vram_mb = announce.max_vram_mb
             current.last_seen = moment
             current.source = "manual" if current.manual else "discovery"
             return self._dedupe_locked(current)
@@ -170,6 +215,7 @@ class NodeRegistry:
         last_error: str | None = None,
         manual: bool | None = None,
         rtt_ms: float | None = None,
+        reset_rtt: bool = False,
         bandwidth_mbps: float | None = None,
         limits: NodeLimits | None = None,
         paired: bool | None = None,
@@ -177,6 +223,8 @@ class NodeRegistry:
         version: str | None = None,
         mac: str | None = None,
         rpc_cache: dict | None = None,
+        max_vram_mb: int | None = None,
+        set_max_vram: bool = False,
         seen: bool = True,
         now: float | None = None,
     ) -> TrackedNode:
@@ -224,6 +272,8 @@ class NodeRegistry:
                 current.manual = manual
             if rtt_ms is not None:
                 current.rtt_ms = rtt_ms
+            elif reset_rtt:
+                current.rtt_ms = None
             if bandwidth_mbps is not None:
                 current.bandwidth_mbps = bandwidth_mbps
             if limits is not None:
@@ -240,9 +290,24 @@ class NodeRegistry:
                 current.mac = normalize_mac(mac)
             if rpc_cache is not None:
                 current.rpc_cache = dict(rpc_cache) if rpc_cache else None
+            if set_max_vram or max_vram_mb is not None:
+                from fast_aggregation.cluster.vramquota import normalize_cap_mb
+
+                current.max_vram_mb = normalize_cap_mb(max_vram_mb)
             if seen:
                 current.last_seen = moment
             return self._dedupe_locked(current)
+
+    def touch(self, node_id: str, now: float | None = None) -> bool:
+        """Освежить last_seen без опроса. Для собственного узла координатора после сна."""
+
+        moment = time.time() if now is None else now
+        with self._lock:
+            current = self._nodes.get(node_id)
+            if current is None:
+                return False
+            current.last_seen = moment
+            return True
 
     def mark_error(self, node_id: str, message: str) -> None:
         with self._lock:

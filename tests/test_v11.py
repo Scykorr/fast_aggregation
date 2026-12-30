@@ -54,7 +54,8 @@ def test_moe_and_split_follow_the_weaker_card():
     argv = llama_server_argv("llama-server", plan, model_path="mixtral.gguf", hf_repo=None, port=1, override_tensors=rules)
     assert "-ot" in argv
     assert choose_parallel(3500, 8192)["parallel"] == 1
-    assert choose_parallel(16000, 8192)["parallel"] == 4
+    assert choose_parallel(16000, 8192)["parallel"] == 1
+    assert choose_parallel(16000, 8192)["ctx"] == 8192
     assert choose_cache_reuse(3500) == 64
     assert "12.8" == cuda_for_node("Linux", "x64", "550.00", "RTX 3050")["build"]
     assert "13.5" == cuda_for_node("Windows", "x64", "581.15", "RTX 5060 Ti")["build"]

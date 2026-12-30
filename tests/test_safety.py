@@ -51,9 +51,12 @@ def test_slow_wifi_gets_a_small_share_of_layers():
         rtt_ms=40,
     )
     plan = plan_placement([fast, slow], reserve_mb=0)
-    slow_share = next(device.share for device in plan.devices if device.node_id == "s")
-    assert slow_share < 0.15
-    assert any("медлен" in item.lower() or slow_share < 0.15 for item in plan.warnings) or slow_share < 0.15
+    assert all(device.node_id != "s" for device in plan.devices)
+    assert any("медлен" in item.lower() for item in plan.warnings)
+    tight = plan_placement([fast, slow], reserve_mb=0, need_mb=12000)
+    slow_share = next(device.share for device in tight.devices if device.node_id == "s")
+    assert slow_share > 0
+    assert any("не помещается" in item for item in tight.warnings)
 
 
 def test_overheat_and_phone_battery_drop_the_node():

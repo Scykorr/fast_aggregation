@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from fast_aggregation.constants import DEFAULT_VRAM_RESERVE_MB
@@ -27,6 +27,8 @@ class ManualNodeBody(BaseModel):
 
 class RolePrepareBody(BaseModel):
     role: str = Field(min_length=1)
+    node_id: str = ""
+    device: str = ""
 
 
 class AdapterBody(BaseModel):
@@ -54,6 +56,8 @@ class StartBody(BaseModel):
     jinja: bool = False
     moe: bool | None = None
     tune: bool = False
+    disable_thinking: bool = False
+    think_mode: str = ""
 
 
 class PairBody(BaseModel):
@@ -72,6 +76,7 @@ class LimitsBody(BaseModel):
     min_battery_percent: float | None = None
     memory_reserve_mb: int | None = None
     memory_cap_mb: int | None = None
+    max_vram_gb: float | None = None
 
 
 class ModelQuery(BaseModel):
@@ -293,8 +298,13 @@ def create_coordinator_app(
         return service.rotate_pairing_code() or {}
 
     @app.get("/api/capacity")
-    def capacity(ctx: int = 4096, allow_cpu: bool = False, reserve_mb: int = DEFAULT_VRAM_RESERVE_MB) -> dict:
-        return service.capacity_report(allow_cpu=allow_cpu, reserve_mb=reserve_mb, ctx=max(0, ctx))
+    def capacity(
+        ctx: int = 4096,
+        allow_cpu: bool = False,
+        reserve_mb: int = DEFAULT_VRAM_RESERVE_MB,
+        cache: str = "f16",
+    ) -> dict:
+        return service.capacity_report(allow_cpu=allow_cpu, reserve_mb=reserve_mb, ctx=max(0, ctx), cache=cache)
 
     @app.post("/api/models/dir")
     def save_models_dir(body: ModelsDirBody) -> dict:
@@ -324,7 +334,21 @@ def create_coordinator_app(
     @app.post("/api/roles/prepare")
     def role_prepare(body: RolePrepareBody) -> dict:
         try:
-            return service.prepare_role(body.role)
+            return service.prepare_role(body.role, body.node_id or None, body.device)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/fit/confirm")
+    def confirm_fit() -> dict:
+        try:
+            return service.confirm_fit()
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/roles/move")
+    def role_move(body: RolePrepareBody) -> dict:
+        try:
+            return service.move_role_to_coordinator(body.role)
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -569,7 +593,9 @@ def create_coordinator_app(
     def loras() -> dict:
         from fast_aggregation.coordinator.live import lora_list
 
-        return {"loras": lora_list(service)}
+        from fast_aggregation.coordinator.live import lora_details
+
+        return {"loras": lora_list(service), "items": lora_details(service)}
 
     @app.post("/api/whisper/download")
     def whisper_download() -> dict:
@@ -661,6 +687,13 @@ def create_coordinator_app(
             rows.append({**row, "detail": row.get("detail") or link_advice(mbps, split=split)})
         append_audit(service.data_dir, "settings", "замер сети")
         return {"rows": rows}
+
+    @app.post("/api/supervisor")
+    def supervisor_mode(body: dict) -> dict:
+        try:
+            return service.set_supervisor_mode(str((body or {}).get("mode") or "duplicate"))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/roles/restart")
     def restart_role(body: dict) -> dict:
@@ -816,6 +849,10 @@ def create_coordinator_app(
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/diagnostics/text")
+    def diagnostics_text() -> PlainTextResponse:
+        return PlainTextResponse(service.diagnostics_text())
+
     @app.get("/api/diagnostics")
     def diagnostics() -> Response:
         payload = service.diagnostics_zip()
@@ -843,6 +880,24 @@ def create_coordinator_app(
     def updates_roll() -> dict:
         try:
             return service.start_cluster_rollout()
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/nodes/rpc-restart")
+    def rpc_restart(body: dict) -> dict:
+        try:
+            return service.restart_node_rpc(str(body.get("node_id") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/slots/reset")
+    def slots_reset() -> dict:
+        return service.reset_hung_slot()
+
+    @app.post("/api/cache/clear")
+    def cache_clear() -> dict:
+        try:
+            return service.clear_cluster_cache()
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -923,7 +978,7 @@ def create_coordinator_app(
 
         try:
             files = files_from_payload(body.files)
-            return service.model_puller().start(files)
+            return service.pull_queue().start(files)
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -936,11 +991,11 @@ def create_coordinator_app(
 
     @app.post("/api/models/pull/pause")
     def hf_pause() -> dict:
-        return service.model_puller().pause()
+        return service.pull_queue().pause()
 
     @app.post("/api/models/pull/resume")
     def hf_resume() -> dict:
-        return service.model_puller().resume()
+        return service.pull_queue().resume()
 
     @app.post("/api/models/pull/cancel")
     def hf_cancel() -> dict:
@@ -953,7 +1008,13 @@ def create_coordinator_app(
     @app.post("/api/nodes/{node_id}/limits")
     def limits(node_id: str, body: LimitsBody) -> dict:
         try:
-            saved = service.set_limits(node_id, body.model_dump())
+            payload = body.model_dump()
+            if payload.get("max_vram_gb") is not None and payload.get("memory_cap_mb") is None:
+                from fast_aggregation.cluster.vramquota import gb_to_mb
+
+                payload["memory_cap_mb"] = gb_to_mb(payload.get("max_vram_gb"))
+            payload.pop("max_vram_gb", None)
+            saved = service.set_limits(node_id, payload)
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return saved
@@ -1059,7 +1120,10 @@ def create_coordinator_app(
                 jinja=bool(body.jinja),
                 moe=body.moe,
                 tune=bool(body.tune),
+                disable_thinking=bool(body.disable_thinking),
             )
+            if body.think_mode:
+                service.set_profile({"think_mode": body.think_mode, "disable_thinking": body.think_mode == "выкл" or bool(body.disable_thinking)})
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1068,13 +1132,69 @@ def create_coordinator_app(
         if not body.model_path:
             raise HTTPException(status_code=400, detail="Нужен путь к GGUF")
         try:
-            return service.switch_model(body.model_path)
+            return service.switch_model(
+                body.model_path,
+                ctx_size=body.ctx_size,
+                cache_type=body.cache_type,
+                placement=body.placement,
+                moe=body.moe,
+                allow_cpu=body.allow_cpu,
+                reserve_mb=body.reserve_mb,
+                disable_thinking=body.disable_thinking,
+            )
         except FastAggError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/cluster/stop")
     def stop_cluster() -> dict:
-        return service.stop_cluster()
+        return service.stop_cluster(reason="Остановить всё", actor="пользователь")
+
+    @app.get("/api/sampling/presets")
+    def sampling_presets() -> dict:
+        return service.sampling_presets_view()
+
+    @app.post("/api/sampling/presets")
+    def save_sampling_preset(body: dict) -> dict:
+        try:
+            return service.save_sampling_preset(str((body or {}).get("name") or ""), (body or {}).get("values") or body or {})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/sampling/presets/{name}")
+    def delete_sampling_preset(name: str) -> dict:
+        return service.delete_sampling_preset(name)
+
+    @app.get("/api/rag-profiles")
+    def rag_profiles() -> dict:
+        return service.rag_profiles_view()
+
+    @app.post("/api/rag-profiles")
+    def save_rag_profile(body: dict) -> dict:
+        try:
+            return service.save_rag_profile(str((body or {}).get("name") or ""), (body or {}).get("profile") or body or {})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/rag-profiles/apply")
+    def apply_rag_profile(body: dict) -> dict:
+        try:
+            return service.apply_rag_profile(str((body or {}).get("name") or ""), start=bool((body or {}).get("start", True)))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FastAggError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.delete("/api/rag-profiles/{name}")
+    def delete_rag_profile(name: str) -> dict:
+        return service.delete_rag_profile(name)
+
+    @app.post("/api/linux-service")
+    def linux_service(body: dict | None = None) -> dict:
+        return service.install_linux_service(body or {})
+
+    @app.get("/api/live")
+    def live_monitor() -> dict:
+        return service.live_monitor_view()
 
     @app.post("/api/cluster/shutdown")
     def shutdown_cluster() -> dict:
@@ -1093,7 +1213,8 @@ def create_coordinator_app(
         @app.post("/v1/rpc/start")
         def local_rpc_start(body: RpcStartBody) -> dict:
             try:
-                result = node.start_rpc(body.release, body.backend, body.cache)
+                mem = getattr(body, "mem_mb", None)
+                result = node.start_rpc(body.release, body.backend, body.cache, mem)
             except FastAggError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             service.publish_local()
@@ -1241,6 +1362,13 @@ def create_coordinator_app(
             hold = dict(service._idle_hold)
             service._idle_hold = None
             try:
+                if hasattr(service, "_watchdog_vram_ok") and not service._watchdog_vram_ok():
+                    service._idle_hold = hold
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Недостаточно свободной VRAM в пределах квоты, чтобы снова поднять модель после простоя. Освободите память соседней нагрузки и повторите запрос.",
+                    )
+                service._role_banner = "Поднимаем модель после простоя…"
                 service.start_cluster(
                     model_path=hold.get("model_path"),
                     hf_repo=hold.get("hf_repo"),
@@ -1260,6 +1388,8 @@ def create_coordinator_app(
                     moe=hold.get("moe"),
                     tune=bool(hold.get("tune")),
                 )
+            except HTTPException:
+                raise
             except FastAggError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
         if service.phase != "running" and chosen_port is None:
@@ -1340,11 +1470,39 @@ def create_coordinator_app(
                 raise HTTPException(status_code=502, detail=f"llama-server недоступен: {exc}") from exc
 
         async def chunks() -> AsyncIterator[bytes]:
+            from fast_aggregation.cluster.streamguard import (
+                chunk_signals,
+                empty_stream_message,
+                should_emit_empty_error,
+                sse_error_bytes,
+            )
+
+            got_bytes = 0
+            saw_content = False
+            saw_done = False
+            chat_path = path in {"chat/completions", "completions"}
             try:
                 async for chunk in upstream.aiter_raw():
                     if await request.is_disconnected():
                         break
+                    got_bytes += len(chunk)
+                    content_hit, done_hit = chunk_signals(chunk)
+                    saw_content = saw_content or content_hit
+                    saw_done = saw_done or done_hit
                     yield chunk
+                if should_emit_empty_error(
+                    got_bytes=got_bytes,
+                    saw_content=saw_content,
+                    saw_done=saw_done,
+                    status_code=int(upstream.status_code or 200),
+                    chat_path=chat_path,
+                ):
+                    yield sse_error_bytes(empty_stream_message("поток закрыт без токенов"))
+            except httpx.HTTPError as stream_exc:
+                if chat_path and not saw_content:
+                    yield sse_error_bytes(empty_stream_message(f"обрыв связи: {stream_exc}"))
+                else:
+                    raise
             finally:
                 await upstream.aclose()
                 await client.aclose()
@@ -1356,6 +1514,68 @@ def create_coordinator_app(
 
         media = upstream.headers.get("content-type")
         return StreamingResponse(chunks(), status_code=upstream.status_code, media_type=media)
+
+    @app.get("/api/bench/history")
+    def bench_history(sort: str = "measured_at") -> dict:
+        return service.bench_history_view(sort)
+
+    @app.post("/api/bench/history/clear")
+    def bench_history_clear() -> dict:
+        return service.clear_bench_history()
+
+    @app.post("/api/models/copy")
+    def copy_model(body: dict) -> dict:
+        try:
+            nodes = body.get("node_ids") if isinstance(body.get("node_ids"), list) else None
+            return service.copy_model_to_nodes(str(body.get("path") or ""), nodes)
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/models/presence")
+    def model_presence(path: str = "") -> dict:
+        return service.model_presence(path)
+
+    @app.post("/api/models/advise")
+    def advise_models(body: dict) -> dict:
+        try:
+            return service.advise_models(
+                profile=str(body.get("profile") or "chat"),
+                ctx=int(body.get("ctx") or 16384),
+                cache=str(body.get("cache") or "f16"),
+                think=str(body.get("think") or "любые"),
+                allow_cpu=bool(body.get("allow_cpu")),
+            )
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/models/autodeploy")
+    def autodeploy_model(body: dict) -> dict:
+        try:
+            return service.autodeploy_model(str(body.get("path") or body.get("model_path") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/models/autodeploy/preview")
+    def autodeploy_preview(body: dict) -> dict:
+        try:
+            return service.suggest_autodeploy(str(body.get("path") or body.get("model_path") or ""))
+        except FastAggError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/bench/hardware")
+    def hardware_bench() -> dict:
+        try:
+            return service.start_hardware_bench()
+        except FastAggError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/bench/hardware")
+    def hardware_bench_state() -> dict:
+        return getattr(service, "_hardware_bench", None) or {"status": "idle"}
+
+    @app.post("/api/models/pull/speed")
+    def pull_speed(body: dict) -> dict:
+        return service.pull_queue().set_speed(float(body.get("speed_mb_s") or 0))
 
     @app.post("/api/bench")
     def start_bench() -> dict:
@@ -1586,6 +1806,11 @@ async def _ollama_stream(service, request: Request, *, chat: bool) -> StreamingR
 def _with_prompt_cache(body: bytes, service=None) -> bytes:
     import json
 
+    from fast_aggregation.cluster.autodeploy import (
+        default_sampling_for_ctx,
+        is_small_ctx,
+        trim_messages_for_ctx,
+    )
     from fast_aggregation.cluster.v11 import prefix_key
 
     try:
@@ -1595,6 +1820,20 @@ def _with_prompt_cache(body: bytes, service=None) -> bytes:
     if not isinstance(payload, dict):
         return body
     payload.setdefault("cache_prompt", True)
+    ctx = 0
+    if service is not None:
+        try:
+            ctx = int(service.effective_ctx() if hasattr(service, "effective_ctx") else 0)
+        except Exception:
+            ctx = int((getattr(service, "_launch", None) or {}).get("ctx_size") or 0)
+        if not ctx:
+            ctx = int((getattr(service, "_launch", None) or {}).get("ctx_size") or 0)
+    if payload.get("messages") and is_small_ctx(ctx):
+        payload["messages"] = trim_messages_for_ctx(list(payload.get("messages") or []), ctx)
+        defaults = default_sampling_for_ctx(ctx)
+        for key, value in defaults.items():
+            if payload.get(key) is None:
+                payload[key] = value
     fmt = payload.get("response_format") if isinstance(payload.get("response_format"), dict) else {}
     schema = fmt.get("json_schema") if isinstance(fmt.get("json_schema"), dict) else {}
     body_schema = schema.get("schema") if isinstance(schema.get("schema"), dict) else None

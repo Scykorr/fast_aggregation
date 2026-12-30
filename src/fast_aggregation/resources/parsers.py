@@ -210,6 +210,14 @@ def parse_macos_displays(text: str) -> list[GpuDevice]:
 
 
 def read_linux_drm_gpus(sysfs_root: Path) -> list[GpuDevice]:
+    """Читает VRAM/GTT из sysfs.
+
+    На APU с unified memory (Strix Halo / gfx1151 и аналоги) ``mem_info_vram_total``
+    часто маленький, а большой пул виден в ``mem_info_gtt_*``. Тогда в бюджет
+    идёт GTT (или уже полный VRAM ≈ ОЗУ), чтобы ``--max-vram-gb`` работал без
+    ручного ``--vram-mb``.
+    """
+
     if not sysfs_root.is_dir():
         return []
     devices: list[GpuDevice] = []
@@ -224,13 +232,9 @@ def read_linux_drm_gpus(sysfs_root: Path) -> list[GpuDevice]:
             continue
         if total_bytes <= 0:
             continue
-        used_bytes = 0
-        used_path = device_dir / "mem_info_vram_used"
-        if used_path.is_file():
-            try:
-                used_bytes = int(used_path.read_text().strip() or "0")
-            except (OSError, ValueError):
-                used_bytes = 0
+        used_bytes = _read_sysfs_int(device_dir / "mem_info_vram_used")
+        gtt_total = _read_sysfs_int(device_dir / "mem_info_gtt_total")
+        gtt_used = _read_sysfs_int(device_dir / "mem_info_gtt_used")
         vendor = "unknown"
         vendor_path = device_dir / "vendor"
         if vendor_path.is_file():
@@ -242,18 +246,126 @@ def read_linux_drm_gpus(sysfs_root: Path) -> list[GpuDevice]:
                 if product:
                     name = product
                     break
-        total_mb = max(1, total_bytes // (1024 * 1024))
-        free_mb = max(0, (total_bytes - used_bytes) // (1024 * 1024))
+        total_mb, free_mb, source = _unified_memory_mb(
+            vram_total=total_bytes,
+            vram_used=used_bytes,
+            gtt_total=gtt_total,
+            gtt_used=gtt_used,
+            vendor=vendor,
+        )
         devices.append(
             GpuDevice(
                 name=name,
                 vendor=vendor,
                 vram_total_mb=total_mb,
                 vram_free_mb=free_mb,
-                source="sysfs",
+                source=source,
             )
         )
     return devices
+
+
+def _read_sysfs_int(path: Path) -> int:
+    if not path.is_file():
+        return 0
+    try:
+        return int(path.read_text().strip() or "0")
+    except (OSError, ValueError):
+        return 0
+
+
+def _unified_memory_mb(
+    *,
+    vram_total: int,
+    vram_used: int,
+    gtt_total: int,
+    gtt_used: int,
+    vendor: str,
+) -> tuple[int, int, str]:
+    vram_total_mb = max(1, int(vram_total) // (1024 * 1024))
+    vram_free_mb = max(0, (int(vram_total) - int(vram_used)) // (1024 * 1024))
+    gtt_total_mb = max(0, int(gtt_total) // (1024 * 1024)) if gtt_total else 0
+    gtt_free_mb = max(0, (int(gtt_total) - int(gtt_used)) // (1024 * 1024)) if gtt_total else 0
+    # Уже большой VRAM (типично 96 ГиБ unified, проброшенный как VRAM) — оставляем.
+    if vram_total_mb >= 48 * 1024:
+        return vram_total_mb, vram_free_mb, "sysfs"
+    # APU: маленький device VRAM + большой GTT → берём GTT как общий пул.
+    if vendor == "amd" and gtt_total_mb >= max(8 * 1024, vram_total_mb * 4):
+        return max(1, gtt_total_mb), gtt_free_mb, "sysfs-gtt"
+    if gtt_total_mb > vram_total_mb * 2 and gtt_total_mb >= 8 * 1024:
+        return max(1, gtt_total_mb), gtt_free_mb, "sysfs-gtt"
+    return vram_total_mb, vram_free_mb, "sysfs"
+
+
+def parse_amd_smi_vram(text: str) -> list[GpuDevice]:
+    """Разбор краткого вывода amd-smi / rocm-smi без sudo.
+
+    Поддерживает JSON и простые строки вида ``VRAM Total Memory (B): N``.
+    """
+
+    if not text or not text.strip():
+        return []
+    devices: list[GpuDevice] = []
+    payload = _load_json_payload(text)
+    if isinstance(payload, dict):
+        rows = payload.get("card") or payload.get("devices") or payload.get("gpu") or [payload]
+        if isinstance(rows, dict):
+            rows = list(rows.values()) if all(isinstance(v, dict) for v in rows.values()) else [rows]
+        if isinstance(rows, list):
+            for index, item in enumerate(rows):
+                if not isinstance(item, dict):
+                    continue
+                mem = item.get("vram") or item.get("memory") or item.get("VRAM") or item
+                if not isinstance(mem, dict):
+                    mem = item
+                total = _amd_size_mb(mem.get("vram_total") or mem.get("total") or mem.get("VRAM Total Memory (B)"))
+                used = _amd_size_mb(mem.get("vram_used") or mem.get("used") or mem.get("VRAM Used Memory (B)"))
+                if total is None:
+                    continue
+                free = None if used is None else max(0, total - used)
+                name = str(item.get("Device Name") or item.get("name") or item.get("card") or f"AMD GPU {index}")
+                devices.append(
+                    GpuDevice(
+                        name=name,
+                        vendor="amd",
+                        vram_total_mb=total,
+                        vram_free_mb=free if free is not None else total,
+                        source="amd-smi",
+                    )
+                )
+            if devices:
+                return devices
+    total = None
+    used = None
+    for line in text.splitlines():
+        lowered = line.lower()
+        if "vram total" in lowered or "total vram" in lowered:
+            total = _parse_size_mb(line.split(":")[-1] if ":" in line else line) or total
+        if "vram used" in lowered or "used vram" in lowered:
+            used = _parse_size_mb(line.split(":")[-1] if ":" in line else line) or used
+    if total:
+        free = max(0, total - (used or 0))
+        devices.append(
+            GpuDevice(
+                name="AMD GPU",
+                vendor="amd",
+                vram_total_mb=total,
+                vram_free_mb=free,
+                source="rocm-smi",
+            )
+        )
+    return devices
+
+
+def _amd_size_mb(value: object) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        if number > 1024 * 1024:
+            return max(1, int(number // (1024 * 1024)))
+        return max(1, int(number))
+    return _parse_size_mb(str(value))
 
 
 def vendor_from_pnp(pnp: str) -> str | None:

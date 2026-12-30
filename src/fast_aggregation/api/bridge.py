@@ -19,7 +19,18 @@ class ServiceBridge:
         return self.service.phase == "running"
 
     def cluster_ctx(self) -> int:
-        return int((self.service._launch or {}).get("ctx_size") or 4096)
+        slot = getattr(self.service, "slot_context", None)
+        if callable(slot):
+            try:
+                return max(1, int(slot()))
+            except (TypeError, ValueError):
+                pass
+        launch = self.service._launch or {}
+        total = int(launch.get("ctx_size") or 4096)
+        parallel = max(1, int(launch.get("parallel") or 1))
+        if parallel > 1:
+            return max(1, total // parallel)
+        return total
 
     def primary_name(self) -> str:
         path = (self.service._launch or {}).get("model_path") or ""
@@ -48,14 +59,32 @@ class ServiceBridge:
             "details": {"family": "fastagg", "parameter_count": ""},
         }
 
-    def complete(self, prompt: str, *, system: str, temperature, num_predict: int, stop) -> list[str]:
+    def _default_temperature(self, temperature):
+        if temperature is not None:
+            return temperature
+        from fast_aggregation.cluster.autodeploy import default_sampling_for_ctx, is_small_ctx
+
+        ctx = int(self.cluster_ctx() or 0)
+        if is_small_ctx(ctx):
+            return float(default_sampling_for_ctx(ctx).get("temperature") or 0.5)
+        return 0.8
+
+    def complete(self, prompt: str, *, system: str, temperature, num_predict: int, stop, sampling: dict | None = None) -> list[str]:
+        from fast_aggregation.cluster.autodeploy import empty_generation_error, is_small_ctx, trim_messages_for_ctx
+
+        ctx = int(self.cluster_ctx() or 0)
         text = f"{system}\n{prompt}".strip() if system else prompt
+        if is_small_ctx(ctx) and system and len(str(system)) > 800:
+            text = prompt
         payload: dict = {
             "prompt": text,
             "n_predict": num_predict,
-            "temperature": 0 if temperature is None else temperature,
+            "temperature": self._default_temperature(temperature),
             "stream": False,
         }
+        payload.update(sampling or {})
+        if self._prompt_cache_enabled():
+            payload["cache_prompt"] = True
         if stop:
             payload["stop"] = stop if isinstance(stop, list) else [stop]
         try:
@@ -68,16 +97,92 @@ class ServiceBridge:
             raise CompatError(503, f"llama-server недоступен: {exc}") from exc
         if response.status_code >= 400:
             raise CompatError(503, f"llama-server ответил {response.status_code}")
-        return [str(response.json().get("content") or "")]
+        data = response.json()
+        content = str(data.get("content") or "")
+        predicted = int(data.get("tokens_predicted") or data.get("n_decoded") or 0)
+        if not content.strip() and predicted == 0:
+            raise CompatError(502, empty_generation_error("completion без токенов"))
+        return [content]
+
+    def complete_chat(self, messages: list, *, temperature, num_predict: int, stop, disable_thinking: bool = True, sampling: dict | None = None, reasoning_budget: int | None = None) -> list[str]:
+        """Отдаёт messages в /v1/chat/completions, чтобы llama-server применил jinja-шаблон."""
+
+        from fast_aggregation.cluster.autodeploy import empty_generation_error, trim_messages_for_ctx
+
+        ctx = int(self.cluster_ctx() or 0)
+        prepared = []
+        marked = False
+        for item in messages:
+            if not isinstance(item, dict):
+                continue
+            row = dict(item)
+            if disable_thinking and not marked and row.get("role") == "user":
+                content = row.get("content") or ""
+                if isinstance(content, str) and not content.lstrip().startswith("/no_think"):
+                    row["content"] = "/no_think\n" + content
+                marked = True
+            prepared.append(row)
+        prepared = trim_messages_for_ctx(prepared, ctx)
+        payload: dict = {
+            "messages": prepared,
+            "temperature": self._default_temperature(temperature),
+            "max_tokens": num_predict,
+            "stream": False,
+        }
+        payload.update(sampling or {})
+        if self._prompt_cache_enabled():
+            payload["cache_prompt"] = True
+        if disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        elif reasoning_budget:
+            payload["reasoning_budget"] = int(reasoning_budget)
+        if stop:
+            payload["stop"] = stop if isinstance(stop, list) else [stop]
+        try:
+            response = httpx.post(
+                f"http://127.0.0.1:{self.service.engine_port}/v1/chat/completions",
+                json=payload,
+                timeout=300,
+            )
+        except httpx.HTTPError as exc:
+            raise CompatError(503, f"llama-server недоступен: {exc}") from exc
+        if response.status_code >= 400:
+            raise CompatError(503, f"llama-server ответил {response.status_code}")
+        data = response.json()
+        choices = data.get("choices") or []
+        message = (choices[0].get("message") or {}) if choices else {}
+        content = str(message.get("content") or "")
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        predicted = int(usage.get("completion_tokens") or data.get("tokens_predicted") or data.get("n_decoded") or 0)
+        if not content.strip() and predicted == 0:
+            raise CompatError(502, empty_generation_error("chat completion без токенов"))
+        return [content]
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         return _proxy_role(self.service, "embedding", {"input": texts}, "embeddings")
 
     def rerank(self, query: str, documents: list[str], top_n) -> dict:
-        payload = {"query": query, "documents": documents}
-        if top_n:
-            payload["top_n"] = int(top_n)
-        return _proxy_role(self.service, "rerank", payload, "rerank")
+        from fast_aggregation.cluster.reranksafe import rerank_safely
+        from fast_aggregation.cluster.roles import SUGGESTED_ROLES
+
+        spec = (getattr(self.service, "_roles", {}) or {}).get("rerank") or SUGGESTED_ROLES["rerank"]
+        batch = int(spec.get("max_batch") or 8)
+        limit = int(spec.get("max_input_tokens") or 512)
+
+        def call(text: str, docs: list[str]) -> dict:
+            payload = {"query": text, "documents": docs}
+            return _proxy_role(self.service, "rerank", payload, "rerank")
+
+        return rerank_safely(query, documents, top_n, call, batch_size=min(batch, 8), token_limit=limit)
+
+    def _prompt_cache_enabled(self) -> bool:
+        profile = getattr(self.service, "_profile", None) or {}
+        launch = getattr(self.service, "_launch", None) or {}
+        if "prompt_cache" in profile:
+            return bool(profile.get("prompt_cache"))
+        if "prompt_cache" in launch:
+            return bool(launch.get("prompt_cache"))
+        return True
 
     def embedding_identity(self) -> dict:
         spec = (getattr(self.service, "_roles", {}) or {}).get("embedding") or SUGGESTED_ROLES["embedding"]
@@ -109,6 +214,8 @@ class ServiceBridge:
             "recovery": self.service.recovery_view() if hasattr(self.service, "recovery_view") else [],
             "replicas": view.get("replicas") or [],
             "link": getattr(self.service, "_link_mode", "lan"),
+            "effective_ctx": self.cluster_ctx(),
+            "context_length": self.cluster_ctx(),
         }
 
     def pull_hf(self, name: str) -> str:
@@ -130,26 +237,48 @@ def _role_not_ready(service, role: str) -> str:
     return str(row.get("error") or row.get("detail") or "Роль не готова")
 
 
-def _call_role(service, role: str, payload: dict, kind: str, *, timeout: float = 8):
+def _role_node_name(spec: dict, host: str) -> str:
+    label = str(spec.get("node_label") or "")
+    if "·" in label:
+        return label.split("·", 1)[0].strip() or host
+    return label or host
+
+
+def _role_port_error(spec: dict, host: str, port: int, *, filtered: bool) -> CompatError:
+    name = _role_node_name(spec, host)
+    if filtered:
+        return CompatError(503, f"порт {port} закрыт брандмауэром на узле {name}")
+    return CompatError(503, f"Порт роли {port} на узле {name} не слушает процесс")
+
+
+def _call_role(service, role: str, payload: dict, kind: str, *, timeout: float = 8, allow_starting: bool = False):
     """Прямой запрос к llama-server роли, без проверки «уже живая»."""
 
     spec = (getattr(service, "_roles", {}) or {}).get(role)
-    if not spec or spec.get("status") != "up":
+    status = str((spec or {}).get("status") or "")
+    allowed = {"up"} | ({"assigned", "starting", "replacing"} if allow_starting else set())
+    if not spec or status not in allowed:
         raise CompatError(503, f"Роль {role} не размещена или узел недоступен")
     host = str(spec.get("host") or "127.0.0.1")
-    port = int(spec.get("port") or 0)
-    node = getattr(service, "node", None)
-    if node is not None and str(spec.get("node_id") or "") == node.settings.node_id:
-        host = "127.0.0.1"
+    port = int(spec.get("bound_port") or spec.get("port") or 0)
+    loopback = getattr(service, "loopback_for_role", None)
+    if loopback:
+        forced = loopback(spec)
+        if forced:
+            host = forced
     url = f"http://{host}:{port}/v1/{'embeddings' if kind == 'embeddings' else 'rerank'}"
     try:
         response = httpx.post(url, json=payload, timeout=timeout, trust_env=False)
+    except httpx.ConnectTimeout as exc:
+        raise _role_port_error(spec, host, port, filtered=True) from exc
     except httpx.HTTPError as exc:
-        label = spec.get("node_label") or host
         text = str(exc)
+        if "10061" in text or "connection refused" in text.lower():
+            raise _role_port_error(spec, host, port, filtered=False) from exc
         if "timed out" in text.lower() or "10060" in text or "Timeout" in text:
-            raise CompatError(503, f"Узел {label}:{port} не отвечает (таймаут)") from exc
-        raise CompatError(503, f"Узел {label}:{port} не отвечает: {text}") from exc
+            raise _role_port_error(spec, host, port, filtered=True) from exc
+        name = _role_node_name(spec, host)
+        raise CompatError(503, f"Порт роли {port} на узле {name} не отвечает: {text}") from exc
     if response.status_code >= 400:
         raise CompatError(503, f"Узел роли {role} ответил {response.status_code}: {response.text.strip()[:300]}")
     data = response.json()
@@ -165,7 +294,12 @@ def _proxy_role(service, role: str, payload: dict, kind: str):
     reason = _role_not_ready(service, role)
     if reason:
         raise CompatError(503, reason)
-    return _call_role(service, role, payload, kind, timeout=30)
+    from fast_aggregation.cluster.roles import role_on_cpu
+
+    timeout = 120 if role_on_cpu(spec) else 45
+    from fast_aggregation.cluster.role_retry import call_with_retry
+
+    return call_with_retry(lambda: _call_role(service, role, payload, kind, timeout=timeout))
 
 
 def candidates_for(service, *, device: str = "auto") -> list[AuxCandidate]:
@@ -192,5 +326,5 @@ def candidates_for(service, *, device: str = "auto") -> list[AuxCandidate]:
                 free = vram
             else:
                 free = max(ram, vram)
-        found.append(AuxCandidate(node.node_id, int(free or 0), backend, weights.get(node.node_id, 0)))
+        found.append(AuxCandidate(node.node_id, int(free or 0), backend, weights.get(node.node_id, 0), node.bandwidth_mbps))
     return found
